@@ -2,9 +2,19 @@
 # 使い方: Actionsタブ →「build-hud」→「Run workflow」。完了後、Artifactsから MyClient.exe を取得します。
 # build-dll の publish からも呼ばれます（DLL と同じ版の HUD を一緒に配布するため）。
 name: build-hud
+# release は版の名前（r58 = 一般向け、r58-test350 = テスト版、空 = dev）。一般向けはリプレイを入れません（source/HudRelease.h）。
 on:
   workflow_dispatch:
+    inputs:
+      release:
+        description: "r58 (general, without Replay) or r58-test350; empty = dev"
+        type: string
+        default: ""
   workflow_call:
+    inputs:
+      release:
+        type: string
+        default: ""
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -22,14 +32,19 @@ jobs:
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
           sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends g++-mingw-w64-x86-64
       - name: Build MyClient.exe
+        shell: bash
+        env:
+          RELEASE: ${{ inputs.release }}
         run: |
           mkdir -p build
           x86_64-w64-mingw32-windres -O coff -o build/myclient_res.o myclient.rc
           x86_64-w64-mingw32-windres -O coff -o build/capes_res.o assets/capes/capes.rc
-          x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Wno-unknown-pragmas \
+          release="${RELEASE:-dev}"
+          [[ "$release" =~ ^(dev|r[0-9]{1,4}(-test[0-9]{1,7})?)$ ]] || { echo "bad release name" >&2; exit 1; }
+          x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Wno-unknown-pragmas -DMYCLIENT_RELEASE="\"$release\"" \
             -DNOMINMAX -D_WIN32_WINNT=0x0601 -static -static-libgcc -static-libstdc++ \
             MyClient.cpp MinecraftDataProvider.cpp PingMonitor.cpp ReplayPlayer.cpp build/myclient_res.o build/capes_res.o -o build/MyClient.exe \
-            -mwindows -luser32 -lgdi32 -lshell32 -lws2_32 -lwinhttp -lwinmm -lole32 -luuid -lwindowscodecs -lmsimg32
+            -mwindows -luser32 -lgdi32 -lshell32 -lws2_32 -lwinhttp -lwinmm -lole32 -luuid -lwindowscodecs -lmsimg32 -limm32
       - uses: actions/upload-artifact@v4
         with:
           name: MyClient-hud

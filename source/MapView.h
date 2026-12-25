@@ -1,6 +1,7 @@
 #pragma once
 #include <cmath>
 #include <utility>
+#include <vector>
 namespace MyClientMap {
 struct View {
  double x=0,z=0,zoom=2,angle=0;
@@ -20,4 +21,13 @@ inline View PanBy(View v,double dx,double dy){
  v.x-=dx*c-dy*s;v.z-=dx*s+dy*c;return v;
 }
 inline bool InCircle(double x,double y,double radius){return x*x+y*y<=radius*radius;}
+// The world map's chunk grid: the block coordinate of every chunk line (multiples of 16) from `from` to `to`, none when
+// a chunk would be under 6 px at `zoom` (pixels per block): the grid would hide the map.
+inline std::vector<int> ChunkLines(double from,double to,double zoom){
+ std::vector<int> out;if(!(zoom*16>=6) || !(to>=from) || to-from>1e6)return out;
+ for(long long c=static_cast<long long>(std::ceil(from/16));c*16<=to;++c)out.push_back(static_cast<int>(c*16));
+ return out;
+}
+// The chunk a block is in (rounds down, also below 0).
+inline int ChunkCoord(int block){return block>=0?block/16:-((-block+15)/16);}
 }

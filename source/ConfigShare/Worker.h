@@ -121,7 +121,7 @@ public:
         onDone_ = std::move(f);
     }
 
-    // A new request replaces one that has not started yet. False while one is running.
+    // Only queued decodes may be replaced. An accepted backup always produces its result.
     bool Decode(DecodeRequest req) { return Post(Job{std::move(req), {}, true}); }
     bool Backup(BackupRequest req) { return Post(Job{{}, std::move(req), false}); }
 
@@ -153,7 +153,7 @@ private:
     {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (running_) return false;
+            if (running_ || (job_ && !job_->isDecode)) return false;
             job_ = std::move(job);
             if (!thread_.joinable()) thread_ = std::thread([this] { Loop(); });   // started on first use
         }

@@ -121,11 +121,11 @@ static void registry_has_no_string_fields()
 
 static void registry_count_is_pinned()
 {
-    assert(CountCategory(Category::Modules) == 39);
-    assert(CountCategory(Category::Hud) == 57);
+    assert(CountCategory(Category::Modules) == 55);
+    assert(CountCategory(Category::Hud) == 66);
     assert(CountCategory(Category::Theme) == 15);
     assert(CountCategory(Category::Lite) == 26);
-    assert(kFieldCount == 137);
+    assert(kFieldCount == 162);
 }
 
 static void registry_matches_field_ids_md()
@@ -241,7 +241,7 @@ static void code_round_trip()
         (void)v;
         assert(FindById(id)->category == Category::Modules || FindById(id)->category == Category::Lite);
     }
-    assert(p.snapshot.values.size() == 39 + 26);
+    assert(p.snapshot.values.size() == 55 + 26);
 }
 
 static void code_worst_case_fits_discord()
@@ -443,6 +443,28 @@ static void worker_keeps_every_result()
     fs::remove_all(dir);
 }
 
+static void worker_preserves_waiting_backup()
+{
+    Worker w;
+    std::mutex gate;
+    std::condition_variable wake;
+    bool entered = false, release = false;
+    w.SetOnDone([&] {
+        std::unique_lock<std::mutex> lock(gate);
+        entered = true; wake.notify_all();
+        wake.wait(lock, [&] { return release; });
+    });
+    assert(w.Decode({"bad code", Defaults()}));
+    { std::unique_lock<std::mutex> lock(gate); wake.wait(lock, [&] { return entered; }); }
+    assert(w.Backup({std::filesystem::temp_directory_path() / "absent-config-share-file", {}}));
+    const bool replaced = w.Decode({"another code", Defaults()});
+    { std::lock_guard<std::mutex> lock(gate); release = true; } wake.notify_all();
+    assert(!replaced); // A queued backup is never replaced by another request.
+    for (int i=0; i<500 && w.Busy(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    auto first=w.TryTakeResult(), second=w.TryTakeResult();
+    assert(first && second && second->type == WorkerResult::Type::Backup && second->backupOk);
+}
+
 #define RUN(t) (std::printf("%s\n", #t), t())
 
 int main()
@@ -477,6 +499,7 @@ int main()
     RUN(backup_keeps_newest_five);
     RUN(worker_decodes_off_thread);
     RUN(worker_keeps_every_result);
+    RUN(worker_preserves_waiting_backup);
     std::printf("config_share: all passed\n");
     return 0;
 }

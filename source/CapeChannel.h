@@ -35,7 +35,7 @@ static_assert(std::is_trivially_copyable<Shared>::value);
 
 inline bool Valid(const Shared& s, uint32_t pid) {
     if (s.magic != Magic || s.version != Version || s.size != sizeof(Shared) || s.pid != pid) return false;
-    if (s.count > MaxPlayers || s.ownCape > 6 || s.ownHideCape > 1 || s.ownHideMark > 1 || s.showMarks > 1 || s.ownTier > 15) return false;
+    if (s.count > MaxPlayers || s.ownCape > 8 || s.ownHideCape > 1 || s.ownHideMark > 1 || s.showMarks > 1 || s.ownTier > 15) return false;
     for (uint8_t flag : s.flags) if (flag & 0xF0u) return false;
     return true;
 }

@@ -12,6 +12,8 @@
 // (something appeared or was hidden) the frame closer in time wins. Blend only mixes the two frames;
 // Copy repeats the newest frame (to try the extra presents alone).
 #include "FrameGen.h"
+#include "Log.h"
+#include "FrameGenPacing.h"
 #include "FeatureData.h"
 
 #include <windows.h>
@@ -35,13 +37,13 @@ template <class Fn> Fn Proc(HMODULE module, const char* name) {
 
 constexpr UINT kLumaScale = 4;     // full-size pixels per quarter-size pixel (each way)
 constexpr UINT kBlock = 8;         // quarter-size pixels per motion block (each way)
-constexpr UINT kSearch = 8;        // quarter-size pixels searched each way (= 32 full-size pixels)
-constexpr UINT kSlots = 8;         // command allocators in flight
+[[maybe_unused]] constexpr UINT kSearch = 8;        // quarter-size pixels searched each way (= 32 full-size pixels)
+constexpr UINT kSlots = static_cast<UINT>(WorkSlots);   // command allocators in flight
 constexpr UINT kConstants = 12;    // root constants, see the cbuffer in kShaders
 
 const char* kShaders = R"(
 cbuffer C : register(b0) {
-    uint2 size; uint2 lsize; uint2 bsize; float phase; uint method; float2 inv; uint pad0; uint pad1;
+    uint2 size; uint2 lsize; uint2 bsize; float phase; uint method; float2 inv; uint2 gsize;   // gsize: the made-up picture (full size; GenerateTimed: half)
 };
 Texture2D<float4> t0 : register(t0);
 Texture2D<float4> t1 : register(t1);
@@ -116,8 +118,8 @@ void Sort9(inout float v[9]) {
 
 // t0 = previous frame, t1 = newest frame, t2 = smoothed offsets. method 0 = motion, 1 = blend.
 [numthreads(8, 8, 1)] void synth(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= size.x || id.y >= size.y) return;
-    float2 pix = float2(id.xy) + 0.5;
+    if (id.x >= gsize.x || id.y >= gsize.y) return;
+    float2 pix = (float2(id.xy) + 0.5) * float2(size) / float2(gsize);   // the full-size position this pixel stands for
     float2 uv = pix * inv;
     float4 a, b;
     if (method == 1) {
@@ -139,7 +141,7 @@ VsOut blitVs(uint v : SV_VertexID) {
     VsOut o; float2 p = float2((v << 1) & 2, v & 2);
     o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1); return o;
 }
-float4 blitPs(VsOut i) : SV_Target { return float4(t0.Load(int3(int2(i.pos.xy), 0)).rgb, 1); }
+float4 blitPs(VsOut i) : SV_Target { return float4(t0.SampleLevel(linearClamp, i.pos.xy * inv, 0).rgb, 1); }
 )";
 
 struct Texture {
@@ -151,7 +153,7 @@ struct Texture {
 enum Set : UINT { LumaSet0, LumaSet1, MotionSet0, MotionSet1, SmoothSet, SynthSet0, SynthSet1, BlitSet, SetCount };
 constexpr UINT kSetSize = 6;
 
-struct Slot { ComPtr<ID3D12CommandAllocator> allocator; UINT64 fenceValue = 0; };
+struct Slot { ComPtr<ID3D12CommandAllocator> allocator; UINT64 fenceValue = 0; int timed = -1; };   // timed: CostSamples::Kind, -1 none
 
 bool failed = false;
 bool objectsReady = false;
@@ -168,6 +170,13 @@ UINT slotIndex = 0;
 ComPtr<ID3D12Fence> fence;
 HANDLE fenceEvent = nullptr;
 UINT64 fenceValue = 0;
+// GPU time of the lists that ask for it (two timestamps per slot, read back when the slot comes round).
+ComPtr<ID3D12QueryHeap> queryHeap;
+ComPtr<ID3D12Resource> queryReadback;
+const UINT64* queryValues = nullptr;
+double ticksPerMs = 0;
+CostSamples measured;             // under the Compositor's lock, like everything here
+int pendingTiming = -1;           // set by Time(), used by Submit
 
 UINT width = 0, height = 0, lumaW = 0, lumaH = 0, blocksW = 0, blocksH = 0;
 DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -309,6 +318,26 @@ bool CreateObjects(const Gpu& gpu) {
     if (FAILED(hr)) { Fail(gpu, "CreateFence(Frame Generation)", hr); return false; }
     fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!fenceEvent) { Fail(gpu, "CreateEvent(Frame Generation)", E_FAIL); return false; }
+    {   // optional: without it nothing is measured and the FPS HUD shows the game's own FPS
+        UINT64 frequency = 0;
+        D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kSlots * 2, 0};
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = kSlots * 2 * sizeof(UINT64); rd.Height = 1;
+        rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        const auto readHeap = HeapOf(D3D12_HEAP_TYPE_READBACK);
+        void* mapped = nullptr;
+        if (SUCCEEDED(gpu.queue->GetTimestampFrequency(&frequency)) && frequency &&
+            SUCCEEDED(device->CreateQueryHeap(&qd, IID_PPV_ARGS(&queryHeap))) &&
+            SUCCEEDED(device->CreateCommittedResource(&readHeap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                      IID_PPV_ARGS(&queryReadback))) &&
+            SUCCEEDED(queryReadback->Map(0, nullptr, &mapped)) && mapped) {
+            queryValues = static_cast<const UINT64*>(mapped);
+            ticksPerMs = static_cast<double>(frequency) / 1000.0;
+        } else {
+            queryHeap.Reset(); queryReadback.Reset();
+            if (gpu.warn) gpu.warn("Frame Generation: GPU timestamps unavailable; the FPS HUD shows the game's own FPS.");
+        }
+    }
     objectsReady = true;
     return true;
 }
@@ -391,6 +420,12 @@ void FillSet(ID3D12Device* device, UINT set, Texture* s0, DXGI_FORMAT f0, Textur
 ID3D12GraphicsCommandList* Begin(const Gpu& gpu) {
     Slot& s = slots[slotIndex];
     if (!WaitFor(s.fenceValue)) return nullptr;
+    if (s.timed >= 0 && queryValues) {
+        const UINT64 a = queryValues[slotIndex * 2], b = queryValues[slotIndex * 2 + 1];
+        if (b > a) measured.Add(s.timed, static_cast<double>(b - a) / ticksPerMs);
+    }
+    s.timed = -1;
+    pendingTiming = -1;
     HRESULT hr = s.allocator->Reset();
     if (FAILED(hr)) { Fail(gpu, "ID3D12CommandAllocator::Reset(Frame Generation)", hr); return nullptr; }
     hr = list->Reset(s.allocator.Get(), nullptr);
@@ -400,18 +435,33 @@ ID3D12GraphicsCommandList* Begin(const Gpu& gpu) {
     return list.Get();
 }
 bool Submit(const Gpu& gpu) {
+    if (pendingTiming >= 0 && queryHeap) {
+        list->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slotIndex * 2 + 1);
+        list->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slotIndex * 2, 2, queryReadback.Get(),
+                               slotIndex * 2 * sizeof(UINT64));
+        slots[slotIndex].timed = pendingTiming;
+    }
+    pendingTiming = -1;
     const HRESULT hr = list->Close();
     if (FAILED(hr)) { Fail(gpu, "ID3D12GraphicsCommandList::Close(Frame Generation)", hr); return false; }
     ID3D12CommandList* lists[] = {list.Get()};
     gpu.execute(gpu.queue, 1, lists);
-    gpu.queue->Signal(fence.Get(), ++fenceValue);
+    const HRESULT signaled = gpu.queue->Signal(fence.Get(), ++fenceValue);
+    static std::atomic<unsigned> signalFailures{0};
+    if (FAILED(signaled) && signalFailures.load() < 3 && signalFailures.fetch_add(1) < 3)
+        MyClientLog::Get().warn("Audit: queue Signal failed site=frame-generation hr=0x{:08X}", static_cast<uint32_t>(signaled));
     slots[slotIndex].fenceValue = fenceValue;
     slotIndex = (slotIndex + 1) % kSlots;
     return true;
 }
 
-void Constants(ID3D12GraphicsCommandList* l, float phase, uint32_t method, bool compute) {
-    uint32_t c[kConstants] = {width, height, lumaW, lumaH, blocksW, blocksH, 0, method, 0, 0, 0, 0};
+void Time(ID3D12GraphicsCommandList* l, int kind) {   // right after Begin: the list's first GPU timestamp
+    if (!queryHeap) return;
+    l->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slotIndex * 2);
+    pendingTiming = kind;
+}
+void Constants(ID3D12GraphicsCommandList* l, float phase, uint32_t method, bool compute, UINT madeW = width, UINT madeH = height) {
+    uint32_t c[kConstants] = {width, height, lumaW, lumaH, blocksW, blocksH, 0, method, 0, 0, madeW, madeH};
     const float inv[2] = {1.f / static_cast<float>(width), 1.f / static_cast<float>(height)};
     std::memcpy(&c[6], &phase, 4);
     std::memcpy(&c[8], &inv[0], 4);
@@ -423,6 +473,8 @@ UINT Groups(UINT n, UINT per) { return (n + per - 1) / per; }
 }  // namespace
 
 bool Failed() { return failed; }
+const CostSamples& Measured() { return measured; }
+uint64_t Pending() { return fence ? fenceValue - std::min<UINT64>(fenceValue, fence->GetCompletedValue()) : 0; }
 
 void Forget() { havePrevious = false; haveCurrent = false; motionReady = false; }
 
@@ -458,11 +510,13 @@ bool Ensure(const Gpu& gpu, UINT w, UINT h, DXGI_FORMAT f) {
     return true;
 }
 
-bool Capture(const Gpu& gpu, ID3D12Resource* back, bool motion) {
-    if (failed || !back || !history[0].resource) return false;
-    if (haveCurrent) { cur = 1 - cur; havePrevious = true; }
+CaptureResult Capture(const Gpu& gpu, ID3D12Resource* back, bool motion, bool timed) {
+    if (failed || !back || !history[0].resource) return CaptureResult::Failed;
     auto* l = Begin(gpu);
-    if (!l) return false;
+    if (!l) return CaptureResult::Failed;
+    havePrevious = haveCurrent;
+    if (timed) Time(l, havePrevious ? CostSamples::Second : CostSamples::First);
+    if (havePrevious) cur = 1 - cur;
     To(l, history[cur], D3D12_RESOURCE_STATE_COPY_DEST);
     BackTo(l, back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
     l->CopyResource(history[cur].resource.Get(), back);
@@ -499,10 +553,11 @@ bool Capture(const Gpu& gpu, ID3D12Resource* back, bool motion) {
         // No brightness this frame: the next motion pass must not compare against a stale one.
         To(l, luma[cur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
-    return Submit(gpu) && havePrevious;
+    return CaptureOutcome(Submit(gpu), havePrevious);
 }
 
-bool Generate(const Gpu& gpu, ID3D12Resource* back, D3D12_CPU_DESCRIPTOR_HANDLE rtv, float phase, uint32_t method) {
+namespace {
+bool Make(const Gpu& gpu, ID3D12Resource* back, D3D12_CPU_DESCRIPTOR_HANDLE rtv, float phase, uint32_t method, bool timed) {
     waitWarn = gpu.warn;
     if (failed || !back || !havePrevious) return false;
     if (method == MyClientFeatures::FrameGenCopy) return Restore(gpu, back);
@@ -510,12 +565,15 @@ bool Generate(const Gpu& gpu, ID3D12Resource* back, D3D12_CPU_DESCRIPTOR_HANDLE 
     if (!BlitPso(gpu, format)) return false;
     auto* l = Begin(gpu);
     if (!l) return false;
+    // Timed: the work of a half-size picture (its corner of the texture), then the same copy to the back buffer.
+    const UINT madeW = timed ? Groups(width, 2) : width, madeH = timed ? Groups(height, 2) : height;
+    if (timed) Time(l, CostSamples::Made);
     l->SetComputeRootSignature(rootSignature.Get());
-    Constants(l, phase, method == MyClientFeatures::FrameGenBlend ? 1u : 0u, true);
+    Constants(l, phase, method == MyClientFeatures::FrameGenBlend ? 1u : 0u, true, madeW, madeH);
     To(l, generated, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     l->SetPipelineState(synthPso.Get());
     l->SetComputeRootDescriptorTable(1, GpuSet(SynthSet0 + cur));
-    l->Dispatch(Groups(width, 8), Groups(height, 8), 1);
+    l->Dispatch(Groups(madeW, 8), Groups(madeH, 8), 1);
     UavDone(l, generated);
     To(l, generated, kRead);
     // Into the back buffer with a full-screen triangle (works for any back-buffer format).
@@ -533,6 +591,14 @@ bool Generate(const Gpu& gpu, ID3D12Resource* back, D3D12_CPU_DESCRIPTOR_HANDLE 
     l->DrawInstanced(3, 1, 0, 0);
     BackTo(l, back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     return Submit(gpu);
+}
+}  // namespace
+
+bool Generate(const Gpu& gpu, ID3D12Resource* back, D3D12_CPU_DESCRIPTOR_HANDLE rtv, float phase, uint32_t method) {
+    return Make(gpu, back, rtv, phase, method, false);
+}
+bool GenerateTimed(const Gpu& gpu, ID3D12Resource* back, D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
+    return Make(gpu, back, rtv, 0.5f, MyClientFeatures::FrameGenMotion, true);
 }
 
 bool Restore(const Gpu& gpu, ID3D12Resource* back) {
@@ -579,6 +645,8 @@ bool Trim() {
     for (auto& slot : slots) slot = {};
     lumaPso.Reset(); motionPso.Reset(); smoothPso.Reset(); synthPso.Reset(); blitPso.Reset();
     blitVsBlob.Reset(); blitPsBlob.Reset(); heap.Reset(); rootSignature.Reset(); fence.Reset();
+    if (queryReadback && queryValues) queryReadback->Unmap(0, nullptr);
+    queryValues = nullptr; queryReadback.Reset(); queryHeap.Reset(); pendingTiming = -1;
     if (fenceEvent) { CloseHandle(fenceEvent); fenceEvent = nullptr; }
     fenceValue = 0; slotIndex = 0; heapStep = 0;
     lumaW = lumaH = blocksW = blocksH = 0;

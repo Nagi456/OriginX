@@ -19,11 +19,46 @@ int main()
             assert(at && at->rva == 0xD54BE0u);
         if (std::strcmp(s.name, "AtlasReloadedHook") == 0) assert(!at); // insufficient evidence stays unavailable
     }
-    assert(entries45 == 58 && fatal45 == 3);   // 58: + ScreenController::bindString (title version text)
+    assert(entries45 == 96 && fatal45 == 3);   // Includes OutlineDrawHook and the hooks findsig placed on 26.45 (Closet, name tags, shulker, replay, ...).
     assert(SameGameVersion("1.26.45.1", "1.26.45"));
-    for (const Sig& s : kSigs)
+    const int b62 = FindBuild(0x6AEA437Eu, 0x1383D000u);
+    assert(b62 >= 0 && FindBuild(0x6AEA437Eu, 0x1383E000u) == -1);
+    size_t entries62 = 0, fatal62 = 0;
+    for (const Sig& s : kSigs) {
+        const At* at = AtFor(s.index, b62);
+        entries62 += at != nullptr;
+        if (s.fatal) { assert(at); ++fatal62; }
         if (std::strcmp(s.name, "PlayerUpdateSkinHook") == 0)
-            assert(Newest(s.index)->rva == 0x2E83C0u); // adding an older game must not replace newest patterns
+            assert(at && Newest(s.index) != at);   // 26.70.3 is newer
+        if (std::strcmp(s.name, "TessColorFloatHook") == 0 || std::strcmp(s.name, "LiveInGameHook") == 0)
+            assert(at); // confirmed by hand: callers / vtable slot (2026-11-23)
+    }
+    assert(entries62 == 105 && fatal62 == 3);
+    // 26.70.3 (2026-12-09): the fatal ones, and what findsig and a second hand-checked evidence placed.
+    const int b70 = FindBuild(0x6AFF85C6u, 0x149C6000u);
+    assert(b70 >= 0);
+    size_t entries70 = 0, fatal70 = 0;
+    for (const Sig& s : kSigs) {
+        const At* at = AtFor(s.index, b70);
+        entries70 += at != nullptr;
+        if (s.fatal) { assert(at); ++fatal70; }
+        if (std::strcmp(s.name, "NameTagHook") == 0) assert(at && at->rva == 0x1BDA600u);   // found by hand (2026-12-09)
+        if (std::strcmp(s.name, "PlayerUpdateSkinHook") == 0) assert(at && Newest(s.index) != at);   // 26.71.1 is newer
+    }
+    assert(entries70 == 100 && fatal70 == 3);
+    // 26.71.1 (2026-12-18): every 26.70.3 signature again (88 CONFIRMED by findsig, 4 with a hand-checked second evidence).
+    const int b71 = FindBuild(0x6B1C57C1u, 0x149EE000u);
+    assert(b71 >= 0 && b71 != b70);
+    size_t entries71 = 0, fatal71 = 0;
+    for (const Sig& s : kSigs) {
+        const At* at = AtFor(s.index, b71);
+        entries71 += at != nullptr;
+        if (s.fatal) { assert(at); ++fatal71; }
+        if (std::strcmp(s.name, "NameTagHook") == 0) assert(at && at->rva == 0x1BFF620u);   // 26.70.3 + 0x25020, like its neighbours
+        if (std::strcmp(s.name, "PlayerUpdateSkinHook") == 0) assert(at && Newest(s.index) == at);
+        assert((AtFor(s.index, b70) != nullptr) == (at != nullptr));   // the same set as 26.70.3
+    }
+    assert(entries71 == 100 && fatal71 == 3);
     assert(kBuildCount >= 2 && kSigCount >= 80);
     const int b51 = FindBuild(0x6AA482FDu, 0x12C0C000u), b60 = FindBuild(0x6AD79EE4u, 0x13846000u);
     assert(b51 >= 0 && b60 >= 0 && b51 != b60 && FindBuild(0x6AA482FDu, 1) == -1 && FindBuild(0, 0) == -1);
@@ -54,6 +89,7 @@ int main()
     uint32_t value = 0;
     assert(OffsetFor("MinecraftGame.ResourcePackListener", b51, value) && value == 0xC0);
     assert(OffsetFor("MinecraftGame.ResourcePackListener", b60, value) && value == 0xB8);
+    assert(OffsetFor("MinecraftGame.ResourcePackListener", b62, value) && value == 0xB8);
     assert(!OffsetFor("MinecraftGame.ResourcePackListener", b45, value)); // not inferred from another version
     assert(!OffsetFor("MinecraftGame.ResourcePackListener", -1, value) && !OffsetFor("nothing", b51, value));
 

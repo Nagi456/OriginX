@@ -21,10 +21,76 @@ int main()
     assert(reapply.CanTry(100));
     reapply.Tried(100);
     assert(!reapply.CanTry(99)); // clock rollback cannot bypass the interval
-    for (unsigned cape = 0; cape <= 6; ++cape) {
+    for (unsigned cape = 0; cape <= 8; ++cape) {
+        assert(KnownCape(cape));
         const std::string selection = "MyClient_12345678_slim" + (cape ? "_c" + std::to_string(cape) : "");
         assert(MatchesSelection(InstanceId(selection, 1957), selection));
         assert(!MatchesSelection(InstanceId(selection, 1957), selection + "_c1"));
+        assert(SameSkinPicture(InstanceId(selection, 7), InstanceId(selection, 8)));
+        assert(SameSkinPicture(InstanceId(selection, 7), InstanceId("MyClient_12345678_slim", 8)));
+    }
+    assert(!KnownCape(9));
+    assert(!SameSkinPicture(InstanceId("MyClient_1_slim", 7), InstanceId("MyClient_2_slim_c2", 8)));
+    assert(!SameSkinPicture(InstanceId("MyClient_1", 7), InstanceId("MyClient_1_slim", 8)));
+    assert(!SameSkinPicture("", ""));
+    assert(SameSkinPicture("MyClient_old", "MyClient_old"));
+    // test332: the server's copy of the skin just worn ("echo") is dropped before the game takes it.
+    {
+        const std::string worn = InstanceId("MyClient_1_slim_c2", 4), echo = InstanceId("MyClient_1_slim", 5);
+        assert(IsOwnEcho(echo, false, worn));
+        assert(IsOwnEcho(InstanceId("MyClient_1_slim", 13), false, InstanceId("MyClient_1_slim", 12)));   // no cape worn
+        assert(!IsOwnEcho(InstanceId("MyClient_2_slim", 5), false, worn));   // another picture
+        assert(!IsOwnEcho(echo, true, worn));                                // carries a cape: not our server copy
+        assert(!IsOwnEcho("c18e65aa-7b21-4637", false, "c18e65aa-7b21-4637"));   // the account's own skin
+        assert(!IsOwnEcho("", false, "") && !IsOwnEcho(echo, false, ""));
+    }
+    // test341: your player changes into a new skin or cape only once the game can draw it (you were gone for a moment).
+    {
+        LookWait wait;
+        wait.Start(5000);
+        assert(!wait.Change(5000, false) && !wait.Change(5050, false));   // still being made: the old look stays on
+        assert(!wait.Change(5100, true));                                 // just finished: its pictures get one more tick
+        assert(wait.Change(5150, true) && wait.Ready());
+        wait.Start(9000);                                                 // the next change starts from nothing
+        assert(!wait.Ready() && !wait.Change(9000, true));
+        assert(!wait.Change(9050, false) && !wait.Change(9100, true));    // made again (a texture reload): counted anew
+        assert(wait.Change(9150, true));
+        wait.Start(20000);
+        assert(!wait.Change(20999, false));
+        assert(wait.Change(21000, false) && !wait.Ready());               // never finished: changed anyway, as before
+    }
+    // test341: each look asked for is given back exactly once, and never the one on your player.
+    {
+        std::vector<std::string> given;
+        const auto give = [&](const std::string& name) { given.push_back(name); };
+        LookUses uses;
+        uses.Ask("a");
+        assert(uses.Coming() == "a" && given.empty());
+        uses.Changed(give);
+        assert(uses.Coming().empty() && given.empty());                   // "a" is on your player now: kept
+        uses.Ask("b");
+        uses.Changed(give);
+        assert(given == std::vector<std::string>{"a"});                   // the one before goes, once
+        uses.Ask("c");
+        uses.Dropped(give);                                               // the change was given up: "b" stays on
+        assert(given == (std::vector<std::string>{"a", "c"}) && uses.Coming().empty());
+        uses.Changed(give);                                               // a change without a look of its own (no wait)
+        assert(given == (std::vector<std::string>{"a", "c", "b"}));
+        uses.Changed(give);
+        assert(given.size() == 3);
+        uses.Ask("d");
+        uses.Changed(give);
+        uses.Ask("e");
+        uses.Left(give);                                                  // the world was left: both go
+        assert(given == (std::vector<std::string>{"a", "c", "b", "e", "d"}));
+        uses.Left(give);
+        assert(given.size() == 5);
+    }
+    {
+        std::vector<uint8_t> v3(V3CapeBytes, 0), hd(CapeBytes, 0);
+        v3[(3 * V3CapeWidth + 5) * 4] = 77;
+        UpscaleCape(v3.data(), V3CapeWidth, hd.data());
+        assert(hd[(6 * CapeWidth + 10) * 4] == 77 && hd[(7 * CapeWidth + 11) * 4] == 77 && hd[(6 * CapeWidth + 12) * 4] == 0);
     }
     {
         std::vector<uint8_t> classic(ClassicCapeBytes, 0), hd(CapeBytes, 0);
@@ -43,9 +109,9 @@ int main()
     assert(UsableRequest(appearance));
     appearance.capeId = 4;   // Creator (v3 capes: 1..4)
     assert(UsableRequest(appearance));
-    appearance.capeId = 7;
+    appearance.capeId = 9;
     assert(!UsableRequest(appearance));
-    assert(KnownCape(6) && KnownCape(0) && !KnownCape(7));   // review C3: the chosen cape 3 / 4 is read back as it is
+    assert(KnownCape(6) && KnownCape(0) && KnownCape(7) && KnownCape(8));   // review C3: the chosen cape 3 / 4 is read back as it is
     assert(offsetof(Request, rgba) == 104); // legacy saved skin header remains readable
 #ifdef _WIN32
     {
@@ -54,7 +120,7 @@ int main()
         assert(producer.Open(pid, true) && consumer.Open(pid, false));
         std::vector<uint8_t> cape(CapeBytes, 255), invalidCape(7, 255);
         uint32_t serial = 0;
-        assert(!consumer.SendCape(pid, 3, cape, serial));
+        assert(!consumer.SendCape(pid, 9, cape, serial));
         assert(!consumer.SendCape(pid, 1, invalidCape, serial));
         assert(consumer.SendCape(pid, 1, cape, serial));
         assert(!consumer.SendCape(pid, 2, cape, serial)); // Never lose a pending skin/cape edit.

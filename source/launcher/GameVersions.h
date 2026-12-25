@@ -9,33 +9,6 @@ namespace MyClientLauncher {
 // tools/make_versions_list.py and signed (versions/stable, design 2026-11-20 §6-1): the launcher reads only our copy.
 inline constexpr const char* VersionDbUrl = "https://originx.originx-client.workers.dev/dl/stable/versions.json";
 
-// The id MyClient uses ("26.51.1", or "1.21.120.4" before 26.x) from any spelling of a version:
-// MicrosoftGame.config packs patch and build ("1.26.5101.0"), the database pads the build and
-// names the channel ("Release 1.26.51.01"). Empty when the text is not a version.
-inline std::string VersionId(std::string text)
-{
-    const auto space = text.rfind(' ');
-    if (space != std::string::npos) text = text.substr(space + 1);
-    std::vector<unsigned long> parts;
-    size_t start = 0;
-    while (start <= text.size())
-    {
-        const auto dot = std::min(text.find('.', start), text.size());
-        const auto part = text.substr(start, dot - start);
-        if (part.empty() || part.size() > 9 || part.find_first_not_of("0123456789") != std::string::npos) return {};
-        parts.push_back(std::stoul(part));
-        start = dot + 1;
-    }
-    if (parts.size() == 4 && parts[0] >= 26) parts.pop_back();   // "26.51.1.0"
-    else if (parts.size() == 4 && parts[3] == 0 && parts[2] >= 100)
-        parts = {parts[0], parts[1], parts[2] / 100, parts[2] % 100};   // "1.26.5101.0"
-    if (parts.size() == 4 && parts[0] == 1 && parts[1] >= 26) parts.erase(parts.begin());
-    if (parts.size() != 3 && parts.size() != 4) return {};
-    std::string id;
-    for (const auto part : parts) id += (id.empty() ? "" : ".") + std::to_string(part);
-    return id;
-}
-
 // Negative when a is older than b.
 inline int CompareVersionIds(const std::string& a, const std::string& b)
 {
@@ -228,4 +201,37 @@ inline std::vector<VersionRow> VersionRows(const std::vector<std::string>& publi
     std::sort(result.begin(), result.end(), [](const VersionRow& a, const VersionRow& b) { return CompareVersionIds(a.id, b.id) > 0; });
     return result;
 }
+
+// The Xbox CDN slows each connection down (2026-11-22: 10.6 MB/s on one connection, about 100 MB/s on eight), so a
+// game package is fetched in pieces over several connections at once (DownloadGamePackage).
+namespace PackageDownload {
+inline constexpr unsigned Connections = 8;
+inline constexpr unsigned long long PieceBytes = 32ull << 20;
+inline constexpr unsigned Attempts = 4;   // per piece: a cut connection fetches only that piece again
+struct Piece { unsigned long long first, last; };   // byte range, both ends included
+
+// Consecutive pieces covering [0, total). The connections take them in order, so the file grows from the front.
+inline std::vector<Piece> Plan(unsigned long long total, unsigned long long pieceBytes = PieceBytes)
+{
+    std::vector<Piece> pieces;
+    if (!pieceBytes) return pieces;
+    for (unsigned long long first = 0; first < total; first += pieceBytes)
+        pieces.push_back({first, std::min(total, first + pieceBytes) - 1});
+    return pieces;
+}
+
+// The server's "Accept-Ranges" says it can answer a byte range.
+inline bool RangesAccepted(std::string text)
+{
+    text = Lower(text);
+    return text.find("bytes") != std::string::npos;
+}
+
+// The answer's "Content-Range" ("bytes 0-1023/2048") is exactly the piece asked for, of a file of `total` bytes.
+inline bool ContentRangeIs(const std::string& text, const Piece& piece, unsigned long long total)
+{
+    const std::string expected = "bytes " + std::to_string(piece.first) + "-" + std::to_string(piece.last) + "/" + std::to_string(total);
+    return Lower(text) == expected;
+}
+} // namespace PackageDownload
 } // namespace MyClientLauncher

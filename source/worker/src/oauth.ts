@@ -8,10 +8,10 @@ import { b64url, fromB64url, hmac, hmacEqual } from "./crypto";
 import { DiscordError, exchangeCode, getMember, getUserId } from "./discord";
 import { makeToken } from "./token";
 import { signedFileUrl } from "./links";
+import { stableLauncherKey } from "./stable-launcher";
 
 const COOKIE = "__Host-ox_oauth";
 const COOKIE_SECONDS = 600;
-const LAUNCHER_KEY = "launcher/MyClientLauncher.exe";
 
 type Start = { flow: "site"; lang: "ja" | "en" } | { flow: "launcher"; port: number; lstate: string };
 type Pending = Start & { state: string; exp: number };
@@ -118,8 +118,13 @@ export async function handleCallback(request: Request, env: Env, now: number): P
     if (!member || !member.roles.includes(env.MEMBER_ROLE_ID)) {
       return redirect(`${env.SITE_URL}${pending.lang === "en" ? "/en" : ""}/download/?need=verify`, clear);
     }
+    const launcher = await stableLauncherKey(env);
+    if (!launcher) {
+      console.error("login callback: stable/launcher.json is missing or not signed by the author; no launcher handed out");
+      return page(503, "<p>ダウンロードの準備中です。少し待ってからやり直してください。<br>The download is being prepared. Please try again in a moment.</p>", clear);
+    }
     // lang=en is not checked; Windows keeps the link on the downloaded file, and the launcher's first start reads it to pick English.
-    return redirect(`${await signedFileUrl(env, LAUNCHER_KEY, 300, now)}${pending.lang === "en" ? "&lang=en" : ""}`, clear);
+    return redirect(`${await signedFileUrl(env, launcher, 300, now)}${pending.lang === "en" ? "&lang=en" : ""}`, clear);
   } catch (e) {
     if (e instanceof DiscordError && e.status === 400) {
       console.error("login callback: Discord refused the login", e.message);

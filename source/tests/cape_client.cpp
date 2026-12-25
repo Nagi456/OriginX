@@ -24,6 +24,8 @@ int main()
 
     std::map<std::string, uint32_t> capes;
     assert(ParseLookup("{\"capes\":{\"123\":4,\"456\":6}}", capes) && capes.size() == 2 && capes["123"] == 4 && capes["456"] == 6);
+    assert(ParseLookup(R"({"capes":{"1":7,"2":8,"3":9}})", capes));
+    assert((capes == std::map<std::string, uint32_t>{{"1", 7}, {"2", 8}}));
     assert(!ParseLookup("{\"error\":\"login\"}", capes));
     std::map<std::string, uint32_t> marks;
     assert(ParseLookup(R"({"capes":{"123":4},"marks":{"123":15,"456":1,"7":0,"8":16,"9":1.5,"10":"2","11":true,"bad":3}})", capes, marks));
@@ -38,7 +40,7 @@ int main()
     assert((marks == std::map<std::string,uint32_t>{{"4",15}}));
     assert(RegisterBody("123", 0, true, false) == R"({"xuid":"123","cape":0,"hideCape":true,"hideMark":false})");
     std::vector<uint32_t> owned;
-    assert(ParseOwned("{\"user\":{},\"roles\":{\"verified\":true,\"capes\":[2,4]},\"channels\":{}}", owned) && (owned == std::vector<uint32_t>{2, 4}));
+    assert(ParseOwned("{\"user\":{},\"roles\":{\"verified\":true,\"capes\":[2,4,7,8,9]},\"channels\":{}}", owned) && (owned == std::vector<uint32_t>{2, 4, 7, 8}));
     assert(!ParseOwned("{\"roles\":{}}", owned));
 
     assert(RegisterBody("2535400000000001", 3) == "{\"xuid\":\"2535400000000001\",\"cape\":3,\"hideCape\":false,\"hideMark\":false}");

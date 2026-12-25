@@ -11,8 +11,10 @@
 // reason goes to the log and a message box, and the game goes on without MyClient.
 #include "SelfCheck.h"
 #include "GameSigs.h"
+#include "GameVersion.h"
 
 #include <windows.h>
+#include <winver.h>
 #include "../LogPrivacy.h"
 
 #include <atomic>
@@ -20,6 +22,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
+
+#pragma comment(lib, "version.lib")
 
 namespace MyClientGame {
 void RefuseRvaLabel(const char* label);   // GameRva.cpp
@@ -147,6 +152,39 @@ std::string Hex(uint64_t v)
 
 std::atomic<int> runningBuild{-2};   // -2 = not checked yet
 } // namespace
+
+Version RunningVersion()
+{
+    static const Version version = [] {
+        wchar_t path[MAX_PATH * 2]{};
+        const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH * 2);
+        DWORD ignored = 0;
+        const DWORD size = length && length < MAX_PATH * 2 ? GetFileVersionInfoSizeW(path, &ignored) : 0;
+        if (size) {
+            std::vector<uint8_t> data(size);
+            void* root = nullptr;
+            UINT rootSize = 0;
+            if (GetFileVersionInfoW(path, 0, size, data.data()) &&
+                VerQueryValueW(data.data(), L"\\", &root, &rootSize) &&
+                root && rootSize >= sizeof(VS_FIXEDFILEINFO)) {
+                const auto& info = *static_cast<const VS_FIXEDFILEINFO*>(root);
+                if (info.dwSignature == 0xFEEF04BDu) {
+                    const unsigned patch = HIWORD(info.dwFileVersionLS);
+                    return Version{HIWORD(info.dwFileVersionMS), LOWORD(info.dwFileVersionMS),
+                                   patch >= 100 ? patch / 100 : patch};
+                }
+            }
+        }
+        // The self-check matches this same exe by timestamp and image size.
+        const auto exe = RunningExe();
+        const int build = GameSigs::FindBuild(exe.timestamp, exe.imageSize);
+        const char* text = build >= 0 ? GameSigs::kBuilds[build].version : MYCLIENT_GAME_VERSION;
+        Version result{};
+        std::sscanf(text, "%u.%u.%u", &result.major, &result.minor, &result.patch);
+        return result;
+    }();
+    return version;
+}
 
 void StartupLine(const std::string& text)
 {

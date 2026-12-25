@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include "vendor/tinyxml2/tinyxml2.h"
 #include "PeImports.h"
+#include "VersionId.h"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -184,7 +185,7 @@ inline Instance ResolveGame(const fs::path& game, const Target& target = {}, boo
     if (!ReleaseGameName(name))
         throw std::runtime_error(Lang::T("MinecraftのGDK Release版を選択してください。Preview版には対応していません。", "Select the GDK Release build of Minecraft. Preview is not supported."));
     if (!SupportedGameVersion(version, target))
-        throw std::runtime_error("Minecraft " + target.id + Lang::T("が必要です。選択した本体のバージョン: ", " is required. Version of the selected game: ") + version);
+        throw std::runtime_error("Minecraft " + target.id + Lang::T("が必要です。選択した本体のバージョン: ", " is required. Version of the selected game: ") + VersionForMessage(version));
     if (!identity.listsExecutable) throw std::runtime_error(Lang::T("GDK設定にMinecraft.Windows.exeが登録されていません。", "Minecraft.Windows.exe is not registered in the GDK settings."));
     if (inspectExecutable)
     {

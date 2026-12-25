@@ -65,10 +65,28 @@ int main(){
  assert(Wanted("texts/ja_jp.lang")); assert(Wanted("pack_icon.png"));
  assert(!Wanted("textures/ui/hotbar.png")); assert(Wanted("textures/entity/zombie.png")); assert(!Wanted("sounds/x.ogg"));
  assert(!Wanted("textures/blocks/stone.json")); assert(!Wanted("texts/sub/x.lang")); assert(!Wanted("texts/x.txt"));
+ // Potion Effects: the game's effect pictures with their frame, and its letters.
+ for(const char* path:{"textures/ui/speed_effect.png","textures/ui/hud_mob_effect_background.png","font/default8.png"}) assert(Wanted(path) && Priority(path));
+ assert(!Wanted("textures/ui/hunger_effect_flash_full.png")); assert(!Wanted("font/glyph_e1.png")); assert(!Wanted("textures/ui/sub/speed_effect.png"));
  assert(BrArchiveDir("__brarchive/textures/items.brarchive")=="textures/items");
  assert(BrArchiveDir("__brarchive/textures.brarchive")=="textures");
  assert(BrArchiveDir("__brarchive/textures/entity/chest.brarchive")=="textures/entity/chest");
  for(const char* path:{"textures/items.brarchive","__brarchive/textures.zip","x/__brarchive/textures.brarchive","__brarchive/.brarchive","__brarchive/../escape.brarchive","__brarchive/textures/../escape.brarchive","__brarchive/C:/items.brarchive","__brarchive/textures\\items.brarchive"})
   assert(BrArchiveDir(path).empty());
+ assert(Priority("textures/items/arrow.png"));
+ assert(Priority("textures/ui/empty_armor_slot_helmet.png"));
+ const auto key = MirrorKey(LR"(C:\A\26.51.1)");
+ assert(key == "b2d499b37a688a96");
+ assert(key == MirrorKey(LR"(c:\a\26.51.1\/)"));
+ assert(MirrorKey(L"").empty());
+ assert(key != MirrorKey(LR"(C:\A\26.60.5)"));
+ assert(Priority("textures/item_texture.json"));
+ assert(Priority("textures/terrain_texture.json"));
+ assert(Priority("blocks.json"));
+ assert(!Priority("textures/entity/x.png"));
+ assert(!Priority("texts/en_US.lang"));
+ assert(Priority("textures/blocks/stone.png"));
+ assert(!Priority("textures/ui/hotbar.png"));
+ assert(!Wanted("textures/items/notes.txt")); // priority still requires Wanted
  ParserTests();
  std::puts("game data mirror ok");}

@@ -291,6 +291,9 @@ def main(argv=None):
     args = ap.parse_args(argv)
     doc = load(args.sigs)
     problems = validate(doc)
+    if args.add_build:
+        # findsig --apply writes the new build's entries before the build is supported (docs/version-update.md step e)
+        problems = [p for p in problems if not p.endswith(f": build {args.add_build[0]} is not in supported")]
     if problems:
         print("tools/sigs.json has problems:\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1

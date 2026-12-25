@@ -12,6 +12,15 @@ inline constexpr char Colors[] = "\0afec69d";
 struct Row { char name[NameMax]{}; uint8_t tier{}; };
 struct Table { std::array<Row, MaxUsers> rows{}; unsigned count{}; Row self{}; };
 inline const Row* MatchMarkName(std::string_view text, const Table& table) {
+    // A player's name tag is one line. Lobby statues and NPCs add lines under a name
+    // ("nqz6\nThe Bridge Winner"), so a tag with a line break is never a player's.
+    if (text.find_first_of("\r\n") != text.npos) return nullptr;
+    // A retained tag can already have its logo gap and tier colour. Keep those
+    // presentation bytes outside the visible-name limit and exact-match comparison.
+    if (!text.empty() && text.front() == ' ') {
+        const size_t first = text.find_first_not_of(' ');
+        if (first != text.npos && text.substr(first, 2) == "\xC2\xA7") text.remove_prefix(first);
+    }
     char plain[512];
     size_t size = 0;
     for (size_t i = 0; i < text.size();) {

@@ -33,24 +33,35 @@ export interface Records {
   seen: string[]; // recent Ko-fi transaction ids, so Ko-fi's retries count once
 }
 
-export async function loadRecords(env: Env): Promise<Records> {
+async function readRecords(env: Env): Promise<{ records: Records; etag: string | null }> {
   const obj = await env.FILES.get(RECORD_KEY);
-  if (!obj) return { users: {}, seen: [] };
-  try {
-    const parsed = JSON.parse(await obj.text()) as Partial<Records>;
-    return {
-      users: parsed.users && typeof parsed.users === "object" ? parsed.users : {},
-      seen: Array.isArray(parsed.seen) ? parsed.seen : [],
-    };
-  } catch {
-    console.error("Ko-fi: supporters/records.json is broken, starting over");
-    return { users: {}, seen: [] };
-  }
+  if (!obj) return { records: { users: {}, seen: [] }, etag: null };
+  // A damaged record must never be replaced by an empty database.
+  const parsed = JSON.parse(await obj.text()) as Partial<Records>;
+  if (!parsed.users || typeof parsed.users !== "object" || Array.isArray(parsed.users) || !Array.isArray(parsed.seen))
+    throw new Error("Invalid supporter records");
+  if (typeof obj.etag !== "string") throw new Error("Supporter storage lacks conditional version");
+  return { records: parsed as Records, etag: obj.etag };
 }
 
-async function saveRecords(env: Env, records: Records): Promise<void> {
-  const bytes = new TextEncoder().encode(JSON.stringify(records));
-  await env.FILES.put(RECORD_KEY, bytes.buffer as ArrayBuffer);
+export async function loadRecords(env: Env): Promise<Records> {
+  return (await readRecords(env)).records;
+}
+
+// R2 evaluates the ETag precondition atomically. Retrying replays only the pure
+// mutation against the new snapshot, never a Discord role request.
+async function updateRecords<T>(env: Env, mutate: (records: Records) => { changed: boolean; result: T }): Promise<T> {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const { records, etag } = await readRecords(env);
+    const change = mutate(records);
+    if (!change.changed) return change.result;
+    const bytes = new TextEncoder().encode(JSON.stringify(records));
+    const saved = await env.FILES.put(RECORD_KEY, bytes.buffer as ArrayBuffer, {
+      onlyIf: etag === null ? new Headers({ "If-None-Match": "*" }) : { etagMatches: etag },
+    });
+    if (saved !== null) return change.result;
+  }
+  throw new Error("Supporter storage busy");
 }
 
 function sameText(a: string, b: string): boolean {
@@ -93,51 +104,56 @@ export async function handleKofi(request: Request, env: Env, now: number): Promi
   const userId = typeof payment.discord_userid === "string" && /^\d{5,25}$/.test(payment.discord_userid) ? payment.discord_userid : null;
   const name = typeof payment.from_name === "string" ? payment.from_name.slice(0, 64) : undefined;
   if (!userId) {
-    console.log(`Ko-fi: a donation from "${name ?? "?"}" without a linked Discord account, no role given`);
+    console.log("Ko-fi: donation without a linked Discord account, no role given");
     return text("no discord");
   }
   const txId = String(payment.kofi_transaction_id ?? payment.message_id ?? "");
 
-  const records = await loadRecords(env);
-  if (txId && records.seen.includes(txId)) return text("already counted");
-  const old = records.users[userId];
-  const until = Math.max(now, old?.until ?? 0) + SUPPORT_DAYS * DAY;
-  // A first donation from someone who already has the role: it was given by
-  // hand, so remember not to take it back later.
-  let keep = old?.keep === true;
-  if (!old) {
+  if (!txId) return text("missing transaction", 400);
+  const first = (await loadRecords(env)).users[userId];
+  let keep = first?.keep === true;
+  if (!first) {
     try {
       const member = await getMember(env, userId);
       keep = member?.roles.includes(env.SUPPORTER_ROLE_ID) ?? false;
-    } catch (e) {
-      console.error(`Ko-fi: could not check whether ${userId} already had the supporter role`, e);
+    } catch {
+      // Do not guess whether a manually assigned role may later be removed.
+      console.error("Ko-fi: member lookup failed");
+      return text("member lookup unavailable", 503);
     }
   }
-  const record: SupporterRecord = { until, granted: false, name };
-  if (keep) record.keep = true;
-  records.users[userId] = record;
-  if (txId) records.seen = [...records.seen, txId].slice(-SEEN_LIMIT);
-  // Save before talking to Discord, so a Discord failure still leaves the
-  // donation counted (the cron gives the role later).
-  await saveRecords(env, records);
-
+  const counted = await updateRecords(env, records => {
+    if (records.seen.includes(txId)) return { changed: false, result: false };
+    const old = records.users[userId];
+    const record: SupporterRecord = { until: Math.max(now, old?.until ?? 0) + SUPPORT_DAYS * DAY, granted: false, name };
+    if (old?.keep || (!old && keep)) record.keep = true;
+    records.users[userId] = record;
+    records.seen = [...records.seen, txId].slice(-SEEN_LIMIT);
+    return { changed: true, result: true };
+  });
+  if (!counted) return text("already counted");
   try {
-    record.granted = await addRole(env, userId, env.SUPPORTER_ROLE_ID);
-    if (!record.granted) console.error(`Ko-fi: could not give ${userId} the supporter role (not in the server, or the bot's role is too low)`);
-  } catch (e) {
-    console.error(`Ko-fi: giving ${userId} the supporter role failed, the cron will retry`, e);
+    if (await addRole(env, userId, env.SUPPORTER_ROLE_ID)) {
+      await updateRecords(env, records => {
+        const record = records.users[userId];
+        if (!record || record.granted) return { changed: false, result: undefined };
+        record.granted = true;
+        return { changed: true, result: undefined };
+      });
+    } else console.error("Ko-fi: supporter role was not granted");
+  } catch {
+    console.error("Ko-fi: supporter role grant failed, cron will retry");
   }
-  if (record.granted) await saveRecords(env, records);
   // The cape role (capes.ts): founder or supporter cape by the donation day. Never taken back.
   const capeRole = capeRoleFor(env, now);
   if (capeRole) {
     try {
       if (!(await addRole(env, userId, capeRole))) console.error("Ko-fi: could not give the cape role (not in the server, or the bot's role is too low)");
-    } catch (e) {
-      console.error("Ko-fi: giving the cape role failed", e);
+    } catch {
+      console.error("Ko-fi: giving the cape role failed");
     }
   }
-  console.log(`Ko-fi: ${userId} is a supporter until ${new Date(until).toISOString()}${keep ? " (had the role before, it stays after that)" : ""}`);
+  console.log("Ko-fi: donation counted");
   return text("ok");
 }
 
@@ -146,32 +162,37 @@ export async function expireSupporters(env: Env, now: number): Promise<{ removed
   const records = await loadRecords(env);
   let removed = 0;
   let granted = 0;
-  let changed = false;
   for (const [userId, record] of Object.entries(records.users)) {
     try {
-      if (record.until <= now && record.keep) {
-        // The role was theirs before they donated: only forget the days.
-        delete records.users[userId];
-        changed = true;
-        console.log(`Ko-fi: ${userId}'s 30 supporter days are over, role kept (it was given by hand)`);
-      } else if (record.until <= now) {
-        // False means they left the server: nothing left to take back.
-        await removeRole(env, userId, env.SUPPORTER_ROLE_ID);
-        delete records.users[userId];
-        removed++;
-        changed = true;
-        console.log(`Ko-fi: ${userId}'s 30 supporter days are over, role removed`);
-      } else if (!record.granted) {
-        if (await addRole(env, userId, env.SUPPORTER_ROLE_ID)) {
-          record.granted = true;
-          granted++;
-          changed = true;
+      // Compare against the snapshot before each external operation: an intervening
+      // donation must not be overwritten by the cron's old copy.
+      const current = (await loadRecords(env)).users[userId];
+      if (!current || current.until !== record.until) continue;
+      if (record.until <= now) {
+        if (!record.keep) await removeRole(env, userId, env.SUPPORTER_ROLE_ID);
+        const deleted = await updateRecords(env, latest => {
+          if (latest.users[userId]?.until !== record.until) return { changed: false, result: false };
+          delete latest.users[userId];
+          return { changed: true, result: true };
+        });
+        if (!deleted && !record.keep) {
+          // A donation arrived while Discord processed the removal. Restore it;
+          // its persisted granted=false also makes a failed restore retryable.
+          await addRole(env, userId, env.SUPPORTER_ROLE_ID);
         }
+        if (deleted && !record.keep) removed++;
+      } else if (!record.granted && await addRole(env, userId, env.SUPPORTER_ROLE_ID)) {
+        await updateRecords(env, latest => {
+          const live = latest.users[userId];
+          if (!live || live.until !== record.until || live.granted) return { changed: false, result: undefined };
+          live.granted = true;
+          return { changed: true, result: undefined };
+        });
+        granted++;
       }
-    } catch (e) {
-      console.error(`Ko-fi: updating ${userId}'s supporter role failed, next hour tries again`, e);
+    } catch {
+      console.error("Ko-fi: supporter role update failed, next hour tries again");
     }
   }
-  if (changed) await saveRecords(env, records);
   return { removed, granted };
 }

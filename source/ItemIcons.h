@@ -3,6 +3,7 @@
 // (<game>\data\resource_packs\*\textures\items), so no game art ships with MyClient.
 // The pure parts (item id -> texture name, TGA reading) are unit-tested on the host.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -29,6 +30,33 @@ inline std::string TextureName(std::string id)
 
 // Premultiplied BGRA pixels, top row first.
 struct Image { int w = 0, h = 0; std::vector<uint32_t> bgra; };
+
+// The enchantment glint: the icon scaled to size x size (nearest pixel, like Draw) with the game's purple sheen
+// added on its opaque pixels, a diagonal band that moves with `phase` and repeats every 1.0. Clear pixels stay clear.
+inline Image Glinted(const Image& in, int size, float phase)
+{
+    Image out;
+    out.w = out.h = size;
+    out.bgra.assign(static_cast<size_t>(size) * size, 0);
+    if (in.w <= 0 || in.h <= 0 || size <= 0) return out;
+    phase -= std::floor(phase);
+    for (int y = 0; y < size; ++y)
+        for (int x = 0; x < size; ++x) {
+            const uint32_t p = in.bgra[static_cast<size_t>(y * in.h / size) * in.w + x * in.w / size];
+            const uint32_t a = p >> 24;
+            if (!a) continue;
+            float t = (x + y) / (2.0f * size) + phase;
+            t -= std::floor(t);
+            const float band = 1.0f - std::fabs(t - 0.5f) * 2.0f;
+            const float k = (0.3f + 0.5f * band * band) * a / 255.0f;
+            const auto add = [&](int shift, float amount) {
+                const uint32_t c = std::min<uint32_t>(255, ((p >> shift) & 0xFF) + static_cast<uint32_t>(amount * k + 0.5f));
+                return std::min(c, a) << shift;   // premultiplied: no channel above alpha
+            };
+            out.bgra[static_cast<size_t>(y) * size + x] = (a << 24) | add(16, 0x80) | add(8, 0x40) | add(0, 0xCC);
+        }
+    return out;
+}
 
 inline void Premultiply(Image& image)
 {
@@ -109,7 +137,7 @@ namespace fs = std::filesystem;
 // (premultiply = false: plain BGRA, the colour under see-through pixels kept).
 inline bool DecodeWic(const std::wstring& path, Image& out, bool premultiply = true)
 {
-    static const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) || true;
+    thread_local const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) || true;   // each thread's own
     (void)com;
     IWICImagingFactory* factory = nullptr;
     IWICBitmapDecoder* decoder = nullptr;
@@ -138,7 +166,7 @@ inline bool DecodeWic(const std::wstring& path, Image& out, bool premultiply = t
 // premultiplied BGRA. Used for the client logo, which has no icon size for every place it is drawn.
 inline bool DecodeWicMemory(const void* data, size_t size, int w, int h, Image& out)
 {
-    static const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) || true;
+    thread_local const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) || true;   // each thread's own
     (void)com;
     IWICImagingFactory* factory = nullptr;
     IWICStream* stream = nullptr;
@@ -174,7 +202,7 @@ inline bool DecodeWicMemory(const void* data, size_t size, int w, int h, Image& 
 // 1024 pixels, so wide or large icons used to show the letter tile instead.
 inline bool DecodeWicSquare(const std::wstring& path, int size, Image& out)
 {
-    static const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) || true;
+    thread_local const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) || true;   // each thread's own
     (void)com;
     IWICImagingFactory* factory = nullptr;
     IWICBitmapDecoder* decoder = nullptr;
@@ -219,7 +247,7 @@ inline bool DecodeWicSquare(const std::wstring& path, int size, Image& out)
 }
 
 // One loaded icon plus the bitmap used to draw it (created on first use).
-struct Icon { Image image; HBITMAP bitmap = nullptr; bool tried = false; };
+struct Icon { Image image; HBITMAP bitmap = nullptr; bool tried = false; fs::path from; };   // from: the pack folder it was read from
 
 // Square size x size copy of a premultiplied image, each pixel the average of the source area it covers.
 inline Image Shrink(const Image& in, int size)
@@ -267,7 +295,7 @@ inline bool MakeBitmap(Icon& icon)
 // Finds <texture>.png / .tga (textures\items, then textures\ui): first in the player's active resource
 // packs (highest priority first), then under the game's own data\resource_packs (the "vanilla" pack first).
 inline bool LoadTexture(const std::wstring& gameDir, const std::vector<fs::path>& activePacks,
-                        const std::string& texture, Image& out)
+                        const std::string& texture, Image& out, fs::path& from)
 {
     std::error_code ec;
     const fs::path packs = fs::path(gameDir) / L"data" / L"resource_packs";
@@ -280,6 +308,7 @@ inline bool LoadTexture(const std::wstring& gameDir, const std::vector<fs::path>
     for (const auto& root : roots)
         for (const wchar_t* folder : {L"items", L"ui"}) {
             const fs::path base = root / L"textures" / folder / name;
+            from = root;
             if (fs::is_regular_file(base.wstring() + L".png", ec) && DecodeWic(base.wstring() + L".png", out)) return true;
             if (fs::is_regular_file(base.wstring() + L".tga", ec)) {
                 std::ifstream in(fs::path(base.wstring() + L".tga"), std::ios::binary);
@@ -288,6 +317,15 @@ inline bool LoadTexture(const std::wstring& gameDir, const std::vector<fs::path>
             }
         }
     return false;
+}
+
+// An item's flat picture, leather armour in its colour. False when no pack has one.
+inline bool LoadItem(const std::wstring& gameDir, const std::vector<fs::path>& activePacks, const std::string& itemId, Image& out, fs::path& from)
+{
+    const std::string texture = TextureName(itemId);
+    if (!LoadTexture(gameDir, activePacks, texture, out, from)) { out = {}; return false; }
+    if (texture.rfind("leather_", 0) == 0) TintLeather(out);
+    return true;
 }
 
 // Icons by texture name, for one game folder and pack list (cleared when either changes). Misses are remembered too.
@@ -308,8 +346,7 @@ public:
         auto& icon = icons_[TextureName(itemId)];
         if (!icon.tried) {
             icon.tried = true;
-            if (!LoadTexture(gameDir, packs_, TextureName(itemId), icon.image)) icon.image = {};
-            else if (TextureName(itemId).rfind("leather_", 0) == 0) TintLeather(icon.image);
+            LoadItem(gameDir, packs_, itemId, icon.image, icon.from);
         }
         return MakeBitmap(icon) ? &icon : nullptr;
     }
@@ -320,7 +357,11 @@ public:
 class FileCache {
     std::map<std::wstring, Icon> icons_;
 public:
-    ~FileCache() { for (auto& [path, icon] : icons_) if (icon.bitmap) DeleteObject(icon.bitmap); }
+    ~FileCache() { Clear(); }
+    void Clear() {
+        for (auto& [path, icon] : icons_) if (icon.bitmap) DeleteObject(icon.bitmap);
+        icons_.clear();
+    }
     // nullptr when the file is missing or unreadable.
     const Icon* Get(const fs::path& file, int size) {
         auto& icon = icons_[file.wstring() + L"|" + std::to_wstring(size)];
@@ -344,6 +385,29 @@ inline void Draw(HDC hdc, const Icon& icon, int x, int y, int size)
     SetStretchBltMode(hdc, oldMode);
     SelectObject(source, old);
     DeleteDC(source);
+}
+// The icon with the enchantment glint (Glinted), at x, y and size x size.
+inline void DrawGlinted(HDC hdc, const Icon& icon, int x, int y, int size, float phase)
+{
+    const Image g = Glinted(icon.image, size, phase);
+    if (g.bgra.empty()) return;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = size;
+    info.bmiHeader.biHeight = -size;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(hdc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits) { if (bitmap) DeleteObject(bitmap); return; }
+    std::memcpy(bits, g.bgra.data(), g.bgra.size() * sizeof(uint32_t));
+    HDC source = CreateCompatibleDC(hdc);
+    HGDIOBJ old = SelectObject(source, bitmap);
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    AlphaBlend(hdc, x, y, size, size, source, 0, 0, size, size, blend);
+    SelectObject(source, old);
+    DeleteDC(source);
+    DeleteObject(bitmap);
 }
 #endif
 

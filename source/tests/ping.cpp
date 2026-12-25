@@ -38,7 +38,7 @@ int main()
     assert(Average({100, 10, 20, 30, 40, 50}, 5, mean) && mean == 30);   // only the latest 5
     // ---- shared "Server" record (DLL -> HUD) ----
     using namespace MyClientFeatures;
-    static_assert(sizeof(Server) == 80 && sizeof(Stats) == 48 && sizeof(Shared) == 1608 && Version == 17);
+    static_assert(sizeof(Server) == 80 && sizeof(Stats) == 48 && sizeof(Shared) == 1936 && Version == 25);
     Server server{};
     SetServer(server, "1.2.3.4", 19132, 0, 1000);
     char host[64]; uint32_t port = 0;

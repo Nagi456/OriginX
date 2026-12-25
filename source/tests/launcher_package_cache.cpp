@@ -25,7 +25,7 @@ int main()
     // eviction: count limit, least recently used first
     const uint64_t G = 1024ull * 1024 * 1024;
     std::vector<Entry> e{{"26.45.1", 2 * G, 10}, {"26.51.1", 2 * G, 30}, {"26.60.5", 2 * G, 20}, {"26.62.1", 2 * G, 40}};
-    auto out = ToEvict(e, {});
+    auto out = ToEvict(e, {}, 3);
     assert(out.size() == 1 && out[0] == "26.45.1");
     // under both limits: nothing
     assert(ToEvict({e[0], e[1]}, {}).empty());
@@ -33,10 +33,10 @@ int main()
     out = ToEvict({{"a1", 12 * G, 1}, {"a2", 12 * G, 2}}, {});
     assert(out.size() == 1 && out[0] == "a1");
     // keep is never evicted, the next oldest goes instead
-    out = ToEvict(e, {"26.45.1"});
+    out = ToEvict(e, {"26.45.1"}, 3);
     assert(out.size() == 1 && out[0] == "26.60.5");
     // keep everything: stays over the limit, nothing chosen
-    assert(ToEvict(e, {"26.45.1", "26.51.1", "26.60.5", "26.62.1"}).empty());
+    assert(ToEvict(e, {"26.45.1", "26.51.1", "26.60.5", "26.62.1"}, 3).empty());
     // custom limits
     out = ToEvict(e, {}, 1, ~0ull);
     assert(out.size() == 3 && out[0] == "26.45.1" && out[1] == "26.60.5" && out[2] == "26.51.1");
@@ -64,5 +64,12 @@ int main()
     assert(c.developmentMode && c.loose());
     assert(!ParseSwitchCheck("Installed: 1.26.6005.0 (Store)\nDevelopment mode registration: False\n").loose());
 
+    // Every version the client supports stays saved (2026-12-01 author: versions were downloaded again each switch).
+    // Four versions of about 3 GB: switching to one of them (one more room made before its download) deletes none.
+    {
+        const uint64_t gb = 1024ull * 1024 * 1024;
+        std::vector<Entry> four = {{"1.26.4501.0", 3 * gb, 1}, {"1.26.5101.0", 3 * gb, 2}, {"1.26.6005.0", 3 * gb, 3}, {"1.26.6201.0", 3 * gb, 4}};
+        assert(ToEvict(four, {"1.26.4501.0"}, DefaultMaxVersions - 1).empty());
+    }
     std::cout << "launcher_package_cache: ok\n";
 }

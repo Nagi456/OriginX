@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # One command to build MyClientData.dll (per game version) and the HUD in a Claude Code cloud container (MyClient-full).
-#   bash source/tools/cloud_build.sh [--games "26.51.1 26.60.5 26.45.1"] [--no-standalone] [--skip-hud]
+#   bash source/tools/cloud_build.sh [--games "26.51.1 26.60.5 26.45.1 26.62.1 26.70.3 26.71.1"] [--no-standalone] [--skip-hud]
 # Idempotent: what is already installed/cached is skipped. Prints OK or FAILED last. Output: source/build/client[-<game>]-standalone/MyClientData.dll,
 # source/build/MyClient.exe. Never publishes.
 # Why each step (found 2026-11-16): the container has clang-cl-18 but no `clang-cl`; codeload.github.com is blocked (403) but
 # `git clone` works -> cloud_build_prep.py clones the SDK and skips the download; MSVC comes from xwin (cargo install, then splat);
 # MSVC's STL asks for Clang 19, so /D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH goes in via the CL variable; the HUD needs MinGW (apt).
 set -uo pipefail
-games="26.51.1 26.60.5 26.45.1"; standalone="--standalone"; hud=1
+games="26.51.1 26.60.5 26.45.1 26.62.1 26.70.3 26.71.1"; standalone="--standalone"; hud=1
 while [ $# -gt 0 ]; do case "$1" in
   --games) games="$2"; shift;; --no-standalone) standalone="";; --skip-hud) hud=0;;
   *) echo "unknown argument: $1" >&2; exit 2;; esac; shift; done
@@ -43,7 +43,10 @@ fi
 
 export CL="/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
 for g in $games; do
-  if [ "$g" = "26.45.1" ] && [ -z "$standalone" ]; then step "DLL $g: skipped (standalone only; borrowed SDK layouts)"; continue; fi
+  if [[ ( "$g" == "26.45.1" || "$g" == "26.62.1" || "$g" == "26.70.3" || "$g" == "26.71.1" ) && -z "$standalone" ]]; then
+    step "DLL $g: skipped (standalone only; borrowed SDK layouts)"
+    continue
+  fi
   step "DLL $g"
   (cd "$src" && python3 tools/cloud_build_prep.py "$g" $standalone --msvc-root "$cache/msvc") || fail "DLL $g"
   d="build/client"; [ "$g" != "26.51.1" ] && d="build/client-$g"; [ -n "$standalone" ] && d="$d-standalone"

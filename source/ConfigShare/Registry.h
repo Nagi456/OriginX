@@ -4,6 +4,7 @@
 // Windows-independent: do not include <windows.h> here.
 #pragma once
 
+#include "../HudRelease.h"
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -69,6 +70,22 @@ inline constexpr Field kFields[] = {
     {38, "mod.java_chat", Category::Modules, Kind::Bool, 0, 1, 1, 0},
     {39, "mod.minimap", Category::Modules, Kind::Bool, 0, 1, 1, 0},
     {40, "mod.combo", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {41, "mod.block_animation", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {42, "mod.game_language", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {43, "mod.motion_blur", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {44, "mod.auto_jump", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {45, "mod.auto_sneak", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {46, "mod.auto_sprint", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {47, "mod.death_coords", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {48, "mod.potion_effects", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {49, "mod.fov_changer", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {50, "mod.paper_doll", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {51, "mod.fog_color", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {52, "mod.freelook", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {53, "mod.custom_inventory", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {54, "mod.camera_tilt", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {55, "mod.schematic", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {56, "mod.inventory_hud", Category::Modules, Kind::Bool, 0, 1, 1, 0},
     {104, "hud.keystrokes.x", Category::Hud, Kind::Int, 0, 10000, 1, 0},
     {105, "hud.keystrokes.y", Category::Hud, Kind::Int, 0, 10000, 1, 0},
     {106, "hud.keystrokes.scale", Category::Hud, Kind::Int, 50, 300, 1, 0},
@@ -126,6 +143,15 @@ inline constexpr Field kFields[] = {
     {176, "hud.combo.x", Category::Hud, Kind::Int, 0, 10000, 1, 0},
     {177, "hud.combo.y", Category::Hud, Kind::Int, 0, 10000, 1, 0},
     {178, "hud.combo.scale", Category::Hud, Kind::Int, 50, 300, 1, 0},
+    {180, "hud.potion_effects.x", Category::Hud, Kind::Int, 0, 10000, 1, 0},
+    {181, "hud.potion_effects.y", Category::Hud, Kind::Int, 0, 10000, 1, 0},
+    {182, "hud.potion_effects.scale", Category::Hud, Kind::Int, 50, 300, 1, 0},
+    {184, "hud.paper_doll.x", Category::Hud, Kind::Int, 0, 10000, 1, 0},
+    {185, "hud.paper_doll.y", Category::Hud, Kind::Int, 0, 10000, 1, 0},
+    {186, "hud.paper_doll.scale", Category::Hud, Kind::Int, 50, 300, 1, 0},
+    {188, "hud.inventory_hud.x", Category::Hud, Kind::Int, 0, 10000, 1, 0},
+    {189, "hud.inventory_hud.y", Category::Hud, Kind::Int, 0, 10000, 1, 0},
+    {190, "hud.inventory_hud.scale", Category::Hud, Kind::Int, 50, 250, 1, 0},
     {300, "theme.dark", Category::Theme, Kind::Bool, 0, 1, 1, 0},
     {301, "theme.accent", Category::Theme, Kind::Int, 0, 7, 1, 0},
     {302, "theme.light", Category::Theme, Kind::Int, 0, 6, 1, 0},
@@ -173,6 +199,7 @@ inline constexpr size_t kFieldCount = sizeof(kFields) / sizeof(kFields[0]);
 
 inline const Field* FindById(uint16_t id)
 {
+    if (!HudRelease::kReplay && id == 22) return nullptr;   // a code from a test build: not a setting of this release
     for (const auto& f : kFields)
         if (f.id == id) return &f;
     return nullptr;

@@ -52,6 +52,7 @@ inline uint64_t NowMicros() {
 }
 // `at` and `now` in microseconds (NowMicros).
 inline bool Fresh(uint64_t at, uint64_t now) { return at != 0 && at <= now && now - at <= StaleMs * 1000; }
+inline void Invalidate(Shared& s) { s.at = 0; s.active = 0; s.count = 0; }
 
 // The replay's position at `now` (microseconds): `timeMs` was the position when it was taken at `at`; it runs on at
 // `speed` unless paused (never backwards).
@@ -120,7 +121,7 @@ public:
     }
     bool Lock() {
         const DWORD result = WaitForSingleObject(mutex_, 0);
-        if (result == WAIT_ABANDONED) { ReleaseMutex(mutex_); return false; }
+        if (result == WAIT_ABANDONED) { Invalidate(*data_); ReleaseMutex(mutex_); return false; }
         return result == WAIT_OBJECT_0;
     }
     void Unlock() { ReleaseMutex(mutex_); }

@@ -120,12 +120,19 @@ describe("POST /kofi/webhook", () => {
     expect((await loadRecords(env)).users["123456789012345678"].keep).toBeUndefined();
   });
 
-  it("keeps the donation when Discord fails, for the cron to retry", async () => {
-    vi.stubGlobal("fetch", fakeFetch(() => new Response("x", { status: 500 })).fn);
+  it("keeps the donation when Discord role assignment fails, for the cron to retry", async () => {
+    vi.stubGlobal("fetch", fakeFetch(call => call.method === "PUT" ? new Response("x", { status: 500 }) : json({ roles: [], user: { username: "test user" } })).fn);
     vi.spyOn(console, "error").mockImplementation(() => {});
     const env = envWith();
     expect((await post(payment(), env)).status).toBe(200);
     expect((await loadRecords(env)).users["123456789012345678"].granted).toBe(false);
+  });
+
+  it("asks the webhook to retry if existing role ownership cannot be checked", async () => {
+    vi.stubGlobal("fetch", fakeFetch(() => new Response("x", { status: 500 })).fn);
+    const env = envWith();
+    expect((await post(payment(), env)).status).toBe(503);
+    expect((await loadRecords(env)).seen).toEqual([]);
   });
 });
 
@@ -187,5 +194,64 @@ describe("hourly supporter check", () => {
     const puts = f.calls.filter((c) => c.method === "PUT").map((c) => c.url);
     expect(puts.some((u) => u.endsWith("/roles/300"))).toBe(true);
     expect(puts.some((u) => u.endsWith("/roles/601"))).toBe(true);
+  });
+});
+
+
+describe("concurrent supporter updates", () => {
+  it("counts two simultaneous donations to one member without losing days", async () => {
+    vi.stubGlobal("fetch", discord().fn);
+    const env = envWith();
+    await Promise.all([post(payment(), env), post(payment({ kofi_transaction_id: "tx-2" }), env)]);
+    const records = await loadRecords(env);
+    expect(records.users["123456789012345678"].until).toBe(NOW + 60 * DAY);
+    expect(records.seen.sort()).toEqual(["tx-1", "tx-2"]);
+  });
+  it("keeps an extension that arrives while expiry is removing the role", async () => {
+    let removalStarted!: () => void;
+    let finishRemoval!: () => void;
+    const started = new Promise<void>(resolve => { removalStarted = resolve; });
+    const finish = new Promise<void>(resolve => { finishRemoval = resolve; });
+    vi.stubGlobal("fetch", fakeFetch(async call => {
+      if (call.method === "DELETE") {
+        removalStarted();
+        await finish;
+      }
+      return new Response(null, { status: 204 });
+    }).fn);
+    const env = envWith({ [RECORD_KEY]: JSON.stringify({
+      users: { "123456789012345678": { until: NOW - 1, granted: true } }, seen: [],
+    }) });
+    const expiry = expireSupporters(env, NOW);
+    await started;
+    try {
+      expect((await post(payment(), env)).status).toBe(200);
+    } finally {
+      finishRemoval();
+    }
+    await expiry;
+    const records = await loadRecords(env);
+    expect(records.users["123456789012345678"].until).toBe(NOW + 30 * DAY);
+    expect(records.seen).toEqual(["tx-1"]);
+  });
+  it("counts simultaneous delivery of the same transaction once", async () => {
+    vi.stubGlobal("fetch", discord().fn);
+    const env = envWith();
+    await Promise.all([post(payment(), env), post(payment(), env)]);
+    const records = await loadRecords(env);
+    expect(records.users["123456789012345678"].until).toBe(NOW + 30 * DAY);
+    expect(records.seen).toEqual(["tx-1"]);
+  });
+  it("does not log donor identity or Discord error response bodies", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", fakeFetch(() => new Response("private-response", { status: 500 })).fn);
+    await post(payment({ discord_userid: "" }));
+    await post(payment());
+    const output = JSON.stringify([...log.mock.calls, ...error.mock.calls]);
+    expect(output).not.toContain("Nagi");
+    expect(output).not.toContain("123456789012345678");
+    expect(output).not.toContain("private-response");
+    log.mockRestore(); error.mockRestore();
   });
 });

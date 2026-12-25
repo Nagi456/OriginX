@@ -110,6 +110,16 @@ int main()
         Out list; list.Raw(Header(FreeCam::PlayerList)); list.VarU64(4);
         list.VarU64(0); list.U8(1); list.Raw(std::string(16, 'r'));        // a removal: UUID only
         list.Raw(entry('a', 5, "Other")); const std::string mine = entry('b', -3, "Me"); list.Raw(mine); list.Raw(entry('c', 9, "Third"));
+        // 2026-11-30: by name (Hive lists players under ids other than StartGame's): the Login's name finds it.
+        {
+            const std::string login = std::string("\x01junk eyJhbGciOiJFUzM4NCJ9.") + "eyJleHRyYURhdGEiOnsiZGlzcGxheU5hbWUiOiJTaG93biIsIlhVSUQiOiIxIn19" + ".sig eyJhbGciOiJFUzM4NCJ9." + "eyJUaGlyZFBhcnR5TmFtZSI6IlJlY29yZGVyIiwieCI6MX0" + ".sig";
+            assert(FreeCam::LoginName(login) == "Shown" || FreeCam::LoginName(login) == "Recorder");
+            assert(FreeCam::LoginName(std::string("eyJhbGciOiJFUzM4NCJ9.") + "eyJleHRyYURhdGEiOnsiZGlzcGxheU5hbWUiOiJTaG93biIsIlhVSUQiOiIxIn19" + ".x") == "Shown");
+            assert(FreeCam::LoginName("no tokens") == "");
+            FreeCam::Player byName;
+            assert(FreeCam::FindPlayer(list.b, 999, byName, "Me") && byName.name == "Me" && byName.uuid == std::string(16, 'b'));
+            assert(!FreeCam::FindPlayer(list.b, 999, byName = {}, "Nobody") && byName.record.empty());
+        }
         FreeCam::Player found;
         assert(FreeCam::FindPlayer(list.b, -3, found) && found.name == "Me" && found.record == mine && found.uuid == std::string(16, 'b'));
         assert(!FreeCam::FindPlayer(list.b, 4, found) || found.name == "Me");
@@ -135,10 +145,10 @@ int main()
         Out send; send.VarU64(1); send.VarU64(11); send.Raw("downloading"); send.U16le(0);
         assert(PackResponseStatus(In(send.b)) == PackStatus::SendPacks);
         assert(PackResponseStatus(In(std::string())) == 0);
-        // the recorded NetworkSettings with the compression threshold raised, everything else kept
+        // the recorded NetworkSettings with the compression threshold raised and no algorithm, everything else kept
         Out ns; ns.Raw(Header(Id::NetworkSettings)); ns.U16le(1); ns.U16le(0); ns.U8(0); ns.U8(0); ns.F32le(0.f);
         const std::string patched = UncompressedSettings(ns.b);
-        In p(patched); p.VarU64(); assert(p.U16le() == 0xFFFF && patched.size() == ns.b.size() && patched.substr(4) == ns.b.substr(4));
+        In p(patched); p.VarU64(); assert(p.U16le() == 0xFFFF && p.U16le() == 0xFFFF && patched.size() == ns.b.size() && patched.substr(6) == ns.b.substr(6));
     }
     // Varints, ACK ranges and frames survive a round trip.
     {
@@ -162,6 +172,9 @@ int main()
     Out pai; pai.F32le(10.f); pai.F32le(90.f); pai.F32le(1.5f); pai.F32le(65.62f); pai.F32le(-3.f); pai.F32le(0); pai.F32le(0); pai.F32le(91.f); pai.Raw("more");
     const std::string authInput = Packet(Id::PlayerAuthInput, pai.b);
     const std::string text = Packet(9, "chat");
+    // The recorded player's own swing, held item and sound (sent by the client; a server never sends them back to it).
+    const std::string swing = Packet(FreeCam::Animate, std::string("\x02\x07", 2)), held = Packet(FreeCam::MobEquipment, "\x07item");
+    const std::string sound = Packet(FreeCam::LevelSoundEvent, "sound"), chatSent = Packet(9, "mine");
     {
         MyClientReplay::Writer w;
         assert(w.Open(path, 1700000000000ull, 0, "26.51.1"));
@@ -172,14 +185,27 @@ int main()
         assert(w.Append(startGame.data(), startGame.size(), 100));
         assert(w.Append(chunk.data(), chunk.size(), 5000));
         assert(w.Append(PlayStatus(3).data(), PlayStatus(3).size(), 6000));
+        MyClientReplay::Writer::Cut earlier;   // a recording saved before in the same session: skipped in playback
+        assert(w.Mark(30000) && w.CutPoint(earlier) && w.Unmark());
         assert(w.Mark(60000));
         assert(w.Append(authInput.data(), authInput.size(), 60500, true));
+        assert(w.Append(swing.data(), swing.size(), 61900, true));
+        assert(w.Append(held.data(), held.size(), 61900, true));
+        assert(w.Append(sound.data(), sound.size(), 61900, true));
+        assert(w.Append(chatSent.data(), chatSent.size(), 61900, true));   // other client packets stay out
         assert(w.Append(text.data(), text.size(), 62000));
         w.Close();
     }
 
+    {
+        // 2026-11-30: a recording without its player's PlayerList entry (Hive: listed under other ids) still gets the
+        // free camera: the viewer starts as a spectator that may fly, and no recorded player is added.
+        Session f;
+        assert(f.Open(std::fopen(path, "rb")) && !f.Rec().HasSelf() && f.FreeCamera());
+    }
     Session s;
     s.port = 19150;
+    s.SetFreeCamera(false);   // this part checks playback from the recorded player's eyes
     assert(s.Open(std::fopen(path, "rb")));
     assert(s.Rec().hasMark && s.Rec().markMs == 60000 && s.Rec().LengthMs() == 2000 && s.Rec().runtimeId == 7);
     assert(s.Rec().packsInfo == info && s.Rec().packStack == stack && s.Rec().networkSettings == settings);
@@ -223,6 +249,12 @@ int main()
         auto g = c.Games();
         assert(g.size() == 7 && g[4] == startGame && g[5] == chunk && g[6] == PlayStatus(3));
     }
+    // The game is still loading the world (2026-12-01, user report: the recording ran on while Replay connected):
+    // the clock waits for SetLocalPlayerAsInitialized (113), the game's own "I am in the world".
+    assert(s.PositionMs() == 0);
+    c.Send(Batch({Packet(113, std::string("\x07", 1))}, true));
+    c.Pump(450);
+    assert(c.Games().size() == 7);
     assert(s.PositionMs() == 450);
     // After the mark: the movement at +500 ms, the chat line at +2000 ms.
     c.Pump(500);
@@ -279,13 +311,189 @@ int main()
     s.SetPaused(false);
     s.SetSpeed(2.f);
     c.Pump(800);                     // 800 ms at x2 passes the chat line
-    assert(c.Games().size() == 11 && c.Games()[10] == text);
+    {
+        auto g = c.Games();
+        assert(g.size() == 14 && g[10] == swing && g[11] == held && g[12] == sound && g[13] == text);
+    }
     c.Pump(10);
     assert(s.GetState() == State::Finished && s.PositionMs() == 2000);
     viewerInput(10.f, 90.f, 1.5f, 70.f, -3.f);    // after the end the viewer cannot walk off either
-    assert(c.Games().size() == 12 && heldBack(11));
+    assert(c.Games().size() == 15 && heldBack(14));
     s.Stop(c.now);
     assert(s.GetState() == State::Closed);
+
+    // A recording copied from a session that went on (version 4): an earlier, already saved mark (FormerMark) is
+    // skipped; playback starts at the recording's own mark.
+    {
+        MyClientReplay::Writer w;
+        assert(w.Open(path, 1700000000000ull, 0, "26.51.1"));
+        for (const std::string* p : {&settings, &info, &stack, &startGame}) assert(w.Append(p->data(), p->size(), 10));
+        assert(w.Mark(1000) && w.Append(text.data(), text.size(), 1500));
+        MyClientReplay::Writer::Cut cut;
+        assert(w.CutPoint(cut) && w.Unmark());
+        assert(w.Mark(3000) && w.Append(text.data(), text.size(), 3500));
+        w.Close();
+        Session again;
+        assert(again.Open(std::fopen(path, "rb")) && again.Rec().markMs == 3000 && again.Rec().LengthMs() == 500);
+    }
+
+    // First person, smooth view: the first pose straight away, the next one reached in steps over the time between
+    // the two (about every 8 ms), a teleport (more than 8 blocks) straight away again.
+    {
+        const auto pose = [&](float x) {
+            Out o; o.F32le(0); o.F32le(350.f + x); o.F32le(x); o.F32le(65.f); o.F32le(0); o.F32le(0); o.F32le(0); o.F32le(350.f + x); o.Raw("more");
+            return Packet(Id::PlayerAuthInput, o.b);
+        };
+        {
+            MyClientReplay::Writer w;
+            assert(w.Open(path, 1700000000000ull, 0, "26.51.1"));
+            for (const std::string* p : {&settings, &info, &stack, &startGame}) assert(w.Append(p->data(), p->size(), 10));
+            assert(w.Append(PlayStatus(3).data(), PlayStatus(3).size(), 20));
+            assert(w.Mark(1000));
+            const std::string a = pose(0), b = pose(1), c = pose(40);
+            assert(w.Append(a.data(), a.size(), 1100, true) && w.Append(b.data(), b.size(), 1150, true) && w.Append(c.data(), c.size(), 1300, true));
+            assert(w.Append(text.data(), text.size(), 1400));
+            w.Close();
+        }
+        Session t;
+        t.port = 19151;
+        t.SetFreeCamera(false);
+        assert(t.Open(std::fopen(path, "rb")));
+        Client d{t, 1000, 0, 0, 0, {}, {}, {}, false};
+        { Out o; o.U8(Msg::OpenRequest1); PutMagic(o); o.U8(11); o.Raw(std::string(1300, '\0')); d.Datagram(o.b); }
+        { Out o; o.U8(Msg::OpenRequest2); PutMagic(o); PutAddress(o, 0x7f000001, 19151); o.U16be(1200); o.U64be(2); d.Datagram(o.b); }
+        { Out o; o.U8(Msg::ConnectionRequest); o.U64be(2); o.U64be(1234); o.U8(0); d.Send(o.b); }
+        d.Pump(1);
+        { Out o; o.U8(Msg::NewIncoming); d.Send(o.b); }
+        d.Send(Batch({Packet(Id::RequestNetworkSettings, std::string("\x00\x00\x03\x20", 4))}, false));
+        d.Pump(1);
+        d.SendSplit("\xfe\x00" + std::string(5000, 'L'), 1000);
+        d.Pump(1);
+        d.Send(Batch({Packet(Id::PackResponse, std::string("\x03\x00\x00", 3))}, true));
+        d.Pump(1);
+        d.Send(Batch({Packet(Id::PackResponse, std::string("\x04\x00\x00", 3))}, true));
+        d.Pump(1);
+        assert(t.GetState() == State::Playing);
+        d.Send(Batch({Packet(113, std::string("\x07", 1))}, true));   // the game is in the world
+        const auto moves = [&] {   // the x of every MovePlayer so far
+            std::vector<float> xs;
+            for (const auto& g : d.Games()) if (GameId(g) == Id::MovePlayer) { In m = Body(g); m.VarU64(); xs.push_back(m.F32le()); }
+            return xs;
+        };
+        d.Pump(100);   // the first pose: straight there
+        assert(moves().size() == 1 && moves()[0] == 0.f);
+        for (int i = 0; i < 20; i++) d.Pump(5);   // the second pose (+150 ms) is reached over 50 ms, in steps
+        std::vector<float> xs = moves();
+        assert(xs.size() >= 4 && xs[1] > 0.f && xs[1] < 1.f && xs.back() == 1.f);
+        for (size_t i = 1; i < xs.size(); i++) assert(xs[i] > xs[i - 1]);
+        d.Pump(150);   // the third pose is 39 blocks away (a teleport): straight there, no steps in between
+        xs = moves();
+        assert(xs.back() == 40.f && xs[xs.size() - 2] == 1.f);
+    }
+
+    // The pre-mark fast-forward must bound batches of replayed outbound packets too.
+    {
+        MyClientReplay::Writer w;
+        assert(w.Open(path, 0, 0, "26.51.1"));
+        for (const auto& packet : {info, stack, startGame}) assert(w.Append(packet.data(), packet.size(), 0));
+        const std::string outbound = Packet(FreeCam::Animate, std::string(1024, 'a'));
+        for (unsigned i = 0; i < 600; ++i) assert(w.Append(outbound.data(), outbound.size(), i + 1, true));
+        assert(w.Mark(1000)); w.Close();
+        Session t; t.SetFreeCamera(false); assert(t.Open(std::fopen(path, "rb")));   // own swings are sent in first person
+        Client d{t, 1000, 0, 0, 0, {}, {}, {}, false};
+        { Out o; o.U8(Msg::OpenRequest1); PutMagic(o); o.U8(11); o.Raw(std::string(1300, '\0')); d.Datagram(o.b); }
+        { Out o; o.U8(Msg::OpenRequest2); PutMagic(o); PutAddress(o, 0x7f000001, 19151); o.U16be(1200); o.U64be(2); d.Datagram(o.b); }
+        { Out o; o.U8(Msg::ConnectionRequest); o.U64be(2); o.U64be(1234); o.U8(0); d.Send(o.b); }
+        d.Pump(1);
+        { Out o; o.U8(Msg::NewIncoming); d.Send(o.b); }
+        d.Send(Batch({Packet(Id::RequestNetworkSettings, "settings")}, false)); d.Pump(1);
+        d.Send(Batch({Packet(Id::Login, "login")}, true)); d.Pump(1);
+        d.Send(Batch({Packet(Id::PackResponse, std::string("\x03\x00\x00", 3))}, true)); d.Pump(1);
+        d.Send(Batch({Packet(Id::PackResponse, std::string("\x04\x00\x00", 3))}, true));
+        for (int i = 0; i < 30; ++i) d.Pump(1);
+        unsigned swings = 0;
+        for (const auto& message : d.messages) {
+            std::vector<std::string> packets;
+            if (ReadBatch(message, true, packets))
+                for (const auto& packet : packets) if (GameId(packet) == FreeCam::Animate) ++swings;
+        }
+        assert(swings == 600);
+        for (const auto& message : d.messages) if (!message.empty() && static_cast<uint8_t>(message[0]) == Msg::Game)
+            assert(message.size() < (270u << 10)); // threshold plus one source packet and batch framing
+    }
+
+    // Diagnostics (2026-12-08: a BDS recording ended in the game's "Block" error): what the game sent back and how
+    // the connection ended, for hud-replay.log.
+    {
+        MyClientReplay::Writer w;
+        assert(w.Open(path, 0, 0, "26.62.1"));
+        for (const auto& packet : {settings, info, stack, startGame}) assert(w.Append(packet.data(), packet.size(), 0));
+        assert(w.Append(PlayStatus(3).data(), PlayStatus(3).size(), 1));
+        assert(w.Mark(1000)); w.Close();
+        Session t; assert(t.Open(std::fopen(path, "rb")));
+        assert(t.Diagnostics().find("not joined") != std::string::npos);
+        Client d{t, 1000, 0, 0, 0, {}, {}, {}, false};
+        { Out o; o.U8(Msg::OpenRequest2); PutMagic(o); PutAddress(o, 0x7f000001, 19151); o.U16be(1200); o.U64be(2); d.Datagram(o.b); }
+        { Out o; o.U8(Msg::ConnectionRequest); o.U64be(2); o.U64be(1234); o.U8(0); d.Send(o.b); }
+        { Out o; o.U8(Msg::NewIncoming); d.Send(o.b); }
+        d.Send(Batch({Packet(Id::RequestNetworkSettings, "settings")}, false)); d.Pump(1);
+        d.Send(Batch({Packet(Id::Login, "login")}, true)); d.Pump(1);
+        d.Send(Batch({Packet(Id::PackResponse, std::string("\x03\x00\x00", 3))}, true)); d.Pump(1);
+        d.Send(Batch({Packet(Id::PackResponse, std::string("\x04\x00\x00", 3))}, true)); d.Pump(1);
+        d.Pump(100);
+        // ClientCacheBlobStatus: 2 misses, then 1 hit (each an 8-byte blob id); a SubChunkRequest; the game's own
+        // Disconnect with its reason; then the RakNet goodbye.
+        Out blobs; blobs.VarU64(2); blobs.Raw(std::string(16, 'm')); blobs.VarU64(1); blobs.Raw(std::string(8, 'h'));
+        d.Send(Batch({Packet(135, blobs.b), Packet(175, "request")}, true));
+        Out bye; bye.VarU64(0); bye.U8(0); bye.VarU64(23); bye.Raw("disconnectionScreen.bad"); bye.VarU64(0);
+        d.Send(Batch({Packet(Id::Disconnect, bye.b)}, true));
+        d.Pump(250);
+        { Out o; o.U8(Msg::Disconnect); d.Send(o.b); }
+        assert(t.GetState() == State::Closed);
+        const std::string text = t.Diagnostics();
+        assert(text.find("blob misses 2, hits 1") != std::string::npos);
+        assert(text.find("135x1") != std::string::npos && text.find("175x1") != std::string::npos);
+        assert(text.find("disconnectionScreen.bad") != std::string::npos);
+        assert(text.find("the game closed the connection 0.3 s after the world data started") != std::string::npos);
+        assert(text.find("reached Finished") != std::string::npos);   // the short recording was played to its end
+        assert(text.find("last sent to the game: ") != std::string::npos && text.find(" 11 ") != std::string::npos);   // StartGame went out
+    }
+
+    // 2026-12-09 author report (test213): after the game's Terracotta error the bar stayed on "Joining..." and no
+    // "Replay ended" line came even after 30 s. A game that goes quiet while still connecting ends the playback too.
+    {
+        Session t; assert(t.Open(std::fopen(path, "rb")));
+        Client d{t, 1000, 0, 0, 0, {}, {}, {}, false};
+        { Out o; o.U8(Msg::OpenRequest2); PutMagic(o); PutAddress(o, 0x7f000001, 19151); o.U16be(1200); o.U64be(2); d.Datagram(o.b); }
+        assert(t.GetState() == State::Connecting);
+        d.Pump(14000);
+        assert(t.GetState() == State::Connecting);
+        d.Pump(2000);
+        assert(t.GetState() == State::Closed);
+        const std::string text = t.Diagnostics();
+        assert(text.find("reached Connecting") != std::string::npos);
+        assert(text.find("nothing from the game for 15 s") != std::string::npos);
+    }
+
+    // 2026-12-09 (test214): "not joined (the game never connected)" although the game was asked to join 127.0.0.1:19150.
+    // The line now says what the game did send before the connection: pings, open requests (RakNet protocol, size),
+    // and what could not be sent back or was ignored.
+    {
+        Session t; assert(t.Open(std::fopen(path, "rb")));
+        Client d{t, 1000, 0, 0, 0, {}, {}, {}, false};
+        { Out o; o.U8(Msg::UnconnectedPing); o.U64be(5); PutMagic(o); o.U64be(2); d.Datagram(o.b); }
+        { Out o; o.U8(Msg::OpenRequest1); PutMagic(o); o.U8(11); o.Raw(std::string(1000, '\0')); d.Datagram(o.b); }
+        { Out o; o.U8(Msg::OpenRequest1); PutMagic(o); o.U8(11); o.Raw(std::string(500, '\0')); d.Datagram(o.b); }
+        t.NoteSendFailed(10054);
+        t.NoteIgnored();
+        assert(t.GetState() == State::Waiting);
+        const std::string text = t.Diagnostics();
+        assert(text.find("not joined (the game never connected)") != std::string::npos);
+        assert(text.find("pings 1, open request 1 x2 (RakNet 11, 518 bytes), open request 2 x0") != std::string::npos);
+        assert(text.find("send failed 1 (last error 10054), ignored 1") != std::string::npos);
+        Session quiet; assert(quiet.Open(std::fopen(path, "rb")));
+        assert(quiet.Diagnostics().find("pings 0, open request 1 x0, open request 2 x0") != std::string::npos);
+    }
 
     // Files the player refuses.
     {
@@ -293,5 +501,10 @@ int main()
         Session bad; assert(!bad.Open(std::fopen(path, "rb")) && !bad.Rec().error.empty());
     }
     std::remove(path);
+    // Time of day: SetTime (id 10) with the time as a signed varint.
+    {
+        const std::string p = MyClientReplayServer::FreeCam::SetTimePacket(6000);
+        assert(p == std::string("\x0a\xe0\x5d", 3));
+    }
     std::puts("replay server ok");
 }

@@ -1,163 +1,230 @@
 #pragma once
-// Frame Generation timing (DLL render thread). Kept free of Windows / D3D so tests/framegen.cpp can run it.
+// Frame Generation's decisions (test344 rebuild, docs/superpowers/specs/2026-12-24-frame-generation-rebuild-design.md).
+// Free of Windows / D3D so tests/framegen.cpp can run it.
 //
-// Each game frame N reaches Present once. With Frame Generation on, that one call shows (multiplier - 1)
-// made-up frames between N-1 and N and then N itself. For the extra frames to look smooth they must be
-// spread over the game's frame interval, so the presenter thread waits between them (the game's own thread
-// does not wait, or its frames would get that much longer): the wait is the average interval
-// divided by the multiplier. With V-Sync the presents are spaced by the display already, so nothing waits.
-//
-// The game's next Present waits until the presenter is done, so the made-up frames must fit in the game's own
-// frame time: the interval is measured without the time the game was held, and a made-up frame that would not
-// finish before the game's next frame is skipped (Fits). Otherwise x3 held the game for its second made-up frame,
-// the game ran slower and the presented frame rate hardly went up over x2.
+// Control says whether extra pictures are made: only while the game is really slower than the screen. The rest of the time
+// a frame takes exactly the path it takes with Frame Generation off.
+// ScreenGate is the screen's clock. While Control is on, a thread of its own shows one picture for each place the screen
+// has: a made-up one of that very moment (PictureFor), or the game's own. The game's thread never waits for it.
+// AddedFps is the number the FPS HUD adds to the game's FPS. It is worked out from two measured times and stays the same.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <string>
+#include <utility>
+#include "PresentPolicy.h"
 
 namespace MyClientFrameGen {
+
+enum class CaptureResult { Failed, First, Pair };
+constexpr CaptureResult CaptureOutcome(bool submitted, bool hasPrevious) {
+    if (!submitted) return CaptureResult::Failed;
+    return hasPrevious ? CaptureResult::Pair : CaptureResult::First;
+}
 constexpr double MaxGapMs = 50;        // a longer gap (loading, a hitch): interpolating would show a wrong picture
-constexpr double MaxWaitMs = 1000.0 / 30;
 
+// The average time between two game frames.
 class Pacer {
-    double last_ = 0;    // ms, entry of the previous game frame's Present
-    double avg_ = 0;     // ms, average interval between game frames
-    double gap_ = 0;     // ms, the latest interval
-    double held_ = 0;    // ms, how long the previous game frame's Present waited for the presenter
+    double last_ = 0, avg_ = 0, gap_ = 0;   // ms
 public:
-    void Reset() { last_ = avg_ = gap_ = held_ = 0; }
-    // Entry of a game frame's Present (milliseconds from any steady clock).
-    void Frame(double nowMs) {
-        if (last_ <= 0 || nowMs <= last_) { last_ = nowMs; gap_ = 0; held_ = 0; return; }
-        gap_ = nowMs - last_;
+    void Reset() { *this = {}; }
+    void Frame(double nowMs) {   // entry of a game frame's Present
+        gap_ = last_ > 0 && nowMs > last_ ? nowMs - last_ : 0;
         last_ = nowMs;
-        const double own = std::max(gap_ - held_, gap_ * 0.25);   // the game's own frame time
-        held_ = 0;
-        if (gap_ > MaxGapMs) return;   // a hitch does not drag the average
-        avg_ = avg_ <= 0 ? own : avg_ + (own - avg_) * 0.1;
+        if (gap_ > 0 && gap_ <= MaxGapMs) avg_ = avg_ <= 0 ? gap_ : avg_ + (gap_ - avg_) * 0.1;
     }
-    // How long this game frame's Present waited for the presenter (left out of the next interval).
-    void Held(double ms) { held_ = ms > 0 ? ms : 0; }
     double AverageMs() const { return avg_; }
-    // Whether this game frame may get made-up frames before it (a previous frame exists and came in time).
+    // Whether this game frame may get made-up pictures before it (a previous frame exists and came in time).
     bool CanGenerate() const { return avg_ > 0 && gap_ > 0 && gap_ <= MaxGapMs; }
-    // How long to wait after each made-up frame, before the next present.
-    double WaitMs(uint32_t multiplier, bool pacing, uint32_t syncInterval) const {
-        if (!pacing || syncInterval > 0 || multiplier < 2 || avg_ <= 0) return 0;
-        return std::min(avg_ / multiplier, MaxWaitMs / multiplier);
+};
+
+// The pictures the screen really takes per second (0 = unknown: 144).
+constexpr double ScreenRate(double displayHz) { return MyClientPresentation::UnderScreenHz(displayHz > 0 ? displayHz : 144.0); }
+
+// The GPU's work that Frame Generation has handed over and that is not done yet (`pending` command lists). Nothing new is made
+// while it piles up: test312 went on, its slots ran out and everything waited for the GPU, up to 0.5 s, again and again.
+constexpr uint64_t WorkSlots = 16;
+constexpr bool MayMake(uint64_t pending) { return pending <= 6; }
+
+// Whether extra pictures are made now. Counts the game's frames in half-second windows: one hitch, a menu that closes or
+// a slow second changes nothing (test343 went on for a second or two each time). Game thread only.
+class Control {
+public:
+    enum class Change { None, On, Off, TooHeavy, Stopped };
+    static constexpr double WindowMs = 500, SettleMs = 2000, RetryMs = 60000, StopMs = 300, StopsWithinMs = 10000;
+    static constexpr int SlowWindows = 4, FastWindows = 8, TrialWindows = 4;
+private:
+    std::array<double, SlowWindows> recent_{};   // the latest windows' FPS
+    double last_ = 0, windowAt_ = 0, before_ = 0, trialSum_ = 0, blockedUntil_ = 0, blockMs_ = RetryMs, stopAt_ = -1e9;
+    uint32_t frames_ = 0;
+    int slow_ = 0, fast_ = 0, sinceOn_ = 0;
+    bool on_ = false;
+    void Forget() { last_ = windowAt_ = 0; frames_ = 0; slow_ = fast_ = 0; on_ = false; }
+    void Block(double nowMs) {
+        on_ = false;
+        slow_ = 0;
+        blockedUntil_ = nowMs + blockMs_;
+        blockMs_ *= 5;
+    }
+public:
+    bool On() const { return on_; }
+    double FpsBefore() const { return before_; }   // the game's own FPS before it went on, for the log
+    double FpsNow() const { return recent_.back(); }
+    // Every game frame. playing: Frame Generation is on, no menu and the game in front. captured: OBS or Discord is hooked
+    // into the game; two stops within ten seconds then end it (one is a server move or a pack reload).
+    Change Frame(double nowMs, bool playing, double displayHz, bool captured = false) {
+        if (!playing) { const bool was = on_; Forget(); return was ? Change::Off : Change::None; }
+        Change change = Change::None;
+        if (last_ <= 0 || nowMs - last_ > 1000) {   // play starts: chunks and textures still load for a moment
+            if (on_) change = Change::Off;
+            Forget();
+            windowAt_ = nowMs + SettleMs;
+        } else if (nowMs - last_ >= StopMs) {   // a stop says nothing about the game's speed: count from here again
+            last_ = nowMs;
+            windowAt_ = std::max(windowAt_, nowMs);
+            frames_ = 0;
+            if (!on_ || !captured || nowMs - std::exchange(stopAt_, nowMs) >= StopsWithinMs) return Change::None;
+            Block(nowMs);
+            return Change::Stopped;
+        }
+        last_ = nowMs;
+        if (nowMs < windowAt_) return change;
+        ++frames_;
+        if (nowMs - windowAt_ < WindowMs) return change;
+        const double fps = frames_ * 1000.0 / (nowMs - windowAt_), screen = ScreenRate(displayHz);
+        windowAt_ = nowMs;
+        frames_ = 0;
+        std::move(recent_.begin() + 1, recent_.end(), recent_.begin());
+        recent_.back() = fps;
+        if (!on_) {
+            slow_ = fps < screen * 0.9 ? slow_ + 1 : 0;
+            if (slow_ < SlowWindows || nowMs < blockedUntil_) return change;
+            before_ = 0;
+            for (const double f : recent_) before_ += f / SlowWindows;
+            on_ = true;
+            slow_ = fast_ = sinceOn_ = 0;
+            trialSum_ = 0;
+            return Change::On;
+        }
+        // The first window after the switch does not count; then the game must not have become a tenth slower.
+        if (++sinceOn_ > 1 && sinceOn_ <= 1 + TrialWindows) trialSum_ += fps;
+        if (sinceOn_ == 1 + TrialWindows && trialSum_ / TrialWindows < before_ * 0.9) {
+            Block(nowMs);
+            return Change::TooHeavy;
+        }
+        fast_ = fps >= screen ? fast_ + 1 : 0;
+        if (fast_ < FastWindows) return change;
+        on_ = false;
+        return Change::Off;
     }
 };
 
-// How long one present of the presenter thread takes (made-up: make + HUD + present; game frame: copy + HUD +
-// present), averaged. Presenter thread only.
-// A made-up frame is only timed when one is made, so one slow frame (the first after switching on, a hitch) left
-// the estimate high, every later made-up frame was skipped and it never came down (2026-10-28 log: made=9.33 ms
-// for minutes, "2973 made-up skipped" of 2973). After StaleMs without one, the next is made anyway and its time
-// replaces the old estimate.
-constexpr double StaleMs = 1000;
-struct Cost {
-    double made = 0, real = 0;
-    double madeAt = 0;   // ms, when `made` was last measured
-    static void Note(double& avg, double ms) { if (ms >= 0 && ms < MaxGapMs) avg = avg <= 0 ? ms : avg + (ms - avg) * 0.2; }
-    bool Stale(double nowMs) const { return made > 0 && nowMs - madeAt > StaleMs; }
-    void Made(double nowMs, double ms) {
-        if (Stale(nowMs)) made = 0;   // a new measurement after a long time without one
-        Note(made, ms);
-        madeAt = nowMs;
-    }
-};
-// Whether a made-up frame started at `nowMs` still leaves room for the game frame before the game's next
-// frame is expected (`startMs` + `intervalMs`, the job starts when the game's Present hands it over).
-inline bool Fits(double nowMs, double startMs, double intervalMs, const Cost& cost) {
-    if (intervalMs <= 0 || cost.Stale(nowMs)) return true;
-    return nowMs + cost.made + cost.real <= startMs + intervalMs * 0.9;   // a little slack for the game's jitter
+// What goes out at `atMs`, while the game frame that arrived at startMs is the newest one and the next is expected
+// intervalMs later: the made-up picture of that moment (0 = the previous game frame, 1 = the newest), or the game's own
+// when it is nearly there or there is nothing to make one from.
+struct Picture { bool real; float phase; };
+inline Picture PictureFor(double atMs, double startMs, double intervalMs, bool pair) {
+    const double phase = pair && intervalMs > 0 ? std::max(0.0, (atMs - startMs) / intervalMs) : 1.0;
+    return phase >= 0.9 ? Picture{true, 1.f} : Picture{false, static_cast<float>(phase)};
 }
 
-// How many made-up frames each game frame gets (presenter thread). Fits alone decided frame by frame: at x3 with
-// made + real just under the game's frame time, some game frames got two made-up frames and the next ones one
-// (2026-10-28 log: x3, "1787 made-up skipped" of 4376), so the picture came at uneven steps. The count is planned
-// up front from the measured cost and spaced evenly over the frame; it goes down after a few frames that do not
-// fit and up again only after a run of frames with room, so it does not flip every frame.
-// How many made-up frames (at most `most`) fit in one game frame of `intervalMs` at the measured cost; `most`
-// while nothing is measured yet.
-inline uint32_t FitCount(uint32_t most, double intervalMs, const Cost& cost, double nowMs) {
-    if (intervalMs <= 0 || cost.made <= 0 || cost.Stale(nowMs)) return most;
-    uint32_t fit = 0;
-    while (fit < most && (fit + 1) * cost.made + cost.real <= intervalMs * 0.9) ++fit;
-    return fit;
-}
-class Extras {
-    uint32_t extra_ = 0, multiplier_ = 0;
-    int down_ = 0, up_ = 0;
+// The screen's clock, for the game's own Presents and for Frame Generation's.
+// Which pictures go to the screen while the game runs uncapped: about one per refresh (no tearing: the screen takes no
+// more), also when they come at uneven times. The others are left out, so the game never waits for the screen.
+// test342: Windows says 144 Hz, but the author's screen takes 138 a second. test333 let 144 through: the screen's queue
+// filled, every Present waited 5 ms and nothing was left out any more, so the game itself was held to 138 FPS (test267
+// had done the same). Now a Present that waited puts the next picture a whole period after it, and after three of them
+// within 10 s the rate goes 4% under the driver's limit (UnderScreenHz) for 5 minutes.
+class ScreenGate {
+    static constexpr double WaitShare = 0.3;            // of a refresh period spent in Present = it waited
+    static constexpr double WithinMs = 10000, LimitedMs = 5 * 60 * 1000;
+    double next_ = 0, limitedUntil_ = 0, waits_[2] = {-1e9, -1e9};   // the two waits before this one
+    double hz_ = 0;
+    uint32_t waited_ = 0;
+    bool room_ = false;
+    double Period(double nowMs) const { return 1000.0 / (room_ || Limited(nowMs) ? MyClientPresentation::UnderScreenHz(hz_) : hz_ * 0.995); }
 public:
-    static constexpr int DownAfter = 3, UpAfter = 60;
-    uint32_t Plan(uint32_t multiplier, double intervalMs, const Cost& cost, double nowMs) {
-        const uint32_t most = multiplier >= 2 ? multiplier - 1 : 0;
-        if (multiplier != multiplier_) { multiplier_ = multiplier; extra_ = most; down_ = up_ = 0; }
-        const uint32_t fit = FitCount(most, intervalMs, cost, nowMs);
-        if (fit < extra_) {
-            up_ = 0;
-            if (++down_ >= DownAfter) { extra_ = fit; down_ = 0; }
-        } else if (fit > extra_) {
-            down_ = 0;
-            if (++up_ >= UpAfter) { ++extra_; up_ = 0; }
-        } else {
-            down_ = up_ = 0;
-        }
-        return extra_;
+    bool Limited(double nowMs) const { return nowMs < limitedUntil_; }
+    // test348, while a capture tool is hooked: under the screen's rate from the start, so a V-Sync Present finds its queue empty.
+    void LeaveRoom(bool on) { room_ = on; }
+    uint32_t TakeWaited() { return std::exchange(waited_, 0u); }   // Presents that waited, for the log
+    // When the screen can take the next picture (in the past: now).
+    double Due(double displayHz) {
+        const double hz = displayHz > 0 ? displayHz : 144.0;
+        if (hz != hz_) { const bool room = room_; *this = {}; room_ = room; hz_ = hz; }
+        return next_ - 0.3;
+    }
+    bool Take(double nowMs, double displayHz) {
+        if (nowMs < Due(displayHz)) return false;
+        next_ = std::max(next_ + Period(nowMs), nowMs);
+        return true;
+    }
+    // After the Present of a picture Take let through.
+    void Shown(double startMs, double endMs) {
+        if (hz_ <= 0 || endMs - startMs <= WaitShare * 1000.0 / hz_) return;
+        ++waited_;
+        if (endMs - waits_[0] < WithinMs) limitedUntil_ = endMs + LimitedMs;
+        waits_[0] = std::exchange(waits_[1], endMs);
+        next_ = std::max(next_, endMs + Period(endMs));
     }
 };
 
-// Which made-up frame count gives the most presented frames per second (presenter thread). The made-up frames
-// share the GPU with the game: when the cost check let x3 make two per game frame, the game itself slowed down
-// and x3 showed fewer frames than x2 (2026-10-28: x2 up to ~540, x3 at most ~450, both dipping far down). So
-// the count is measured, not assumed: every presented frame is counted over 1 s windows, and now and then one
-// window tries one more or one fewer made-up frame (0 included, so it is never worse than no Frame
-// Generation); the try is kept only when it showed clearly more frames. A try that lost waits longer next time.
-class Tuner {
-    double windowStart_ = 0, lastChoose_ = 0, nextProbe_ = 0;
-    uint32_t presents_ = 0, multiplier_ = 0, choice_ = 0, base_ = 0;
-    double baseRate_ = 0;
-    bool probing_ = false;
-    int direction_ = 1, losses_ = 0;
+// The GPU time of taking game frames in and of making one picture (half size), measured once per start: medians of twelve,
+// so a slow one does not count. Taking in the second of two frames also measures the motion, so the two are kept apart.
+class CostSamples {
 public:
-    static constexpr double WindowMs = 1000, ProbeEveryMs = 6000, Better = 1.03;
-    void Present() { ++presents_; }
-    uint32_t Choice() const { return choice_; }
-    // `cap`: the most made-up frames the measured cost allows (Extras).
-    uint32_t Choose(uint32_t multiplier, uint32_t cap, double nowMs) {
-        const uint32_t most = std::min(multiplier >= 2 ? multiplier - 1 : 0u, cap);
-        if (multiplier != multiplier_) { multiplier_ = multiplier; choice_ = multiplier >= 2 ? multiplier - 1 : 0; losses_ = 0; lastChoose_ = 0; }
-        if (lastChoose_ <= 0 || nowMs - lastChoose_ > 2000) {   // first job, or after a pause / menu
-            windowStart_ = nowMs; presents_ = 0; probing_ = false; nextProbe_ = nowMs + ProbeEveryMs;
-        }
-        lastChoose_ = nowMs;
-        if (nowMs - windowStart_ >= WindowMs) {
-            const double rate = presents_ * 1000.0 / (nowMs - windowStart_);
-            windowStart_ = nowMs; presents_ = 0;
-            if (probing_) {
-                probing_ = false;
-                if (rate > baseRate_ * Better) { baseRate_ = rate; losses_ = 0; }
-                else { choice_ = base_; losses_ = std::min(losses_ + 1, 3); }
-                direction_ = -direction_;
-                nextProbe_ = nowMs + ProbeEveryMs * (1 << losses_);
-            } else {
-                baseRate_ = rate;
-                const uint32_t now = std::min(choice_, most);
-                if (nowMs >= nextProbe_) {
-                    uint32_t next = now;
-                    if (direction_ > 0 && now < most) next = now + 1;
-                    else if (direction_ < 0 && now > 0) next = now - 1;
-                    else if (now < most) next = now + 1;
-                    else if (now > 0) next = now - 1;
-                    if (next != now) { base_ = now; choice_ = next; probing_ = true; }
-                    else nextProbe_ = nowMs + ProbeEveryMs;
-                }
-            }
-        }
-        return std::min(choice_, most);
+    enum Kind { First = 0, Second = 1, Made = 2 };
+    static constexpr int Wanted = 12;
+    void Add(int kind, double ms) {
+        if (kind < 0 || kind > 2 || !(ms > 0) || ms > 100 || count_[kind] >= Wanted) return;
+        values_[kind][count_[kind]++] = ms;
+    }
+    bool Ready() const { return count_[First] >= Wanted && count_[Second] >= Wanted && count_[Made] >= Wanted; }
+    double MadeMs() const { return Median(Made); }
+    // The average of the two, as test343 measured it: the sizes the author chose from were worked out with that.
+    double CaptureMs() const { return (Median(First) + Median(Second)) / 2; }
+private:
+    std::array<std::array<double, Wanted>, 3> values_{};
+    int count_[3] = {};
+    double Median(int kind) const {
+        auto v = values_[kind];
+        std::nth_element(v.begin(), v.begin() + Wanted / 2, v.end());
+        return v[Wanted / 2];
     }
 };
+
+// Those two times as kept between starts (%LOCALAPPDATA%\MyClient\framegen.txt), for one graphics chip and picture size.
+struct SavedCost {
+    uint32_t vendor = 0, device = 0;
+    uint64_t pixels = 0;
+    double madeMs = 0, captureMs = 0;
+    bool Known() const { return pixels > 0 && madeMs > 0 && madeMs <= 100 && captureMs > 0 && captureMs <= 100; }
+};
+inline std::string WriteCost(const SavedCost& c) {   // whole nanoseconds: no decimal point, whatever the locale
+    char text[128];
+    std::snprintf(text, sizeof text, "1 %u %u %llu %lld %lld\n", c.vendor, c.device, static_cast<unsigned long long>(c.pixels),
+                  std::llround(c.madeMs * 1e6), std::llround(c.captureMs * 1e6));
+    return text;
+}
+inline SavedCost ReadCost(const std::string& text) {
+    unsigned version = 0, vendor = 0, device = 0;
+    unsigned long long pixels = 0;
+    long long made = 0, capture = 0;
+    if (std::sscanf(text.c_str(), "%u %u %u %llu %lld %lld", &version, &vendor, &device, &pixels, &made, &capture) != 6 || version != 1) return {};
+    const SavedCost c{vendor, device, pixels, made / 1e6, capture / 1e6};
+    return c.Known() ? c : SavedCost{};
+}
+
+// What Frame Generation could add per second on this PC with a tenth of the GPU's time (author 2026-12-24, "A"): the
+// screen's rate of game frames is taken in, the rest makes pictures. It does not depend on the game's FPS, so the FPS HUD
+// shows the game's own FPS plus this: right at once, and never lower because the game got faster. 0 = not measured.
+inline double AddedFps(double displayHz, const SavedCost& cost, uint64_t pixels) {
+    if (!cost.Known() || pixels == 0) return 0;
+    const double scale = static_cast<double>(pixels) / static_cast<double>(cost.pixels);
+    return std::max(0.0, (100.0 - ScreenRate(displayHz) * cost.captureMs * scale) / (cost.madeMs * scale));
+}
 
 // Frames per second over about one second, for any event (here: every present, made-up frames included).
 class Counter {
@@ -172,9 +239,4 @@ public:
     }
     float Value(double nowMs) const { return start_ > 0 && nowMs - start_ <= 2000 ? value_ : 0.f; }
 };
-
-// Position in time (0..1, from the previous game frame to this one) of made-up frame k of a multiplier.
-inline float FramePhase(uint32_t k, uint32_t multiplier) {
-    return multiplier >= 2 && k >= 1 && k < multiplier ? static_cast<float>(k) / static_cast<float>(multiplier) : 1.f;
-}
 }  // namespace MyClientFrameGen

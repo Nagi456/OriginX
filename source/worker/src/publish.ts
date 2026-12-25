@@ -18,7 +18,7 @@ import { serveObject } from "./serve";
 import { loadTestKey, signTestCatalog, testCatalogShape } from "./manifest-sign";
 
 const SAFE_KEY = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
-const PUBLISH_PREFIXES = ["stable/", "early/", "test/", "launcher/"];
+const PUBLISH_PREFIXES = ["stable/", "early/", "test/"];
 // The lists a workflow may read back to merge a new entry into them (GET /publish/<key>).
 const READABLE_KEYS = ["test/catalog.json", "early/catalog.json"];
 export const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
@@ -82,7 +82,7 @@ export async function allowed(env: Env, bearer: string, now: number, fetchFn?: (
   return (await caller(env, bearer, now, fetchFn))?.who ?? null;
 }
 
-// Releases everyone gets (stable/, early/, the site's launcher) come only from the release branches (RELEASE_REFS,
+// Releases everyone gets (stable/, early/) come only from the release branches (RELEASE_REFS,
 // default main), so a workflow run on a work or pull-request branch can publish to test/ but never to the public.
 export function releaseRefs(env: Env): string[] {
   const list = (env.RELEASE_REFS ?? "refs/heads/main").split(",").map((r) => r.trim()).filter(Boolean);
@@ -117,14 +117,23 @@ export async function handlePublish(request: Request, env: Env, now = Date.now()
   if (body.byteLength > MAX_UPLOAD_BYTES) return text("Too large", 413);
   const got = hex(await crypto.subtle.digest("SHA-256", body));
   if (got !== want) return text("SHA256 mismatch", 400);
-  // A file of a test/early build never changes once it is stored (the same bytes again are fine, the lists are
-  // replaced on purpose): promote copies exactly what was verified.
-  const list = /\/(catalog|launcher)\.json(\.sig)?$/.test(key) && key.split("/").length === 2;   // test/launcher.json too
-  if ((key.startsWith("test/") || key.startsWith("early/")) && !list) {
-    const existing = await env.FILES.get(key);
+  // A file of a published build never changes once it is stored (the same bytes again are fine, the lists are
+  // replaced on purpose): promote copies exactly what was verified, and the public files (stable/) are sent with an
+  // "immutable" cache header, so a replaced one would reach some people and not others.
+  const list = /\/(catalog|launcher|versions)\.json(\.sig)?$/.test(key) && key.split("/").length === 2;   // test/launcher.json too
+  if (!list) {
+    let existing = await env.FILES.get(key);
+    if (!existing) {
+      const stored = await env.FILES.put(key, body, { onlyIf: new Headers({ "If-None-Match": "*" }) });
+      if (stored === null) {
+        existing = await env.FILES.get(key);
+        if (!existing) return text("Already exists with other bytes", 409);
+      }
+    }
     if (existing && hex(await crypto.subtle.digest("SHA-256", await new Response(existing.body).arrayBuffer())) !== got) {
       return text("Already exists with other bytes", 409);
     }
+    return Response.json({ key, bytes: body.byteLength, sha256: got }, { status: 201 });
   }
   if (key === "test/catalog.json") {
     if (!testCatalogShape(body)) return text("Not a channel list (schemaVersion 1, sequence, versions)", 400);

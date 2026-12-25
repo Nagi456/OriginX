@@ -1,7 +1,10 @@
+#include "MotionBlur.h"
+#include "HudSession.h"
 #include "MinecraftDataProvider.h"
 #include "GameDataMirror.h"
 #include "BridgeChannel.h"
 #include "FeatureChannel.h"
+#include "GameLanguage.h"
 #include "PartyChannel.h"
 #include "ResourceChannel.h"
 #include "ShulkerChannel.h"
@@ -15,8 +18,11 @@ namespace MinecraftDataProvider {
 namespace {
 MyClientMap::Channel mapChannel;
 MyClientMap::Shared mapSnapshot{};
+MyClientMapFaces::Channel mapFacesChannel;
+MyClientMapFaces::Shared mapFacesSnapshot{};
+ULONGLONG mapFacesOpenAttempt = 0;
 ULONGLONG mapOpenAttempt=0;
-bool mapWanted=false,mapMobsWanted=false;
+bool mapWanted=false,mapMobsWanted=false,mapCaveWanted=true;
 MyClientIpc::Channel channel;
 MyClientFeatures::Channel features;
 MyClientParty::Channel party;
@@ -50,6 +56,8 @@ MyClientJavaChat::Snapshot lastJavaChat{};
 MyClientChat::Channel chatRequests;          // Command Hotkeys: "say this" (opened when needed)
 uint32_t chatRequestSerial = 0;
 MyClientItemCount::Channel itemCount;       // Item Counter (opened when needed)
+MyClientInventoryHud::Channel inventoryHud;   // Inventory HUD (the same)
+MyClientSchematic::Channel schematic;       // Schematic (the same)
 MyClientChat::Channel replayJoinRequests;    // Replay Mod: "join the replay server" (opened when needed)
 uint32_t replayJoinSerial = 0;
 MyClientParty::Shared partySnapshot{};
@@ -80,6 +88,20 @@ bool nickRequested = false;
 bool replayRequested = false;
 bool replayBuffer = false;   // keep the session from joining so recording can start mid-game
 bool hitEffectCrit = false, hitEffectMagic = false;   // Hit Effect module (DLL spawns the particles)
+MyClientFeatures::Tools toolsField{};                  // the player's tools (PlayerTools.h)
+MyClientFeatures::Effects effectsSnapshot{};
+MyClientTools::HeldBack heldBack;                       // CPS Limiter: clicks kept from the game
+uint32_t motionBlurField = 0;                          // Motion Blur (MyClientMotionBlur::Encode)
+uint32_t blockAnimationField = 0;                      // Block Animation (MyClientFeatures::EncodeBlockAnimation)
+uint32_t blockAnimationFlags = 0;                      // what the DLL says about it (BlockAnimationHooked), with comboAt
+char gameLanguageCode[16] = {};                         // Game Language: the game's language (DLL -> HUD), fresh with stats.at
+uint32_t gameLanguageFlags = 0;                         // LangSwitchable | LangFailed
+uint32_t gameLanguageApplied = 0;                       // the last request the DLL carried out (langAppliedSeq)
+bool gameLanguageOtherVersion = false;                  // the channel is a DLL's of another version: restart the game
+bool gameLanguageWatch = false;                         // HUD -> DLL langWatch
+std::string gameLanguageRequested;                      // the last code asked for, its number and when (ShownLanguage)
+uint32_t gameLanguageRequestedSeq = 0;
+uint64_t gameLanguageRequestedAt = 0;
 bool leftHandRequested = false;   // Left Hand module (DLL mirrors the first-person held item)
 uint32_t frameGenBits = 0;   // Frame Generation request (bits 27..31 of the autoRq field)
 MinecraftDataProvider::ComboState comboSnapshot{};
@@ -93,7 +115,7 @@ uint32_t optimizeBits = 0;         // Optimization extras, already encoded for S
 char replayPath[264] = {};
 char nickText[32] = {};
 uint32_t hitboxFilter = 1;
-uint32_t hitboxRgb[4] = {};   // Shared.hitboxRgb: HitboxCustom | 0xRRGGBB, or 0 for the kind's own colour
+HitboxLook hitboxLook;
 bool outlineRequested = false;
 bool texturesRequested = false;
 uint32_t autoRqMode = 0;
@@ -130,6 +152,7 @@ void Shutdown()
     features.Close(); comboSnapshot = {}; comboAt = 0; featureSnapshot = {}; serverSnapshot = {}; statsSnapshot = {}; statsPrevious = {}; statsRate = {}; statsPreviousAt = 0; featureOpenAttempt = 0;
     resources.Close(); resourceSnapshot = {}; resourceOpenAttempt = 0;
     mapChannel.Close(); mapSnapshot={}; mapOpenAttempt=0;
+    mapFacesChannel.Close(); mapFacesSnapshot={}; mapFacesOpenAttempt=0;
     shulkers.Close(); shulkerSnapshot = {}; shulkerOpenAttempt = 0;
     shulkerHover.Close(); shulkerHoverSnapshot = {}; shulkerHoverOpenAttempt = 0;
     tabLists.Close(); tabListSnapshot = {}; tabListOpenAttempt = 0;
@@ -140,6 +163,8 @@ void Shutdown()
     chatRequests.Close(); chatRequestSerial = 0;
     replayJoinRequests.Close(); replayJoinSerial = 0;
     itemCount.Close();
+    inventoryHud.Close();
+    schematic.Close();
     if (party.Data() && party.Lock()) { party.Data()->config = {}; party.Unlock(); }
     party.Close(); partySnapshot = {}; partyOpenAttempt = 0;
     replayCamera.Close(); replayCameraPid = 0;
@@ -182,10 +207,18 @@ void Tick(HWND window)
     if(mapChannel.Data() && mapChannel.Lock()) {
         auto* data=mapChannel.Data();
         if(MyClientMap::Valid(*data,processId)) {
-            mapSnapshot=*data;data->hudAt=now;data->wantMap=mapWanted?1u:0u;
+            mapSnapshot=*data;data->hudAt=now;data->wantMap=mapWanted?1u:0u;data->wantCave=mapCaveWanted?1u:0u;
             data->wantMobs=mapWanted && mapMobsWanted && MyClientMap::AutoMobs(data->locality,data->realm!=0)?1u:0u;
             mapChannel.Unlock();
         } else {mapChannel.Unlock();mapChannel.Close();}
+    }
+    // The players' faces: read right after the map, so the slots its mobs name are the ones written with them.
+    if(mapWanted && mapMobsWanted && !mapFacesChannel.Data() && (!mapFacesOpenAttempt || now-mapFacesOpenAttempt>=500)) {
+        mapFacesOpenAttempt=now;mapFacesChannel.Open(processId,false);
+    }
+    if(mapFacesChannel.Data() && mapFacesChannel.Lock()) {
+        if(MyClientMapFaces::Valid(*mapFacesChannel.Data(),processId)) {mapFacesSnapshot=*mapFacesChannel.Data();mapFacesChannel.Unlock();}
+        else {mapFacesChannel.Unlock();mapFacesChannel.Close();mapFacesSnapshot={};}
     }
     partySnapshot = {};
     resourceSnapshot = {};
@@ -251,9 +284,13 @@ void Tick(HWND window)
     }
     if (!features.Data() && (!featureOpenAttempt || now - featureOpenAttempt >= 500)) {
         featureOpenAttempt = now;
-        features.Open(processId, false);
+        uint32_t header[4] = {};
+        // Game Language: a DLL of an older, smaller layout cannot be mapped at this size; its header still says so.
+        if (!features.Open(processId, false))
+            gameLanguageOtherVersion = MyClientFeatures::Channel::ReadHeader(processId, header) &&
+                                       MyClientFeatures::OtherVersion(header[0], header[1], header[2]) && header[3] == processId;
     }
-    if (!features.Data()) { comboSnapshot = {}; comboAt = 0; featureSnapshot = {}; serverSnapshot = {}; statsSnapshot = {}; statsRate = {}; statsPreviousAt = 0; }
+    if (!features.Data()) { comboSnapshot = {}; comboAt = 0; blockAnimationFlags = 0; gameLanguageCode[0] = 0; gameLanguageFlags = 0; featureSnapshot = {}; serverSnapshot = {}; statsSnapshot = {}; statsRate = {}; statsPreviousAt = 0; }
     if (features.Data() && features.Lock(2)) {
         const auto snapshot = *features.Data();
         features.Unlock();
@@ -261,6 +298,11 @@ void Tick(HWND window)
             std::memcpy(replayPath, snapshot.recPath, sizeof(replayPath)); replayPath[sizeof(replayPath) - 1] = 0;
             featureSnapshot = snapshot.telemetry; serverSnapshot = snapshot.server; statsSnapshot = snapshot.stats;
             comboSnapshot = {(snapshot.comboFlags & 1u) != 0, snapshot.combo}; comboAt = snapshot.comboAt;
+            blockAnimationFlags = snapshot.blockAnimationFlags;
+            effectsSnapshot = snapshot.effects;
+            heldBack.Take(effectsSnapshot.heldBack);
+            std::memcpy(gameLanguageCode, snapshot.langCurrent, sizeof(gameLanguageCode)); gameLanguageCode[sizeof(gameLanguageCode) - 1] = 0;
+            gameLanguageFlags = snapshot.langFlags; gameLanguageApplied = snapshot.langAppliedSeq; gameLanguageOtherVersion = false;
             framePresentedFps = snapshot.presentedFps; frameGenState = snapshot.frameGen;
             std::memcpy(armorItems, snapshot.armorItems, sizeof(armorItems));
             for (auto& item : armorItems) item[sizeof(item) - 1] = 0;
@@ -295,7 +337,12 @@ void Tick(HWND window)
                 statsPrevious = statsSnapshot; statsPreviousAt = now;
             }
         }
-        else { features.Close(); featureSnapshot = {}; serverSnapshot = {}; statsSnapshot = {}; statsRate = {}; statsPreviousAt = 0; }
+        else {
+            // Game Language: a DLL of another channel version has no language fields, or not at this place (2026-11-28
+            // review): say "restart" rather than "waiting" for ever.
+            gameLanguageOtherVersion = MyClientFeatures::OtherVersion(snapshot.magic, snapshot.version, snapshot.size) && snapshot.pid == processId;
+            features.Close(); featureSnapshot = {}; serverSnapshot = {}; statsSnapshot = {}; statsRate = {}; statsPreviousAt = 0; gameLanguageCode[0] = 0; gameLanguageFlags = 0;
+        }
     }
     if (!channel.Data())
     {
@@ -357,19 +404,15 @@ void Tick(HWND window)
     }
     if (f.flags & MYCLIENT_HAS_PROJECTION)
     {
-        RECT clientRect{}, windowRect{};
-        POINT origin{};
-        if (!GetClientRect(window, &clientRect) || !GetWindowRect(window, &windowRect) ||
-            !ClientToScreen(window, &origin) || clientRect.right <= 0 ||
+        RECT clientRect{};
+        if (!GetClientRect(window, &clientRect) || clientRect.right <= 0 ||
             clientRect.bottom <= 0 || clientRect.right > 32768 || clientRect.bottom > 32768)
             return;
         screen.valid = true;
         for (int i = 0; i < 8; ++i)
         {
-            screen.points[i].x = origin.x - windowRect.left +
-                static_cast<LONG>(std::lround(f.points[i].x * clientRect.right));
-            screen.points[i].y = origin.y - windowRect.top +
-                static_cast<LONG>(std::lround(f.points[i].y * clientRect.bottom));
+            screen.points[i].x = HudSession::Project(f.points[i].x, clientRect.right);
+            screen.points[i].y = HudSession::Project(f.points[i].y, clientRect.bottom);
         }
     }
 }
@@ -384,6 +427,15 @@ bool IsInWorld()
         return MyClientFeatures::HasFlag(statsSnapshot.reserved, MyClientFeatures::GameInWorld);
     return status == Status::Live && inWorldAt &&
            GetTickCount64() - inWorldAt <= 1500;
+}
+
+// True only when the DLL says for sure that no world or server is loaded (the title screen). An older DLL,
+// or none, never says so, and then the menu still opens everywhere.
+bool IsOutOfWorld()
+{
+    return MyClientFeatures::Fresh(statsSnapshot.at, GetTickCount64(), 500) &&
+           MyClientFeatures::HasFlag(statsSnapshot.reserved, MyClientFeatures::GameWorldKnown) &&
+           !MyClientFeatures::HasFlag(statsSnapshot.reserved, MyClientFeatures::GameInWorld);
 }
 
 // The DLL refreshes Stats.at from its per-frame render hook, which runs on every screen.
@@ -521,17 +573,21 @@ bool GetResources(MyClientResources::Counts& counts) {
     if (!MyClientResources::Fresh(resourceSnapshot.at, GetTickCount64())) return false;
     counts = resourceSnapshot.counts; return true;
 }
-void SetMapWanted(bool map,bool mobs){mapWanted=map;mapMobsWanted=mobs;}
+void SetMapWanted(bool map,bool mobs,bool cave){mapWanted=map;mapMobsWanted=mobs;mapCaveWanted=cave;}
 bool GetMap(MyClientMap::Shared& out){if(!MyClientMap::Fresh(mapSnapshot.at,GetTickCount64()))return false;out=mapSnapshot;return true;}
+bool GetMapFaces(MyClientMapFaces::Shared& out){if(!MyClientMap::Fresh(mapFacesSnapshot.at,GetTickCount64()))return false;out=mapFacesSnapshot;return true;}
 bool GetShulkers(MyClientShulker::Shared& out) {
     out = {};
     if (!MyClientShulker::Fresh(shulkerSnapshot.at, GetTickCount64())) return false;
     out = shulkerSnapshot; return true;
 }
-bool GetShulkerHover(MyClientShulker::HoverBox& out) {
+bool GetShulkerHover(MyClientShulker::HoverBox& out, uint32_t* guiScale100) {
     out = {};
+    if (guiScale100) *guiScale100 = 0;
     if (!shulkerHoverSnapshot.active || !MyClientShulker::HoverFresh(shulkerHoverSnapshot.at, GetTickCount64())) return false;
-    out = shulkerHoverSnapshot.box; return true;
+    out = shulkerHoverSnapshot.box;
+    if (guiScale100) *guiScale100 = shulkerHoverSnapshot.guiScale100;
+    return true;
 }
 // Item Counter: the DLL's channel, opened once it exists (retried at most twice a second).
 bool OpenItemCount() {
@@ -550,6 +606,42 @@ bool GetItemCount(MyClientItemCount::Shared& out) {
     return OpenItemCount() && itemCount.Read(processId, GetTickCount64(), out);
 }
 bool ItemCounterReady() { return OpenItemCount(); }
+// Inventory HUD: its own channel, opened the same way (only while the module is on).
+bool OpenInventoryHud() {
+    if (inventoryHud.IsOpen()) return true;
+    static uint64_t lastTry = 0;
+    const uint64_t now = GetTickCount64();
+    if (!processId || now - lastTry < 500) return false;
+    lastTry = now;
+    return inventoryHud.Open(processId, false);
+}
+void WantInventoryHud() {
+    if (OpenInventoryHud()) inventoryHud.Want(processId, GetTickCount64());
+}
+bool GetInventoryHud(MyClientInventoryHud::Slot (&out)[MyClientInventoryHud::Slots]) {
+    return inventoryHud.IsOpen() && inventoryHud.Read(processId, GetTickCount64(), out);
+}
+// Schematic: its own channel, opened the same way (only while the module is on).
+bool OpenSchematic() {
+    if (schematic.IsOpen()) return true;
+    static uint64_t lastTry = 0;
+    const uint64_t now = GetTickCount64();
+    if (!processId || now - lastTry < 500) return false;
+    lastTry = now;
+    return schematic.Open(processId, false);
+}
+void SetSchematic(const MyClientSchematic::Request& want) {
+    if (OpenSchematic()) schematic.Want(processId, want, GetTickCount64());
+}
+bool GetSchematic(MyClientSchematic::Status& out) {
+    MyClientSchematic::Status now{};
+    if (!OpenSchematic() || !schematic.Now(processId, GetTickCount64(), now)) return false;
+    out = now;
+    return true;
+}
+bool GetSchematicCounts(std::uint32_t load, std::vector<std::uint32_t>& placed, std::map<std::string, std::uint32_t>& held) {
+    return OpenSchematic() && schematic.Counts(processId, load, placed, held);
+}
 bool GetTabList(MyClientTabList::Shared& out) {
     out = {};
     if (!MyClientTabList::Fresh(tabListSnapshot.at, GetTickCount64())) return false;
@@ -606,18 +698,29 @@ std::wstring GameDirectory() {
     cached = GameDirectoryUncached();
     return cached;
 }
+namespace {
+uint64_t gameTextureRevision = 0;
+}
+uint64_t GameTextureRevision() {
+    return gameTextureRevision;
+}
 std::wstring GameTextureDirectory() {
-    // The game folder, or the DLL's copy of its textures when the game folder cannot be read (GameDataMirror.h).
-    // Checked again every 5 s until the real folder is readable (the DLL makes its copy shortly after load).
-    static DWORD checkedFor = 0;
     static ULONGLONG checkedAt = 0;
-    static std::wstring answer;
-    const std::wstring game = GameDirectory();
+    static bool checked = false;
+    static std::wstring answer, previousGame;
+    static std::string previousStamp;
     const ULONGLONG now = GetTickCount64();
-    if (processId == checkedFor && checkedAt && (answer == game ? !game.empty() : now - checkedAt < 5000)) return answer;
-    checkedFor = processId;
+    if (checked && now - checkedAt < 1000) return answer;
+    checked = true;
     checkedAt = now;
-    answer = MyClientGameData::TextureFolder(game);
+    const auto game = GameDirectory();
+    const auto root = MyClientGameData::MirrorRoot(game);
+    auto stamp = root.empty() ? std::string() : MyClientGameData::ReadStamp(root);
+    auto folder = MyClientGameData::TextureFolder(game, root, stamp);
+    if (game != previousGame || stamp != previousStamp || folder != answer) ++gameTextureRevision;
+    previousGame = game;
+    previousStamp = std::move(stamp);
+    answer = std::move(folder);
     return answer;
 }
 std::wstring GameDirectoryUncached() {
@@ -658,7 +761,14 @@ void WriteCommand() {
         std::memcpy(features.Data()->nick, nickText, sizeof(nickText));
         features.Data()->optimize = optimizeBits;
         features.Data()->frameGenMultiplier = frameGenWide;
-        std::memcpy(features.Data()->hitboxRgb, hitboxRgb, sizeof(hitboxRgb));
+        features.Data()->blockAnimation = blockAnimationField;
+        features.Data()->motionBlur = motionBlurField;
+        features.Data()->tools = toolsField;
+        features.Data()->langWatch = gameLanguageWatch ? 1u : 0u;
+        std::memcpy(features.Data()->hitboxRgb, hitboxLook.colors, sizeof(hitboxLook.colors));
+        features.Data()->hitboxEye = hitboxLook.eye;
+        features.Data()->hitboxLook = hitboxLook.look;
+        features.Data()->hitboxPeriodMs = hitboxLook.periodMs;
         features.Data()->command = {GetTickCount64(), zoomRequested ? 1u : 0u, zoomKey,
                                     fullbrightRequested ? 1u : 0u, nametagRequested ? 1u : 0u,
                                     outlineRequested ? 1u : 0u, outlineRgb,
@@ -710,6 +820,10 @@ void SetTextures(bool on, uint32_t sequence) {
 }
 bool IsTexturesAvailable() { return MyClientFeatures::HasFlag(featureSnapshot.fullbrightAvailable, MyClientFeatures::FlagTextures); }
 bool IsLiveTexturesAvailable() { return MyClientFeatures::HasFlag(featureSnapshot.fullbrightAvailable, MyClientFeatures::FlagLiveTextures); }
+bool FastScreensMissing() {
+    return MyClientFeatures::Fresh(featureSnapshot.fpsAt, GetTickCount64(), MyClientFeatures::CommandLeaseMs * 4) &&
+           !MyClientFeatures::HasFlag(featureSnapshot.fullbrightAvailable, MyClientFeatures::FlagFastScreens);
+}
 bool GetTextureReloads(uint32_t& count) {
     if (!MyClientFeatures::Fresh(statsSnapshot.at, GetTickCount64(), 3000)) return false;
     count = statsSnapshot.texReloads;
@@ -751,20 +865,17 @@ void SetFrameGen(bool on, int multiplier, int method, bool pacing) {
     frameGenBits = on ? MyClientFeatures::EncodeFrameGen(static_cast<uint32_t>(multiplier), static_cast<uint32_t>(method), pacing) : 0u;
     frameGenWide = on ? static_cast<uint32_t>(std::clamp(multiplier, 2, static_cast<int>(MyClientFeatures::FrameGenMaxMultiplier))) : 0u;
 }
-bool GetFrameGen(float& presentedFps, uint32_t& state) {
-    presentedFps = 0; state = MyClientFeatures::FrameGenOff;
+bool GetFrameGen(float& addedFps, uint32_t& state) {
+    addedFps = 0; state = MyClientFeatures::FrameGenOff;
     if (!MyClientFeatures::Fresh(featureSnapshot.fpsAt, GetTickCount64()) || !std::isfinite(framePresentedFps) ||
         framePresentedFps < 0 || framePresentedFps > 10000 ||
         MyClientFeatures::FrameGenStateOf(frameGenState) > MyClientFeatures::FrameGenUnavailable) return false;
-    presentedFps = framePresentedFps; state = MyClientFeatures::FrameGenStateOf(frameGenState); return true;
+    addedFps = framePresentedFps; state = MyClientFeatures::FrameGenStateOf(frameGenState); return true;
 }
-bool GetFrameGenReach(uint32_t& shownPerFrame, uint32_t& fitsPerFrame) {
+uint32_t FrameGenRealFps() {
     float fps = 0; uint32_t state = 0;
-    shownPerFrame = fitsPerFrame = 0;
-    if (!GetFrameGen(fps, state) || state != MyClientFeatures::FrameGenRunning) return false;
-    shownPerFrame = MyClientFeatures::FrameGenShownOf(frameGenState);
-    fitsPerFrame = MyClientFeatures::FrameGenFitsOf(frameGenState);
-    return shownPerFrame != 0;   // 0 = an older DLL that does not send it
+    if (!GetFrameGen(fps, state) || state != MyClientFeatures::FrameGenRunning) return 0;
+    return MyClientFeatures::FrameGenRealFpsOf(frameGenState);
 }
 void SetShulkerHover(bool on) {
     shulkerHoverRequested = on;
@@ -774,6 +885,11 @@ void SetHudMenuOpen(bool open) {
     hudMenuOpen = open;
     WriteCommand();   // at once: the game opens its pause screen as soon as the menu takes the focus
 }
+int GameChatState() {
+    if (!MyClientFeatures::Fresh(statsSnapshot.at, GetTickCount64(), 500) ||
+        !(statsSnapshot.reserved & MyClientFeatures::GameChatKnown)) return -1;
+    return (statsSnapshot.reserved & MyClientFeatures::GameChatOpen) ? 1 : 0;
+}
 bool IsGameMenuOpen() {
     if (!MyClientFeatures::Fresh(statsSnapshot.at, GetTickCount64(), 1000)) return false;
     return MyClientFeatures::HasFlag(statsSnapshot.reserved, MyClientFeatures::GameScreenKnown) &&
@@ -782,6 +898,66 @@ bool IsGameMenuOpen() {
 void SetHitEffect(bool on, bool crit, bool magic) {
     hitEffectCrit = on && crit;
     hitEffectMagic = on && magic;
+}
+void SetMotionBlur(bool on, uint32_t strength) { motionBlurField = MyClientMotionBlur::Encode(on, strength); }
+void SetTools(const MyClientFeatures::Tools& tools) { toolsField = tools; }
+const MyClientTools::HeldBack& ClicksHeldBack() { return heldBack; }
+uint32_t ToolsReady() { return features.Data() ? effectsSnapshot.ready : 0u; }
+bool GetEffects(MyClientFeatures::Effects& out) {
+    if (!features.Data() || !effectsSnapshot.at || !MyClientFeatures::Fresh(effectsSnapshot.at, GetTickCount64(), 2000) ||
+        effectsSnapshot.count > MyClientFeatures::EffectsMax) return false;
+    out = effectsSnapshot;
+    return true;
+}
+void SetBlockAnimation(bool on, int amount) { blockAnimationField = MyClientFeatures::EncodeBlockAnimation(on, amount); }
+// Game Language: the number lives in the channel (read and raised under its lock), so a restarted HUD or DLL can neither
+// skip nor repeat a request.
+uint32_t RequestGameLanguage(const char* code) {
+    if (!code || !features.Data() || !features.Lock(2)) return 0;
+    uint32_t sent = 0;
+    if (MyClientFeatures::Valid(*features.Data(), processId)) {
+        auto& shared = *features.Data();
+        MyClientGameLanguage::CopyCode(shared.langRequest, code);
+        shared.langRequestSeq = shared.langRequestSeq + 1 ? shared.langRequestSeq + 1 : 1;
+        gameLanguageRequested = code; gameLanguageRequestedSeq = shared.langRequestSeq; gameLanguageRequestedAt = GetTickCount64();
+        sent = shared.langRequestSeq;
+    }
+    features.Unlock();
+    return sent;
+}
+// Toggle sound: the DLL plays it inside the game (FeatureData.h toggleSound). False when no running game takes it.
+bool RequestToggleSound(uint32_t sound) {
+    if (!MyClientFeatures::Fresh(statsSnapshot.at, GetTickCount64(), 1000)) return false;
+    if (!features.Data() || !features.Lock(2)) return false;
+    bool sent = false;
+    if (MyClientFeatures::Valid(*features.Data(), processId)) {
+        auto& shared = *features.Data();
+        const uint32_t number = ((shared.toggleSound >> 4) + 1) & 0x0FFFFFFFu;
+        shared.toggleSound = ((number ? number : 1u) << 4) | (sound & 0xFu);
+        sent = true;
+    }
+    features.Unlock();
+    return sent;
+}
+std::string GameLanguageCurrent() {
+    const uint64_t now = GetTickCount64();
+    if (!MyClientFeatures::Fresh(statsSnapshot.at, now, 3000)) return {};
+    return MyClientGameLanguage::ShownLanguage(gameLanguageCode, gameLanguageRequested, gameLanguageRequestedSeq,
+                                               gameLanguageApplied, gameLanguageRequestedAt, now);
+}
+int GameLanguageState() {
+    return MyClientGameLanguage::HudState(features.Data() && MyClientFeatures::Fresh(statsSnapshot.at, GetTickCount64(), 3000),
+                                          gameLanguageFlags, gameLanguageOtherVersion && !features.Data());
+}
+void GameLanguageAnswer(uint32_t& appliedSeq, uint32_t& flags) {
+    const bool fresh = features.Data() && MyClientFeatures::Fresh(statsSnapshot.at, GetTickCount64(), 3000);
+    appliedSeq = fresh ? gameLanguageApplied : 0;
+    flags = fresh ? gameLanguageFlags : 0;
+}
+void SetGameLanguageWatch(bool on) { gameLanguageWatch = on; }
+int BlockAnimationState() {
+    if (!features.Data() || !MyClientFeatures::Fresh(comboAt, GetTickCount64())) return 0;
+    return (blockAnimationFlags & MyClientFeatures::BlockAnimationHooked) ? 1 : 2;
 }
 bool GetReplayStatus(ReplayStatus& out) {
     const auto& t = featureSnapshot;
@@ -800,9 +976,8 @@ void SetNickRequested(bool requested, const char* utf8Name) {
     }
     WriteCommand();
 }
-void SetHitboxRequested(bool requested, uint32_t filter, const uint32_t* colors) {
-    hitboxRequested = requested; hitboxFilter = filter;
-    for (int k = 0; k < 4; k++) hitboxRgb[k] = colors ? colors[k] : 0u;
+void SetHitboxRequested(bool requested, uint32_t filter, const HitboxLook& look) {
+    hitboxRequested = requested; hitboxFilter = filter; hitboxLook = look;
     WriteCommand();
 }
 void SetNametagRequested(bool requested) {

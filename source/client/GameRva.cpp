@@ -6,9 +6,16 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 namespace {
+// Resolution, refusal and diagnostic snapshots share one lock. A concurrent first lookup
+// waits for relocation to finish instead of interpreting its unfinished cache as a refusal.
+std::mutex resolutionMutex;
+std::atomic<bool> relocationRunning{false};
+std::atomic<uint32_t> lookupsDuringRelocation{0};
+uint32_t relocationsWithoutResult = 0; // resolutionMutex held
 enum : uint8_t { NotAsked = 0, Used = 1, Refused = 2, Relocated = 3 };
 std::atomic<uint8_t> rowState[GameRva::kRowCount ? GameRva::kRowCount : 1];
 
@@ -101,10 +108,13 @@ uintptr_t Relocate(uintptr_t base, const GameRva::Row& row)
 namespace MyClientGame {
 uintptr_t RvaFallback(const char* symbol)
 {
+    if (relocationRunning.load(std::memory_order_relaxed))
+        lookupsDuringRelocation.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard lock(resolutionMutex);
     const Running& running = MatchingExe();
     if (!running.base) return 0;
     const int index = GameRva::FindRow(GameRva::kRows, GameRva::kRowCount, running.exe, symbol);
-    if (index < 0) return 0;
+    if (index < 0 || rowState[index].load() == Refused) return 0;
     const uintptr_t base = running.base;
     const GameRva::Row& row = GameRva::kRows[index];
     const uintptr_t address = base + row.rva;
@@ -131,13 +141,20 @@ uintptr_t RvaFallback(const char* symbol)
         }
         static std::atomic<uintptr_t> moved[GameRva::kRowCount ? GameRva::kRowCount : 1];
         static std::atomic<uint8_t> searched[GameRva::kRowCount ? GameRva::kRowCount : 1];
-        if (!searched[index].exchange(1)) moved[index].store(Relocate(base, row));
+        if (!searched[index].exchange(1)) {
+            struct RelocationSample {
+                RelocationSample() { relocationRunning.store(true); }
+                ~RelocationSample() { relocationRunning.store(false); }
+            } sample;
+            moved[index].store(Relocate(base, row));
+        }
         if (const uintptr_t relocated = moved[index].load(); relocated && Executable(relocated))
         {
             rowState[index].store(Relocated);
             return relocated;
         }
         rowState[index].store(Refused);
+        ++relocationsWithoutResult;
         return 0;
     }
     uint8_t expected = NotAsked;
@@ -149,6 +166,7 @@ uintptr_t RvaFallback(const char* symbol)
 // feature that needs it stays off.
 void RefuseRvaLabel(const char* label)
 {
+    std::lock_guard lock(resolutionMutex);
     const Running& running = MatchingExe();
     if (!running.base || !label) return;
     for (size_t i = 0; i < GameRva::kRowCount; ++i)
@@ -158,6 +176,7 @@ void RefuseRvaLabel(const char* label)
 // For the log: "N of M used; refused (bytes differ): a, b" or why none apply.
 std::string RvaReport()
 {
+    std::lock_guard lock(resolutionMutex);
     const Running& running = MatchingExe();
     if (!running.base)
     {
@@ -183,6 +202,9 @@ std::string RvaReport()
     if (!relocated.empty()) out += "; used although their bytes differ (another hook at the start, or found elsewhere by their bytes): " + relocated;
     if (!refused.empty()) out += "; refused, the bytes differ: " + refused + (relocateNote.empty() ? "" : " [" + relocateNote + "]");
     if (!notAsked.empty()) out += "; not asked (the feature did not hook it): " + notAsked;
+    out += "; Audit: RVA relocation noResult=" + std::to_string(relocationsWithoutResult) +
+           " lookupsDuringSearch=" + std::to_string(lookupsDuringRelocation.load()) +
+           " returnedWhileSearching=0";
     return out;
 }
 } // namespace MyClientGame

@@ -68,17 +68,118 @@ int main()
     box.min[0] = -0.3f; box.min[1] = -1; box.min[2] = 4; box.max[0] = 0.3f; box.max[1] = 0.8f; box.max[2] = 4.6f;
     box.kind = 0;
     for (auto& m : box.visible) m = 0xFF;
-    AddHitboxes(b, p, &box, 1, 1u, 2);
+    const uint32_t red[4] = {0xFF0000, 0xFF0000, 0xFF0000, 0xFF0000};
+    AddHitboxes(b, p, &box, 1, 1u, 2, red);
     assert(v.size() == 12 * 8 * 6);
     v.clear();
-    AddHitboxes(b, p, &box, 1, 2u, 2);   // players filtered out
+    AddHitboxes(b, p, &box, 1, 2u, 2, red);   // players filtered out
     assert(v.empty());
     box.visible[0] = 0x0F;               // half of edge 0 hidden
-    AddHitboxes(b, p, &box, 1, 1u, 2);
+    AddHitboxes(b, p, &box, 1, 1u, 2, red);
     assert(v.size() == (11 * 8 + 4) * 6);
     v.clear();
     const uint32_t own[4] = {0x00FF00, 0, 0, 0};   // the player colour chosen in the HUD
     AddHitboxes(b, p, &box, 1, 1u, 2, own);
     assert(!v.empty() && Near(v[0].r, 0) && Near(v[0].g, 1));
+    {
+        // Name tag logo. Three author screenshots (test226, test227, test231) fit one model: the game centres the
+        // text, a space is 4 font px, and the name starts (spaces * 2 + our widening - 0.35) font px after
+        // textLeft (the tag point minus the half width). The logo sits 1.5 px before the name (test231 "ずれすぎ":
+        // it overlapped the name). test232 (author 2026-12-11) measured the margins: left of the logo
+        // 1 + widening + 2 * spaces - gap - logo, right of the name 1 + widening - 2 * spaces. 3 spaces left 5.5 vs
+        // 1.8 font px; 2 spaces and a widening of 6 give 2.5 vs 3.
+        const int originalHalfWidth = 20;
+        assert(MarkSpaces(10.f) == 2 && MarkSpaces(12.f) == 2 && MarkSpaces(20.f) == 4);
+        assert(MarkWidening(0) == 0 && MarkWidening(2) == 6 && MarkWidening(4) == 10);
+        for (float line : {10.f, 12.f, 20.f}) {
+            const int s = MarkSpaces(line), w = MarkWidening(s);
+            const double left = 1 + w + 2 * s - kLogoNameGap - line * kMarkVisible, right = 1 + w - 2 * s;
+            assert(left >= 1.0 && right >= 1.0 && std::fabs(left - right) <= 2.0);   // whole spaces: within 2 px
+        }
+        NameMark m{{0, 0, 4}, 4.f, 10, float(originalHalfWidth + 6)};
+        double x0, y0, x1, y1;
+        assert(NameMarkRect(p, m, 600, x0, y0, x1, y1));
+        double cx, cy, per;
+        assert(p.Point(m.pos, cx, cy, per));
+        const double font = per * 4 * kFontPixel;
+        assert(Near(float(y1 - y0), float(8 * font)) && Near(float(x1 - x0), float(y1 - y0)));
+        const double textLeft = cx - (originalHalfWidth + 6) * font;
+        const double nameStart = textLeft + (2 * 2 + 6 - 0.35) * font;
+        assert(Near(float(x1 - 0.5 * font), float(nameStart - 1.5 * font)));    // visible right edge: 1.5 px before the name
+        // test234 (author 2026-12-11, "もうちょい下"): the logo's drawn part ended 3 screen px (0.7 font px) above the
+        // name's baseline; it now ends on the baseline.
+        assert(Near(float(y0 + 0.5 * font), float(cy + 0.7 * font)) && Near(float(y1 - 0.5 * font), float(cy + 7.7 * font)));
+        m.width = 80 + 6;  // a longer name, same icon height
+        assert(NameMarkRect(p, m, 600, x0, y0, x1, y1));
+        assert(Near(float(x1 - 0.5 * font), float(cx - (80 + 6) * font + (2 * 2 + 6 - 0.35 - 1.5) * font)) &&
+               Near(float(x1 - x0), float(8 * font)));
+        // Text widths in the game's font (advance with the 1 px gap): the nick's background is fitted to the nick.
+        assert(TagTextWidth("naz6") == 24 && TagTextWidth("Nick") == 19 && TagTextWidth("\xC2\xA7" "aNick") == 19);
+        assert(TagTextWidth("") == 0 && TagTextWidth(" ") == 4 && TagTextWidth("il.") == 7);
+        assert(NickHalfWidthDelta("naz6", "Nick") == -3 && NickHalfWidthDelta("Nick", "naz6") == 3 &&
+               NickHalfWidthDelta("Bob", "Tom") == 0);
+        NameMark far = m; far.pos[2] = 8;
+        double fx0, fy0, fx1, fy1;
+        assert(NameMarkRect(p, far, 600, fx0, fy0, fx1, fy1) && (fy1 - fy0) < (y1 - y0));
+        NameMark behind = m; behind.pos[2] = -4;
+        assert(!NameMarkRect(p, behind, 600, x0, y0, x1, y1));
+        NameMark none = m; none.scale = 0;
+        assert(!NameMarkRect(p, none, 600, x0, y0, x1, y1));
+        v.clear();
+        b.Image(10, 20, 30, 40);
+        assert(v.size() == 6 && Near(v[0].u, 0) && Near(v[4].u, 1) && Near(v[4].v, 1));
+    }
+    {
+        const std::string colour = "\xC2\xA7" "a";
+        const std::string serverName = "\xC2\xA7" "c[VIP] Alex";
+        std::string text = serverName;
+        int width = 25;
+        // 2 spaces widen the half width by 6 (2 per space keeps the native margin right of the name, +2 each side).
+        assert(StyleNameMark(text, colour, 10.f, &width) == 2);
+        assert(text == "  " + colour + serverName && width == 31);
+        assert(StyleNameMark(text, colour, 10.f, &width) == 0);
+        assert(text == "  " + colour + serverName && width == 31);
+        assert(StyleNameMark(text, colour, 20.f, &width) == 2);
+        assert(text == "    " + colour + serverName && width == 35);
+        assert(StyleNameMark(text, colour, 20.f, &width) == 0 && width == 35);
+        StyleNameMark(text, colour, 10.f, &width);
+        assert(text == "  " + colour + serverName && width == 31);
+        text = "   " + serverName; width = 31;  // the server's indentation and format survive
+        assert(StyleNameMark(text, colour, 10.f, &width) == 2);
+        assert(text == "  " + colour + "   " + serverName && width == 37);
+        text = colour + "Alex"; width = 12;  // already coloured, still needs the gap
+        assert(StyleNameMark(text, colour, 12.f, &width) == 2);
+        assert(text == "  " + colour + "Alex" && width == 18);
+        text = "Alex";  // custom background mesh: keep tier colour only
+        StyleNameMark(text, colour, 10.f, nullptr);
+        assert(text == colour + "Alex");
+    }
+    {
+        NameMarkFrames frames;
+        NameMark mark{{1, 0, 4}, 1.f, 10, 18};
+        frames.Submit(&mark, 1, 20, 100);
+        assert(frames.ForDraw(false).count == 1 && frames.ForDraw(true).count == 0);
+        assert(!frames.Latch(20) && frames.ForDraw(true).marks[0].pos[0] == 1);
+        mark.pos[0] = 2;
+        frames.Submit(&mark, 1, 21, 110);
+        assert(frames.ForDraw(false).marks[0].pos[0] == 2 && frames.ForDraw(true).marks[0].pos[0] == 1);
+        assert(!frames.Latch(21) && frames.ForDraw(true).marks[0].pos[0] == 2);
+        assert(frames.ForDraw(true).at == 110);
+        assert(!frames.Latch(22) && frames.ForDraw(true).count == 0);  // no extraction this frame
+        assert(frames.ForDraw(false).count == 1 && frames.ForDraw(false).at == 110);
+        frames.Submit(nullptr, 0, 23, 120);
+        assert(!frames.Latch(23) && frames.ForDraw(true).count == 0 && frames.ForDraw(false).count == 0);
+        for (unsigned i = 0; i < 25; ++i) {
+            const uint64_t frame = 30 + i;
+            frames.Submit(&mark, 1, frame, 200 + i);
+            // A match breaks the streak. Only the tenth subsequent mismatch warns.
+            assert(frames.Latch(frame + (i == 6 ? 0 : 1)) == (i == 16));
+        }
+    }
+    // Name-tag logos: hidden under the game's menus (settings, pause, inventory...), kept in chat, where the
+    // world and its name tags stay visible (author 2026-12-10).
+    assert(MyClientCompositor::NameLogosShown(false, false));
+    assert(!MyClientCompositor::NameLogosShown(true, false));
+    assert(MyClientCompositor::NameLogosShown(true, true));
     std::puts("compositor geometry ok");
 }

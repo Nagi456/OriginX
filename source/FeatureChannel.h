@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <cstring>
 #include <string>
 #include "FeatureData.h"
 
@@ -35,6 +36,17 @@ public:
             Reset(pid); ReleaseMutex(mutex_);
         }
         return true;
+    }
+    // HUD: reads only the 16-byte header (magic, version, size, pid) of the game's channel, for when Open() cannot map
+    // it at this build's size (a DLL of an older, smaller layout). False when there is no channel at all.
+    static bool ReadHeader(DWORD pid, uint32_t (&header)[4]) {
+        const auto name = L"Local\\MyClient.Features.v1." + std::to_wstring(pid);
+        HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, name.c_str());
+        if (!mapping) return false;
+        const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof header);
+        if (view) { std::memcpy(header, view, sizeof header); UnmapViewOfFile(view); }
+        CloseHandle(mapping);
+        return view != nullptr;
     }
     void Reset(DWORD pid) { *data_ = {}; data_->magic = Magic; data_->version = Version; data_->size = sizeof(Shared); data_->pid = pid; }
     // `waitMs` 0 = never block (the game's render thread); the HUD waits a moment so a busy lock does not

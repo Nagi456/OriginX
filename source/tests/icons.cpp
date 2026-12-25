@@ -27,6 +27,21 @@ int main(int argc, char** argv)
         const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         assert(DecodeTga(data, image) && image.w == 16 && image.h == 16);
     }
+    // Enchantment glint: a 2x2 icon (one opaque grey pixel, the rest clear) scaled to 8x8 with the purple sheen.
+    Image icon;
+    icon.w = icon.h = 2;
+    icon.bgra = {0xFF808080u, 0u, 0u, 0u};
+    const Image g = Glinted(icon, 8, 0.0f);
+    assert(g.w == 8 && g.h == 8 && g.bgra.size() == 64);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x) {
+            const uint32_t px = g.bgra[static_cast<size_t>(y) * 8 + x];
+            if (x >= 4 || y >= 4) { assert(px == 0u); continue; }   // clear stays clear: the sheen follows the icon
+            const uint32_t b = px & 0xFF, gr = (px >> 8) & 0xFF, r = (px >> 16) & 0xFF;
+            assert((px >> 24) == 0xFF && b > 0x80 && r > 0x80 && b >= r && r >= gr);   // purple added, alpha kept
+        }
+    // The sheen moves with the phase and repeats every 1.0.
+    assert(Glinted(icon, 8, 0.25f).bgra != g.bgra && Glinted(icon, 8, 1.0f).bgra == g.bgra);
     std::cout << "icons ok\n";
     return 0;
 }

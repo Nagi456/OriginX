@@ -9,14 +9,16 @@
 #include <cstdio>
 #include <string>
 #include <windows.h>
+#include "../Bottleneck.h"
 
 namespace MyClientProfile {
 enum Site : int { Frame, Fov, Light, Outline, TessColor, ActorRender, NameTag, Nick, Hit, Replay, Tick, Screen, Chat,
-                  GameFrame, UiUpdate, UiRender, HudTick, ItemUpdate, ItemRender, Count };
+                  GameFrame, UiUpdate, UiRender, HudTick, ItemUpdate, ItemRender, LevelTick, Count };
 inline constexpr const char* kNames[Count] = {"frame", "fov", "light", "outline", "tessColor", "actorRender",
                                               "nameTag", "nick", "hit", "replay", "tick", "screen", "chat",
-                                              "gameFrame", "uiUpdate", "uiRender", "hudTick", "itemUpdate", "itemRender"};
-struct Counter { std::atomic<uint64_t> calls{0}, ticks{0}, peak{0}, frameTicks{0}, frameCalls{0}; };
+                                              "gameFrame", "uiUpdate", "uiRender", "hudTick", "itemUpdate", "itemRender", "levelTick"};
+// windowTicks: test327 (temporary): the same time, taken every 10 s by the bottleneck line (Compositor.cpp).
+struct Counter { std::atomic<uint64_t> calls{0}, ticks{0}, peak{0}, frameTicks{0}, frameCalls{0}, windowTicks{0}; };
 inline Counter counters[Count];
 // r57-test39 (stutter only with OriginX): a game frame over SpikeMs is logged with what each site cost inside it.
 inline constexpr double SpikeMs = 50.0;
@@ -31,6 +33,7 @@ struct Scope {
     ~Scope() {
         const auto t = Now() - start;
         counters[site].ticks.fetch_add(t, std::memory_order_relaxed);
+        counters[site].windowTicks.fetch_add(t, std::memory_order_relaxed);
         counters[site].calls.fetch_add(1, std::memory_order_relaxed);
         counters[site].frameTicks.fetch_add(t, std::memory_order_relaxed);
         counters[site].frameCalls.fetch_add(1, std::memory_order_relaxed);
@@ -44,12 +47,17 @@ struct Scope {
 struct GameScope {
     Site site; uint64_t start = 0;
     static int& Depth(Site s) { thread_local int depth[Count] = {}; return depth[s]; }
-    explicit GameScope(Site s) : site(s) { if (Depth(s)++ == 0) start = Now(); }
+    explicit GameScope(Site s) : site(s) {
+        if (Depth(s)++ != 0) return;
+        start = Now();
+        if (s == GameFrame) MyClientBottleneck::frameThread.store(GetCurrentThreadId(), std::memory_order_relaxed);   // test327
+    }
     ~GameScope() {
         if (--Depth(site) != 0) return;
         const auto end = Now();
         const auto elapsed = end - start;
         counters[site].ticks.fetch_add(elapsed, std::memory_order_relaxed);
+        counters[site].windowTicks.fetch_add(elapsed, std::memory_order_relaxed);
         if (site != GameFrame) {
             counters[site].frameTicks.fetch_add(elapsed, std::memory_order_relaxed);
             counters[site].frameCalls.fetch_add(1, std::memory_order_relaxed);

@@ -1,6 +1,7 @@
 """Build the 26.51 LeviLamina mod with clang-cl and the MSVC C++ ABI."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -11,9 +12,176 @@ from make_sigs import main as make_sigs
 from prepare_client_sdk import DEFAULT_GAME, REPO, default_sdk_root, load_lock, prepare
 
 
+def release_tag():
+    """The build's name in the DLL (client/ReleaseTag.h): ORIGINX_RELEASE such as r58-test130, else "dev"."""
+    tag = os.environ.get("ORIGINX_RELEASE", "dev")
+    if not re.fullmatch(r"dev|r[0-9]{1,4}(-test[0-9]{1,7})?", tag):
+        raise SystemExit(f"ORIGINX_RELEASE must look like r58-test130 (got {tag!r})")
+    return tag
+
+
+# A version with no LeviLamina headers of its own compiles against the nearest one's headers. Its Layouts.inc column is
+# its own (client/game/ClientInstance.h VersionIndex), matched by hand against the nearest version's code; the build's
+# layout checks compare the nearest version's column with those headers (HeaderIndex). 26.70.3 (2026-12-09).
+LAYOUT_COLUMN_OF = {"26.70.3": "26.62.1", "26.71.1": "26.62.1"}   # 26.71.1 reads the 26.70.3 column (2026-12-18)
+
+
+def layout_game(game):
+    return LAYOUT_COLUMN_OF.get(game, game)
+
+
 def validate_build_mode(lock, standalone):
     if lock.get("layoutsFrom") and not standalone:
         raise ValueError("Borrowed SDK layouts require --standalone; there is no matching LeviLamina runtime for this game")
+
+
+def check_client_vtable(dump, game):
+    """Use the index listing, which excludes the MSVC RTTI entry."""
+    columns = ("26.45.1", "26.51.1", "26.60.5", "26.62.1")
+    column = columns.index(game)
+    table = (REPO / "client/game/Layouts.inc").read_text(encoding="utf-8")
+    checks = (
+        ("MAP", "ClientRegionSlot", "IClientInstance", "getRegion"),
+        ("MAP", "ClientGameSlot", "IClientInstance", "getMinecraftGame_DEPRECATED"),
+        ("MAP", "InServerSlot", "IMinecraftGame", "isInServer"),
+        ("MAP", "LevelDataSlot", "ILevel", "getLevelData"),
+        ("MAP", "LevelIdSlot", "ILevel", "getLevelId"),
+        ("MAP", "BlockSlot", "IConstBlockSource", "getBlock"),  # declared in the base; BlockSource keeps its slots
+        ("MAP", "MinHeightSlot", "IBlockSource", "getMinHeight"),
+        ("MAP", "AboveTopSolidBlockSlot", "IBlockSource", "getAboveTopSolidBlock"),
+        ("MAP", "ClipSlot", "IBlockSource", "clip"),
+        ("INVENTORY", "InventorySize", "Container", "getContainerSize"),
+        ("INVENTORY", "InventoryItem", "Container", "getItem"),
+        ("INVENTORY", "ModelSize", "ContainerModel", "getContainerSize"),
+        ("INVENTORY", "ModelItem", "ContainerModel", "getItemStack"),
+        ("INVENTORY", "ItemDescription", "Item", "buildDescriptionName"),
+        ("INVENTORY", "ItemMaxDamage", "Item", "getMaxDamage"),
+        ("LEVEL", "PlayerListSlot", "ILevel", "getPlayerList"),
+        ("LEVEL", "ScoreboardSlot", "ILevel", "getScoreboard"),
+        ("LEVEL", "TimeSlot", "ILevel", "getTime"),
+        ("LEVEL", "HitResultSlot", "ILevel", "getHitResult"),
+        ("LEVEL", "RuntimeActorsSlot", "ILevel", "getRuntimeActorList"),
+        ("CLIENT", "LocalPlayer", "IClientInstance", "getLocalPlayer"),
+        ("CLIENT", "GameConnectionInfo", "IClientInstance", "getGameConnectionInfo"),
+        ("CLIENT", "RequestLeaveGame", "IClientInstance", "requestLeaveGame"),
+        ("PARTY", "SenderInitializedByVersion", "PacketSender", "isInitialized"),
+        ("PARTY", "SenderSendToServerByVersion", "PacketSender", "sendToServer"),
+        ("PARTY", "PlayerIsAlive", "Actor", "isAlive"),
+        ("PARTY", "PlayerXuid", "Player", "getXuid"),
+        ("MAP", "InvisibleSlot", "Actor", "isInvisible"),
+        ("MAP", "SpawnParticleEffectSlot", "ILevel", "spawnParticleEffect"),
+        ("MAP", "AddParticleSlot", "ILevel", "addParticle"),
+        ("MAP", "AddTerrainParticleSlot", "ILevel", "addTerrainParticleEffect"),
+        ("LOOK", "CanDestroySpecialSlot", "Item", "canDestroySpecial"),
+        ("OPTION", "ViewDistanceSlot", "IOptionRegistry", "getViewDistanceChunks"),
+        ("OPTION", "LanguageSlot", "IOptionRegistry", "getLanguage"),
+        ("OPTION", "SetLanguageSlot", "IOptionRegistry", "setLanguage"),
+        ("OPTION", "PerspectiveSlot", "IOptionRegistry", "getPlayerViewPerspective"),
+        ("OPTION", "SetHideGuiSlot", "IOptionRegistry", "setHideGUI"),
+        ("OPTION", "RenderCloudsSlot", "IOptionRegistry", "getRenderClouds"),
+        ("OPTION", "SetRenderCloudsSlot", "IOptionRegistry", "setRenderClouds"),
+        ("OPTION", "FindSlot", "IOptionRegistry", "getIfValid"),
+        ("OPTION", "LoadFromStringSlot", "IOptionRegistry", "loadOptionsFromString"),
+        ("OPTION", "OptionLoadSlot", "Option", "load"),
+        ("OPTION", "OptionLoadMapSlot", "Option", "load"),
+        ("DOLL", "ContextMarkDirtySlot", "IPaperDollUpdateContext", "markLocalPlayerAsDirty"),
+        ("DOLL", "AnimationSetDirtySlot", "AnimationComponent", "setDirty"),
+        ("DOLL", "ContextAnimationReadySlot", "IPaperDollUpdateContext", "isRequiredPlayerAnimationLoaded"),
+        ("NBT", "TagIdSlot", "Tag", "getId"),
+        ("CALL", "GameLoadManager", "IMinecraftGame", "getResourceLoadManager"),
+        ("CALL", "GameClientCount", "IMinecraftGame", "getClientInstanceCount"),
+        ("CALL", "GamePackManager", "IMinecraftGame", "getResourcePackManager"),
+        ("CALL", "GameContentManager", "IMinecraftGame", "getResourceContentManager"),
+        ("CALL", "ContentInitialized", "IContentManager", "isInitialized"),
+        ("CALL", "ContentReloadSources", "IContentManager", "reloadSources"),
+        ("CALL", "RepoPacksByUuid", "IResourcePackRepository", "getResourcePacksByUUID"),
+        ("CALL", "RepoPacksPath", "IResourcePackRepository", "getResourcePacksPath"),
+        ("CALL", "RepoDevPacksPath", "IResourcePackRepository", "getDevelopmentResourcePacksPath"),
+        ("CALL", "RepoRefreshAsync", "IResourcePackRepository", "refreshPacksAsync"),
+        ("CALL", "RepoReloadUserPacks", "IResourcePackRepository", "requestReloadUserPacks"),
+        ("CALL", "RepoFactory", "IResourcePackRepository", "getPackSourceFactory"),
+        ("CALL", "RepoInvalidPacks", "IResourcePackRepository", "getInvalidPacks"),
+        ("CALL", "FactoryCreateDirectory", "PackSourceFactory", "createDirectoryPackSource"),
+        ("CALL", "FactoryGetDirectory", "PackSourceFactory", "getDirectoryPackSource"),
+        ("CALL", "AsyncStatus", "Bedrock::Threading::IAsyncInfo", "getStatus"),
+        ("CALL", "ScenePopExpected", "ISceneStack", "schedulePopScreenWithExpectedNames"),
+        ("CALL", "StackDeleteSlot", "ResourcePackStack", "~ResourcePackStack"),
+    )
+    for group, row, owner, method in checks:
+        indices = re.search(rf"^VFTable indices for '{owner}'[^\n]*\n(.*?)(?=\n\s*\n|\Z)",
+                            dump, re.MULTILINE | re.DOTALL)
+        if row == "ContextAnimationReadySlot" and column >= 2:
+            continue  # the newer runtime does not use this readiness check
+        table_column = column
+        if group == "DOLL" and column == 0 and row.startswith("Context"):
+            table_column = 1  # 26.45 borrows 26.51 headers; its native context drops the readiness slot
+        values = re.search(rf"MYCLIENT_{group}_LAYOUT\({row},\s*(\d+|Absent),\s*(\d+|Absent),\s*(\d+|Absent),\s*(\d+|Absent),\s*(\d+|Absent)\)", table)
+        signature = rf"^\s*(\d+) \| .*?::{method}\("
+        if method in ("getScoreboard", "getLevelData"):
+            signature += r"\)[ \t]*$"  # mutable overload
+        if method == "getBlock":
+            signature += r"[^,\n]*\) const"
+        if method == "getAboveTopSolidBlock":
+            signature += r"int, int, bool, bool\)"
+        if method == "getIfValid":
+            signature += r"::OptionID\)$"  # the mutable overload
+        if method == "load":
+            # the one for a single text, or the one for the lines of options.txt
+            signature += r"::std::map<" if row == "OptionLoadMapSlot" else r"const ::std::string &\)"
+        if method == "getInvalidPacks":
+            signature += r"\) const$"  # the overload without a filter
+        if method == "clip":
+            signature += r"const ::Vec3 &, const ::Vec3 &, bool, ::ShapeType"  # not the ClipParameters overload
+        actual = indices and re.search(signature, indices[1], re.MULTILINE)
+        if not values or not actual or values[table_column + 1] != actual[1]:
+            raise SystemExit(f"layout_check: {game} {owner}::{method}: SDK={actual[1] if actual else None}, table={values[table_column + 1] if values else None}")
+        print(f"layout_check: {game} {owner}::{method} slot {actual[1]}")
+
+
+# (derived, base, table row): the base must be at that offset of the derived class (tests/layout_bases.cpp) -- 0 when
+# no row is named. An interface with no data member of its own cannot be checked with offsetof, so clang's record
+# layout says it.
+BASE_OFFSETS = (
+    ("Bedrock::Threading::IAsyncResult<void>", "Bedrock::Threading::IAsyncInfo", ("CALL", "AsyncInfoOffset")),  # GameCalls.h
+    ("BlockSource", "IBlockSource", None),                                                          # WorldTypes.h ClipHits, WorldMap.h
+    ("ScreenContext", "mce::MeshContext", ("DRAW", "ScreenMesh")),                                  # DrawView.h MeshOf
+    ("ClientInstance", "IClientInstance", None),                                                    # DrawView.h PrimaryClient, ClientOf
+    ("Level", "ILevel", None),                                                                      # WorldTypes.h LevelOf, particles
+    ("InputModeBoolOption", "Option", None),                                                        # GameOptions.h BoolValueOf(option, device)
+    ("IntOption", "Option", None),                                                                  # GameOptions.h AsOption
+)
+
+
+def check_base_offsets(dump, game):
+    columns = ("26.45.1", "26.51.1", "26.60.5", "26.62.1")
+    table = (REPO / "client/game/Layouts.inc").read_text(encoding="utf-8")
+    for derived, base, row in BASE_OFFSETS:
+        expected = 0
+        if row:
+            values = re.search(rf"MYCLIENT_{row[0]}_LAYOUT\({row[1]},\s*(\w+),\s*(\w+),\s*(\w+),\s*(\w+),\s*(\w+)\)", table)
+            expected = int(values[columns.index(game) + 1], 0) if values else None
+        record = re.search(rf"^\s*0 \| (?:class|struct) {re.escape(derived)}\n(.*?)^\s*\| \[sizeof=", dump, re.MULTILINE | re.DOTALL)
+        found = record and re.search(rf"^\s*(\d+) \|\s+(?:class|struct) {re.escape(base)} \((?:primary )?base\)", record[1], re.MULTILINE)
+        if expected is None or not found or int(found[1]) != expected:
+            raise SystemExit(f"layout_check: {game} {base} in {derived}: SDK={found[1] if found else None}, table={expected}")
+        print(f"layout_check: {game} {base} at offset {expected} of {derived}")
+
+
+def check_block_tool_bit(sdk, game):
+    """BlockType::mRequiresCorrectToolForDrops is a bit-field (no offsetof): its index in the bool : 1 run after
+    mRenderLayer must match the table's RequiresToolBit."""
+    columns = ("26.45.1", "26.51.1", "26.60.5", "26.62.1")
+    header = next(sdk.glob("**/src/mc/world/level/block/BlockType.h"), None)
+    table = (REPO / "client/game/Layouts.inc").read_text(encoding="utf-8")
+    row = re.search(r"MYCLIENT_LOOK_LAYOUT\(RequiresToolBit,\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\)", table)
+    text = header.read_text(encoding="utf-8") if header else ""
+    run = text[text.find("mRenderLayer;"):] if "mRenderLayer;" in text else ""
+    bits = re.findall(r"^\s*bool\s+(\w+)\s*:\s*1;", run[:run.find("mLightBlock")], re.MULTILINE)
+    actual = bits.index("mRequiresCorrectToolForDrops") if "mRequiresCorrectToolForDrops" in bits else None
+    expected = int(row[columns.index(game) + 1]) if row else None
+    if actual is None or actual != expected:
+        raise SystemExit(f"layout_check: {game} BlockType::mRequiresCorrectToolForDrops bit: SDK={actual}, table={expected}")
+    print(f"layout_check: {game} BlockType::mRequiresCorrectToolForDrops bit {actual}")
 
 
 def build(args):
@@ -46,11 +214,12 @@ def build(args):
              "/DLL_PLAT_C", "/DENTT_PACKED_PAGE=128", "/DENTT_SPARSE_PAGE=2048", "/DENTT_NO_MIXIN",
              "/DNOMINMAX", "/DWIN32_LEAN_AND_MEAN", "/D_CRT_SECURE_NO_WARNINGS",
              "/DFMT_HEADER_ONLY", "/DMYCLIENT_BRIDGE_BUILD",
-             # LeviLamina's own functions (LLAPI) as ordinary ones, not dllimport: the ones MyClient writes itself
-             # (client/LeviLaminaParts.cpp) are linked from there, the rest from LeviLamina.lib until replaced too.
+             # LeviLamina's own functions (LLAPI) as ordinary ones, not dllimport (the standalone DLL links none of them;
+             # MyClient's own Blob and Image are in client/game/SkinObjects.h since unit 5b).
              "/DLLAPI=",
              '/DMYCLIENT_GAME_VERSION="' + lock["gameVersion"] + '"',
-             '/DMYCLIENT_LOADER_VERSION="' + lock["loaderVersion"] + '"', "/I" + str(REPO)]
+             '/DMYCLIENT_LOADER_VERSION="' + lock["loaderVersion"] + '"',
+             '/DMYCLIENT_RELEASE="' + release_tag() + '"', "/I" + str(REPO)]
     if standalone:
         # Without LeviLamina at run time (client/Standalone.cpp): its headers are still the class layouts,
         # its DLL is not linked, and the import table is checked below.
@@ -66,11 +235,12 @@ def build(args):
                  *[sdk / "headers" / h["name"] / h["include"] for h in lock["headers"]]]:
         # Third-party headers retain upstream compiler extensions/diagnostics.
         flags += ["-imsvc", str(path)]
-    list_game_symbols([])  # client/GameSymbolList.inc for the signature dump
+    list_game_symbols(["--output", str(output / "GameSymbolList.inc")])
+    flags += ["/I" + str(output)]
     # sigs: tools/sigs.json -> client/GameRvaTable.inc + client/GameSigs.inc (stops the build when sigs.json is wrong)
     if make_sigs([]) != 0:
         raise SystemExit("tools/sigs.json has problems (see above); fix it before building")
-    sources = ["client/SignatureDump.cpp", "client/MyClientData.cpp", "client/FeatureAdapter.cpp", "client/PartyAdapter.cpp", "client/Compositor.cpp", "client/FrameGen.cpp", "client/MemoryOperators.cpp", "client/GameImageDump.cpp", "client/GameRva.cpp", "client/GameSigs.cpp", "client/HangWatch.cpp", "client/VideoExport.cpp", "client/OwnHook.cpp", "client/Log.cpp", "client/LeviLaminaParts.cpp", "MyClientBridge.cpp",
+    sources = ["client/SignatureDump.cpp", "client/MyClientData.cpp", "client/FeatureAdapter.cpp", "client/PartyAdapter.cpp", "client/PlayerTools.cpp", "client/Schematic.cpp", "client/HitboxWorld.cpp", "client/Compositor.cpp", "client/FrameGen.cpp", "client/MemoryOperators.cpp", "client/GameImageDump.cpp", "client/GameRva.cpp", "client/GameSigs.cpp", "client/HangWatch.cpp", "client/VideoExport.cpp", "client/OwnHook.cpp", "client/Log.cpp", "MyClientBridge.cpp",
                # MinHook (client/OwnHook.h), C
                "client/vendor/minhook/src/buffer.c", "client/vendor/minhook/src/hook.c",
                "client/vendor/minhook/src/trampoline.c", "client/vendor/minhook/src/hde/hde64.c"]
@@ -92,6 +262,23 @@ def build(args):
         objects.append(str(obj))
     if failed:
         raise SystemExit("Compile failed: " + ", ".join(failed))
+    # This translation unit compares the pinned SDK ABI and the local layouts.
+    # Its object is intentionally excluded from the DLL link.
+    layout = subprocess.run(
+        [args.compiler, *flags, "-Xclang", "-fdump-vtable-layouts", "/c",
+         str(REPO / "tests/layout_check.cpp"), "/Fo" + str(output / "layout_check.obj")],
+        stdout=subprocess.PIPE, check=True,
+    )
+    (output / "layout_vtables.txt").write_bytes(layout.stdout)
+    dump = layout.stdout.decode("utf-8", errors="replace")
+    check_client_vtable(dump, layout_game(args.game))
+    check_block_tool_bit(sdk, layout_game(args.game))
+    bases = subprocess.run(
+        [args.compiler, *flags, "-Xclang", "-fdump-record-layouts", "/c",
+         str(REPO / "tests/layout_bases.cpp"), "/Fo" + str(output / "layout_bases.obj")],
+        stdout=subprocess.PIPE, check=True,
+    )
+    check_base_offsets(bases.stdout.decode("utf-8", errors="replace"), layout_game(args.game))
     dll = output / "MyClientData.dll"
     subprocess.run([args.linker, "/nologo", "/dll", "/machine:x64", "/subsystem:windows",
                     "/dynamicbase", "/nxcompat", "/opt:ref", "/opt:icf", "/errorlimit:0",

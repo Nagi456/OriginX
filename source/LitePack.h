@@ -2,6 +2,7 @@
 // "Lite" module: writes a tiny generated resource pack ("OriginX Lite") that hides clouds, sun/moon,
 // fog, rain/snow and entity shadows, and can silence particle effects (critical hits, potion swirls, or
 // every particle) by redefining them to emit nothing. Plain file handling only, so it is unit-tested. Stacked above the user's own pack.
+#include "InventoryLook.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -39,6 +40,10 @@ inline const char* kModuleUuid = "6b9d1c42-83a7-4e55-b0f3-2a7e8c4d1f22";
 struct Options {
     bool clouds = true, sky = true, fog = true, weather = true;
     bool fastUi = false, leftHand = false;
+    // Shulker Preview / Item Counter: keep a hovered slot's highlight while the DLL hides the game's tooltip
+    // (ui/ui_common.json, SlotHighlightJson).
+    bool slotHighlight = false;
+    bool inventory = false;   // Custom Inventory (ui/inventory_screen.json and its pictures, InventoryLook.h)
     bool javaChat = false;   // Java Chat: the game's own chat moved to the bottom left (ui/hud_screen.json)
     bool homeBrand = false;  // legacy option; shared Lite writes never emit branding (HomeBrandPack owns it)
     bool noCrit = false, noPotion = false;   // No Critical Hit Effect / No Potion Effect
@@ -169,11 +174,22 @@ inline void Chunk(std::string& png, const char* type, const std::string& body)
     Put32(png, Crc32(reinterpret_cast<const uint8_t*>(typed.data()), typed.size()));
 }
 
-// Fully transparent RGBA PNG (uncompressed deflate blocks, so no zlib dependency).
-inline std::string TransparentPng(int w, int h)
+// RGBA PNG from row-major 0xAARRGGBB pixels (uncompressed deflate blocks, so no zlib dependency).
+inline std::string RgbaPng(int w, int h, const std::vector<uint32_t>& rgba)
 {
     std::string raw;
-    raw.assign(static_cast<size_t>(h) * (1 + static_cast<size_t>(w) * 4), '\0');
+    raw.reserve(static_cast<size_t>(h) * (1 + static_cast<size_t>(w) * 4));
+    for (int y = 0; y < h; ++y) {
+        raw += '\0';
+        for (int x = 0; x < w; ++x) {
+            const size_t i = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+            const uint32_t p = i < rgba.size() ? rgba[i] : 0u;
+            raw += static_cast<char>((p >> 16) & 0xFF);
+            raw += static_cast<char>((p >> 8) & 0xFF);
+            raw += static_cast<char>(p & 0xFF);
+            raw += static_cast<char>((p >> 24) & 0xFF);
+        }
+    }
     std::string z;
     z += '\x78'; z += '\x01';
     size_t pos = 0;
@@ -200,6 +216,12 @@ inline std::string TransparentPng(int w, int h)
     return png;
 }
 
+// Fully transparent RGBA PNG.
+inline std::string TransparentPng(int w, int h)
+{
+    return RgbaPng(w, h, std::vector<uint32_t>(static_cast<size_t>(w) * static_cast<size_t>(h), 0u));
+}
+
 // The version follows the content (1..999999), so every change is a pack the game
 // has not seen yet. Under one unchanged version the game kept using what it had already loaded (Left Hand
 // stayed mirrored after it was switched off, even after re-joining the world).
@@ -208,6 +230,8 @@ inline int ContentVersion(const Options& o)
     std::string key;
     for (bool b : {o.clouds, o.sky, o.fog, o.weather, o.fastUi, o.leftHand, o.noCrit, o.noPotion}) key += b ? '1' : '0';
     if (o.javaChat) key += "|j1";
+    if (o.slotHighlight) key += "|h2";
+    if (o.inventory) key += "|i2";   // raise with every change to InventoryLook.h
     if (o.homeBrand) key += "|home-brand1";
     if (o.noParticles || o.noShadows) key += std::string("|x") + (o.noParticles ? '1' : '0') + (o.noShadows ? '1' : '0');
     if (o.noCrit) for (const auto& id : o.critParticles) key += "|c" + id;
@@ -244,6 +268,61 @@ inline std::string FogJson()
            "      \"identifier\": \"minecraft:fog_default\"\n    },\n    \"distance\": {\n      \"air\": {\n"
            "        \"fog_start\": 0.999,\n        \"fog_end\": 1.0,\n        \"fog_color\": \"#c0d8ff\",\n"
            "        \"render_distance_type\": \"render\"\n      }\n    }\n  }\n}\n";
+}
+
+// Slot highlight: the game shows a hovered slot's highlight (and the white border) and its tooltip from one flag,
+// ContainerScreenController::mShowHoverText, bound as #show_persistent_bundle_hover_text. The DLL clears that flag
+// to hide the tooltip under the Shulker Preview / Item Counter popups, which also hid the highlight (author
+// 2026-11-28). Here the flag leaves the highlight and the border and goes on the tooltip text only; the highlight
+// still appears only on the hovered slot (it is the slot button's hover control).
+inline const char* SlotHighlightJson()
+{
+    // The highlight and the border lose the flag (always shown on the hovered slot). The game's tooltip is taken
+    // out of the highlight and put back inside a panel that carries the flag, as vanilla's hover_text otherwise.
+    return R"JSON({
+  "namespace": "common",
+  "highlight_slot_panel/highlight": {
+    "modifications": [
+      { "array_name": "bindings", "operation": "remove", "where": { "binding_name": "#show_persistent_bundle_hover_text" } },
+      { "control_name": "hover_text", "operation": "remove" },
+      {
+        "array_name": "controls",
+        "operation": "insert_back",
+        "value": [
+          {
+            "originx_hover_text_gate": {
+              "type": "panel",
+              "size": [ "100%", "100%" ],
+              "bindings": [ { "binding_name": "#show_persistent_bundle_hover_text", "binding_name_override": "#visible" } ],
+              "controls": [
+                {
+                  "hover_text@common.hover_text": {
+                    "layer": 29,
+                    "$hover_text_binding_name|default": "#hover_text",
+                    "bindings": [
+                      {
+                        "binding_name": "$hover_text_binding_name",
+                        "binding_name_override": "#hover_text",
+                        "binding_type": "collection",
+                        "binding_collection_name": "$item_collection_name"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "highlight_slot_panel/white_border": {
+    "modifications": [
+      { "array_name": "bindings", "operation": "remove", "where": { "binding_name": "#show_persistent_bundle_hover_text" } }
+    ]
+  }
+}
+)JSON";
 }
 
 // Patch only the existing version label; retain the game's font, anchors, color and background.
@@ -398,10 +477,21 @@ inline bool Write(const fs::path& folder, const Options& o)
     const fs::path start = folder / "ui" / "start_screen.json";
     // Home branding belongs exclusively to the session-only generated source, never a shared Lite copy.
     ok = Remove(start) && ok;
+    const fs::path common = folder / "ui" / "ui_common.json";
+    if (o.slotHighlight) ok = WriteFile(common, SlotHighlightJson()) && ok; else Remove(common);
     const fs::path ui = folder / "ui" / "_global_variables.json";
     if (o.fastUi) ok = WriteFile(ui, FastUiJson()) && ok; else Remove(ui);
-    // Silenced particles: the folder holds only what is switched on now.
+    const fs::path inventory = folder / "ui" / "inventory_screen.json", pictures = folder / "textures" / "ui" / "originx_inventory";
     std::error_code ec;
+    if (o.inventory) {
+        for (const auto& [name, p] : InventoryLook::Pictures())
+            ok = WriteFile(pictures / (std::string(name) + ".png"), RgbaPng(p.w, p.h, p.px)) && ok;
+        ok = WriteFile(inventory, InventoryLook::Json()) && ok;
+    } else {
+        ok = Remove(inventory) && ok;
+        fs::remove_all(pictures, ec);
+    }
+    // Silenced particles: the folder holds only what is switched on now.
     fs::remove_all(folder / "particles", ec);
     std::vector<std::string> silent;
     if (o.noCrit) silent.insert(silent.end(), o.critParticles.begin(), o.critParticles.end());

@@ -1,120 +1,46 @@
 #pragma once
-// Small reads of the game's objects that MyClient used to import from LeviLamina.dll (2026-11-06, step 4 of leaving
-// LeviLamina on 26.51). They are not the game's code: LeviLamina wrote them itself from the same member layouts
-// (src/mc/world/actor/Actor.cpp, player/Player.cpp, item/ItemStackBase.cpp, level/block/BlockType.cpp,
-// client/renderer/game/LevelRenderer.cpp of LeviLamina 26.51.6), so MyClient does the same reads here.
+// Small reads of the game's objects (an actor's box, a player's inventory and UUID, item and block names, ...).
+// They were LeviLamina's own code on its headers' layouts (step 4 of leaving LeviLamina); since 2026-12-07 MyClient
+// does them itself in client/game/ActorRead.h, with no SDK header.
 //
-// Components come from the actor's EnTT registry (EntityContext::tryGetComponent, header only). EnTT keys a
-// component by the hash of its type name: the game's (26.51.1) image holds the hashes of the bare names
-// ("PlayerComponent" 705 times, "UserEntityIdentifierComponent" 433, "ActorEquipmentComponent" 17; the
-// "struct ..." forms never), which is what clang-cl's __PRETTY_FUNCTION__ gives this DLL too.
+// Until 2026-12-08 each read was also done the SDK's way in a second file and compared; the logs of
+// r58-test207 on 26.51.1 and 26.62.1 showed no difference, so the comparison is gone (unit 5a-2). The offsets stay
+// checked against each pinned SDK by tests/layout_check_actor.h until step 7.
 //
 // Each returns a pointer (nullptr = not there) where LeviLamina returned a reference, so callers check it.
-#include <cstdint>
-#include <random>
 #include <string>
 
 #include "GameSymbols.h"
-#include "mc/client/renderer/chunks/RenderChunkCoordinator.h"
-#include "mc/client/renderer/game/LevelRenderer.h"
-#include "mc/deps/nbt/CompoundTag.h"
-#include "mc/entity/components/ActorEquipmentComponent.h"
-#include "mc/entity/components/UserEntityIdentifierComponent.h"
-#include "mc/platform/UUID.h"
-#include "mc/world/SimpleContainer.h"
-#include "mc/world/actor/Actor.h"
-#include "mc/world/actor/ActorCategory.h"
-#include "mc/world/actor/player/Inventory.h"
-#include "mc/world/actor/player/Player.h"
-#include "mc/world/actor/player/PlayerInventory.h"
-#include "mc/world/ContainerID.h"
-#include "mc/world/item/Item.h"
-#include "mc/world/item/ItemStack.h"
-#include "mc/world/level/block/Block.h"
-#include "mc/world/level/block/BlockType.h"
+#include "game/ActorRead.h"
 
 namespace MyClientGame {
 
-inline EntityContext& EntityOf(Actor& actor) { return actor.mEntityContext.get(); }
-inline EntityContext const& EntityOf(Actor const& actor) { return actor.mEntityContext.get(); }
+using Uuid = Own::Uuid;
 
 // Actor::getAABB
-inline AABB const* AabbOf(Actor const& actor)
-{
-    gsl::not_null<AABBShapeComponent*> const& stored = actor.mBuiltInComponents->mAABBShapeComponent;
-    AABBShapeComponent const* shape = stored.get();
-    if (!shape) return nullptr;
-    AABB const& aabb = shape->mAABB; // Convert TypedStorage to its contained AABB first.
-    return &aabb;
-}
-
-// Actor::isPlayer (LeviLamina: has a PlayerComponent; the actor's categories carry the same)
-inline bool IsPlayer(Actor const& actor) { return actor.hasCategory(ActorCategory::Player); }
-
+inline const AABB* AabbOf(const Actor& actor) { return Own::AabbOf(actor); }
+// Actor::isPlayer
+inline bool IsPlayer(const Actor& actor) { return Own::IsPlayer(actor); }
 // Player::getInventory
-inline Inventory* InventoryOf(Player const& player)
-{
-    PlayerInventory* inventory = player.mInventory.get();
-    if (!inventory) return nullptr;
-    return inventory->mInventory.get();
-}
-
+inline Inventory* InventoryOf(const Player& player) { return Own::InventoryOf(player); }
 // Player::getSelectedItem (nullptr where LeviLamina gave ItemStack::EMPTY_ITEM)
-inline ItemStack const* SelectedItemOf(Player const& player)
-{
-    PlayerInventory* inventory = player.mInventory.get();
-    if (!inventory || !inventory->mInventory) return nullptr;
-    if (inventory->mSelectedContainerId != ContainerID::Inventory) return nullptr;
-    return &inventory->mInventory->getItem(inventory->mSelected);   // Container::getItem is virtual
-}
-
-// Actor::getOffhandSlot / getArmor: ActorEquipment::getHandContainer(...).getItem(1) / getArmorContainer(...).getItem(slot)
-inline ItemStack const* OffhandOf(Actor const& actor)
-{
-    auto equipment = EntityOf(actor).tryGetComponent<ActorEquipmentComponent>();
-    if (!equipment || !equipment->mHand) return nullptr;
-    return &equipment->mHand->getItem(1);
-}
-inline ItemStack const* ArmorOf(Actor const& actor, int slot)
-{
-    auto equipment = EntityOf(actor).tryGetComponent<ActorEquipmentComponent>();
-    if (!equipment || !equipment->mArmor) return nullptr;
-    return &equipment->mArmor->getItem(slot);
-}
-
-// Player::getUuid (the UserEntityIdentifierComponent's client UUID; zero when the player has none)
-inline mce::UUID UuidOf(Player const& player)
-{
-    auto identifier = EntityOf(player).tryGetComponent<UserEntityIdentifierComponent>();
-    if (!identifier) return {};
-    return identifier->mClientUUID;
-}
-
-// ItemStackBase::getTypeName ("minecraft:stone"; LeviLamina: Item::getSerializedName = the item's full name)
-inline std::string TypeNameOf(ItemStackBase const& stack)
-{
-    Item const* item = stack.mItem.get();
-    if (!item) return {};
-    return item->mFullName->getString();
-}
-
+inline const ItemStack* SelectedItemOf(const Player& player) { return Own::SelectedItemOf(player); }
+// Actor::getOffhandSlot / getArmor
+inline const ItemStack* OffhandOf(const Actor& actor) { return Own::OffhandOf(actor); }
+inline const ItemStack* ArmorOf(const Actor& actor, int slot) { return Own::ArmorOf(actor, slot); }
+// Player::getUuid (zero when the player has none)
+inline Uuid UuidOf(const Player& player) { return Own::UuidOf(player); }
+// ItemStackBase::getTypeName ("minecraft:stone")
+inline std::string TypeNameOf(const ItemStackBase& stack) { return Own::TypeNameOf(stack); }
+// The same for an ItemStack seen without the SDK (MyClientData.cpp): ItemStackBase is its first base, at offset 0
+// (tests/layout_check_world.h), as ActorRead.h already reads it.
+inline std::string TypeNameOf(const ItemStack& stack) { return TypeNameOf(reinterpret_cast<const ItemStackBase&>(stack)); }
 // BlockType::getTypeName / Block::getTypeName
-inline std::string const& TypeNameOf(BlockType const& type) { return type.mNameInfo->mFullName->getString(); }
-inline std::string const& TypeNameOf(Block const& block) { return TypeNameOf(block.getBlockType()); }
-
+inline std::string TypeNameOf(const BlockType& type) { return Own::TypeNameOf(type); }
+inline std::string TypeNameOf(const Block& block) { return TypeNameOf(Own::TypeOf(block)); }
 // ItemStackBase::isEnchanted (the item's NBT has an "ench" tag)
-inline bool IsEnchanted(ItemStackBase const& stack)
-{
-    CompoundTag const* tag = stack.mUserData.get();
-    return tag && tag->contains("ench");
-}
-
-// mce::UUID::random
-inline mce::UUID RandomUuid()
-{
-    thread_local std::mt19937_64 random{std::random_device{}() ^ (static_cast<uint64_t>(std::random_device{}()) << 32)};
-    return mce::UUID{random(), random()};
-}
+inline bool IsEnchanted(const ItemStackBase& stack) { return Own::IsEnchanted(stack); }
+inline bool IsEnchanted(const ItemStack& stack) { return IsEnchanted(reinterpret_cast<const ItemStackBase&>(stack)); }
 
 // LevelRenderer::rebuildAllRenderChunkGeometry: every dimension's chunks dirty (RenderChunkCoordinator::_setAllDirty,
 // the game's code, looked up by name). false = the game function was not found.
@@ -124,11 +50,11 @@ inline bool RebuildAllChunks(LevelRenderer& renderer)
     static const auto setAllDirty = ResolveFunction<SetAllDirty>("?_setAllDirty@RenderChunkCoordinator@@QEAAX_N0@Z");
     if (!setAllDirty) return false;
     bool requested = false;
-    for (auto& [dimension, coordinator] : renderer.mRenderChunkCoordinators.get())
-        if (coordinator) {
-            setAllDirty(coordinator.get(), true, false);   // immediate: the old meshes point into the old atlas
-            requested = true;
-        }
+    for (const auto& [dimension, coordinator] : Own::CoordinatorsOf(renderer)) {
+        if (!coordinator) continue;
+        setAllDirty(coordinator.get(), true, false);   // immediate: the old meshes point into the old atlas
+        requested = true;
+    }
     return requested;
 }
 

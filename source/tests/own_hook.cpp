@@ -1,8 +1,5 @@
 // MyClient's own hooks (client/OwnHook.h) on real functions: built with MinGW and run under Wine
 // (x86_64-w64-mingw32-g++ ... client/OwnHook.cpp client/vendor/minhook/src/*.c client/vendor/minhook/src/hde/hde64.c).
-#ifndef MYCLIENT_HOOK_NO_LEVILAMINA
-#define MYCLIENT_HOOK_NO_LEVILAMINA
-#endif
 #include "../client/OwnHook.h"
 #include <cassert>
 #include <cstdint>
@@ -47,6 +44,9 @@ MYCLIENT_AUTO_TYPE_INSTANCE_HOOK(ThriceHook, 0, MyClientHook::Empty, reinterpret
 
 int main()
 {
+    // The null check for a hook's `this` (a plain `!this` is dropped by the compiler).
+    int object = 0;
+    assert(!MyClientHook::Present(nullptr) && MyClientHook::Present(&object));
     // installed at load (static initialisation), like LL_AUTO_*
     assert(ThriceHook::_AutoHookCount == 1);
     int (*volatile thrice)(int) = &Thrice;
@@ -73,6 +73,9 @@ int main()
 
     assert(MissingHook::hook() == -1);
     assert(MyClientHook::Installed() == 4);
+    assert(MyClientHook::DisableDiagnostic(reinterpret_cast<void*>(&Twice)));
+    assert(twice(4) == 8);
+    assert(MyClientHook::Installed() == 3);
     // The call counts for the FPS diagnostics: every hook that is put in counts the calls reaching its origin().
     {
         const std::string report = MyClientHook::CallReport(1.0);

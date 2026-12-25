@@ -15,6 +15,24 @@ namespace MyClientChat {
 constexpr uint32_t Magic = 0x4d434348, Version = 1;   // "MCCH"
 constexpr size_t MaxText = 256;                       // UTF-8 bytes, NUL included
 enum class Result : uint32_t { None = 0, Sent = 1, NoPlayer = 2, Failed = 3, Empty = 4 };
+// Game-thread receipt: acknowledge a dispatched request again after lock contention,
+// without dispatching its command or message twice. This is not shared memory.
+class CompletionRetry {
+    bool pending_ = false;
+    uint32_t serial_ = 0;
+    Result result_ = Result::None;
+public:
+    template<class Take, class Dispatch, class Finish>
+    void Tick(Take take, Dispatch dispatch, Finish finish) {
+        if (!pending_) {
+            std::string line;
+            if (!take(line, serial_)) return;
+            result_ = dispatch(line);
+            pending_ = true;
+        }
+        if (finish(serial_, result_)) pending_ = false;
+    }
+};
 
 struct Request {
     uint32_t magic, version, size, pid;
@@ -147,10 +165,12 @@ public:
         Unlock();
         return pending;
     }
-    void Finish(DWORD pid, uint32_t serial, Result result) {
-        if (!Lock(20)) return;
-        if (Valid(*data_, pid)) { data_->handled = serial; data_->result = static_cast<uint32_t>(result); }
+    bool Finish(DWORD pid, uint32_t serial, Result result) {
+        if (!data_ || !Lock(20)) return false;
+        const bool valid = Valid(*data_, pid);
+        if (valid && data_->serial == serial) { data_->handled = serial; data_->result = static_cast<uint32_t>(result); }
         Unlock();
+        return valid;
     }
 };
 #endif

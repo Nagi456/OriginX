@@ -17,6 +17,8 @@ int main()
     s.version = Version + 1; assert(!Valid(s, 7)); s.version = Version;
     s.ownTier = 15; assert(Valid(s, 7));
     s.ownTier = 16; assert(!Valid(s, 7)); s.ownTier = 0;
+    s.ownCape = 8; assert(Valid(s, 7));
+    s.ownCape = 9; assert(!Valid(s, 7)); s.ownCape = 0;
     s.count = MaxPlayers + 1; assert(!Valid(s, 7)); s.count = 0;
     s.flags[0] = 15; s.ownHideCape = 1; s.ownHideMark = 1; s.showMarks = 1;
     Shared copy{}; std::memcpy(&copy, &s, sizeof s);
@@ -37,7 +39,9 @@ int main()
     MyClientSkin::Request r{};
     r.width = 64; r.height = 64; r.capeId = 4; assert(MyClientSkin::UsableRequest(r));
     r.capeId = 6; assert(MyClientSkin::UsableRequest(r));
-    r.capeId = 7; assert(!MyClientSkin::UsableRequest(r));
+    r.capeId = 7; assert(MyClientSkin::UsableRequest(r));
+    r.capeId = 8; assert(MyClientSkin::UsableRequest(r));
+    r.capeId = 9; assert(!MyClientSkin::UsableRequest(r));
     std::puts("cape channel ok");
     return 0;
 }

@@ -26,11 +26,12 @@ class StandaloneBuilds(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "standalone"):
                 build_client.build(args)
 
-    def test_ci_does_not_request_a_nonexistent_2645_loader(self):
+    def test_ci_builds_borrowed_sdk_versions_only_in_standalone_mode(self):
         variants = release_request.build_variants()
         actual = {(v["game"], v["standalone"]) for v in variants}
         self.assertEqual(actual, {("26.45.1", True), ("26.51.1", False), ("26.51.1", True),
-                                  ("26.60.5", False), ("26.60.5", True)})
+                                  ("26.60.5", False), ("26.60.5", True), ("26.62.1", True),
+                                  ("26.70.3", True), ("26.71.1", True)})
         self.assertEqual(len(variants), len(actual))
 
 

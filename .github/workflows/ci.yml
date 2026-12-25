@@ -28,6 +28,8 @@ jobs:
           node-version: "22"
       - name: Signature table (tools/sigs.json)
         run: python tools/make_sigs.py
+      - name: Install Python test dependencies
+        run: python -m pip install capstone cryptography
       - name: Python tools
         run: python -m unittest discover -s tests -p "test_*.py"
       - name: Site
@@ -40,23 +42,49 @@ jobs:
         run: g++ -std=c++17 -Wall -Wextra -I. tests/home_brand_pack.cpp -o "$RUNNER_TEMP/home_brand_pack" && "$RUNNER_TEMP/home_brand_pack"
       - name: Test22 policies (C++)
         run: |
-          for t in texture_reload_policy cape_echo home_replay_input batch_chat combo_counter combo_packets; do
+          for t in texture_reload_policy cape_echo cape_size_gate home_replay_input batch_chat combo_counter combo_packets classic_geometry; do
             g++ -std=c++17 -Wall -Wextra -I. "tests/$t.cpp" -o "$RUNNER_TEMP/$t" && "$RUNNER_TEMP/$t" || exit 1
           done
       - name: Launcher version-switch cache (C++)
         run: g++ -std=c++17 -Wall -Wextra -Werror -I. tests/launcher_package_cache.cpp -o "$RUNNER_TEMP/launcher_package_cache" && "$RUNNER_TEMP/launcher_package_cache"
+      - name: Launcher update offer (C++)
+        run: g++ -std=c++17 -Wall -Wextra -Werror -I. tests/launcher_client_offer.cpp -o "$RUNNER_TEMP/launcher_client_offer" && "$RUNNER_TEMP/launcher_client_offer"
+      - name: Launcher update check (C++)
+        run: g++ -std=c++17 -Wall -Wextra -Werror -I. tests/launcher_update_check.cpp -o "$RUNNER_TEMP/launcher_update_check" && "$RUNNER_TEMP/launcher_update_check"
+      - name: Launcher version-switch script (C++)
+        run: g++ -std=c++17 -Wall -Wextra -Werror -I. tests/launcher_switch_script.cpp -o "$RUNNER_TEMP/launcher_switch_script" && "$RUNNER_TEMP/launcher_switch_script"
+      - name: Hitbox occlusion (C++)
+        run: g++ -std=c++17 -Wall -Wextra -I. tests/hitbox_occlusion.cpp -o "$RUNNER_TEMP/hitbox_occlusion" && "$RUNNER_TEMP/hitbox_occlusion"
+      - name: Waypoints (C++)
+        run: g++ -std=c++17 -Wall -Wextra -Werror -I. tests/waypoints.cpp -o "$RUNNER_TEMP/waypoints" && "$RUNNER_TEMP/waypoints"
+      - name: Mouse gate (C++)
+        run: g++ -std=c++17 -Wall -Wextra -Werror -I. tests/mouse_gate.cpp -o "$RUNNER_TEMP/mouse_gate" && "$RUNNER_TEMP/mouse_gate"
       - name: Replay tests (C++)
         run: |
-          for t in replay replay_server replay_camera replay_camera_channel replay_export replay_video_channel; do
-            g++ -std=c++17 -I. "tests/$t.cpp" -o "$RUNNER_TEMP/$t" && "$RUNNER_TEMP/$t"
+          for t in replay replay_server replay_recording_tail replay_network replay_camera replay_camera_channel replay_export replay_edit replay_effects replay_video_channel; do
+            g++ -std=c++17 -I. "tests/$t.cpp" -o "$RUNNER_TEMP/$t" && "$RUNNER_TEMP/$t" || exit 1
           done
+      - name: FPS benchmark tests (C++)
+        run: g++ -std=c++17 -Wall -Wextra -Werror -I. tests/fps_benchmark.cpp -o "$RUNNER_TEMP/fps_benchmark" && "$RUNNER_TEMP/fps_benchmark"
       - name: Map tests (C++)
         run: |
-          for t in map_data map_channel map_store map_view game_data_mirror origin_marks cape_channel cape_client cape_apply; do
+          for t in map_data map_channel biome_table frame_steps map_faces map_store map_store_safety map_merge map_view game_data_mirror origin_marks item_name map_color_finder cape_channel cape_client cape_apply; do
             g++ -std=c++17 -Wall -Wextra -I. "tests/$t.cpp" -o "$RUNNER_TEMP/$t" && "$RUNNER_TEMP/$t" || exit 1
           done
       - name: Config sharing (C++)
         run: g++ -std=c++17 -Wall -Wextra -Werror -I. tests/config_share.cpp -o "$RUNNER_TEMP/config_share" && "$RUNNER_TEMP/config_share"
+      # Win32 only: bridge_smoke, crash_diagnostics_windows, own_hook.
+      # launcher_updates requires a built standalone DLL and its manifest.
+      - name: HUD, gameplay policies and utility tests
+        run: |
+          for t in autorq background_maker block_details cape_visibility deferred_save inventory_hud screen_animations channel_recovery chat client_timer compositor_geometry cursor_sprite debug_screen dll_memory_lifetime float_theme float_pack frame_validation game_data game_language hivestats home_art hud_frame hud_japanese hud_session icons ime_text inventory_look item_count key_capture repaint_policy menu_park toast_paint_stats java_chat_display lang left_hand overlay_alpha pack_install party ping player_tools presets raknet_allow replay_library repository_virtual_policy schematic shulker signature_dump skin_library skin_model slot_icons tablist test_launcher_diagnostics texture_packs menu_motion smooth_scroll wall_culling; do
+            g++ -std=c++17 -I. "tests/$t.cpp" -o "$RUNNER_TEMP/$t" && "$RUNNER_TEMP/$t" || exit 1
+          done
+      - name: Launcher and signer tests
+        run: |
+          for t in launcher_channels launcher_home_shot launcher_loading_clock launcher_install launcher_install_bar launcher_self_update launcher_standalone launcher_switch_errors launcher_versions signer_core; do
+            g++ -std=c++17 -I. -Ilauncher/vendor "tests/$t.cpp" launcher/vendor/tinyxml2/tinyxml2.cpp -o "$RUNNER_TEMP/$t" && "$RUNNER_TEMP/$t" || exit 1
+          done
       - name: Worker
         working-directory: source/worker
         run: npm ci && npm test && npm run check

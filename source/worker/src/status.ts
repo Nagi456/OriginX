@@ -4,7 +4,7 @@
 
 import type { Env } from "./env";
 import { capesFor, hasRole } from "./capes";
-import { DiscordError, getMember } from "./discord";
+import { getMember } from "./discord";
 import { signedFileUrl } from "./links";
 import { makeToken, needsRenewal, readToken } from "./token";
 
@@ -47,7 +47,7 @@ export async function readChannelCatalog(env: Env, channel: "early" | "test", no
     const catalog = await rewriteCatalog(JSON.parse(new TextDecoder().decode(bytes)), env, now);
     return { catalog, signed: catalog && signature ? { catalog: base64(bytes), signature } : null };
   } catch (e) {
-    console.error(`status: ${channel} catalog unavailable`, e);
+    console.error(`status: ${channel} catalog unavailable`);
     return { catalog: null, signed: null };
   }
 }
@@ -65,7 +65,7 @@ export async function readTestLauncher(env: Env, now: number): Promise<{ list: s
     if (typeof doc.key !== "string" || typeof doc.build !== "number" || doc.key !== `test/launcher/${doc.build}/MyClientLauncher.exe`) return null;
     return { list: base64(bytes), signature: await sig.text(), url: await signedFileUrl(env, doc.key, 1800, now) };
   } catch (e) {
-    console.error("status: test launcher unavailable", e);
+    console.error("status: test launcher unavailable");
     return null;
   }
 }
@@ -85,7 +85,7 @@ export async function handleStatus(request: Request, env: Env, now: number): Pro
   try {
     member = await getMember(env, claims.sub);
   } catch (e) {
-    console.error("status: member lookup failed", claims.sub, e instanceof DiscordError ? e.status : e);
+    console.error("status: member lookup failed");
     return answer({ error: "discord" }, 503);
   }
 

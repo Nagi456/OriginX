@@ -152,10 +152,18 @@ def package(sdk: Path, output: Path, revision=1, sequence=1, catalog_path=None, 
     pe = struct.unpack_from('<I', dll, 60)[0]
     if dll[:2] != b'MZ' or dll[pe:pe+6] != b'PE\0\0\x64\x86' or 'Local\\MyClient.Bridge.v2.'.encode('utf-16-le') not in dll:
         raise ValueError('Expected Windows x64 mod with bridge ABI v2')
+    # The DLL and the HUD name the build they were made for (client/ReleaseTag.h, HudRelease.h; ORIGINX_RELEASE at build
+    # time) and the game's log shows it: one built for another test, without a number, or as a test is not published
+    # under this name. The general HUD also leaves Replay out, so a test HUD must never go out as a general one.
+    release = f'r{revision}' + (f'-test{test_number}' if channel == 'test' else '')
+    if f'OriginX release {release}\0'.encode() not in dll:
+        raise ValueError(f'The DLL was not built as {release} (build it with ORIGINX_RELEASE={release})')
     if standalone and _imports_levilamina(dll):
         raise ValueError('The standalone DLL imports LeviLamina')
     if HUD in files:
         require_x64_exe(files[HUD].read_bytes(), 'The HUD')
+        if f'OriginX HUD release {release}\0'.encode() not in files[HUD].read_bytes():
+            raise ValueError(f'The HUD was not built as {release} (build it with ORIGINX_RELEASE={release})')
     if channel == 'stable' and not re.fullmatch(r'https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)*', base_url):
         raise ValueError('Invalid base URL')
     tag = f'myclient-{version}-r{revision}' + (f'-test{test_number}' if channel == 'test' else '')

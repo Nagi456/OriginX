@@ -19,7 +19,7 @@
 
 廃止した番号：まだ無い。
 
-## 項目（133 個）
+## 項目（162 個）
 
 | 番号 | key | カテゴリ | min | max | step |
 |---|---|---|---|---|---|
@@ -62,6 +62,22 @@
 | 38 | `mod.java_chat` | Modules | 0 | 1 | 1 |
 | 39 | `mod.minimap` | Modules | 0 | 1 | 1 |
 | 40 | `mod.combo` | Modules | 0 | 1 | 1 |
+| 41 | `mod.block_animation` | Modules | 0 | 1 | 1 |
+| 42 | `mod.game_language` | Modules | 0 | 1 | 1 |
+| 43 | `mod.motion_blur` | Modules | 0 | 1 | 1 |
+| 44 | `mod.auto_jump` | Modules | 0 | 1 | 1 |
+| 45 | `mod.auto_sneak` | Modules | 0 | 1 | 1 |
+| 46 | `mod.auto_sprint` | Modules | 0 | 1 | 1 |
+| 47 | `mod.death_coords` | Modules | 0 | 1 | 1 |
+| 48 | `mod.potion_effects` | Modules | 0 | 1 | 1 |
+| 49 | `mod.fov_changer` | Modules | 0 | 1 | 1 |
+| 50 | `mod.paper_doll` | Modules | 0 | 1 | 1 |
+| 51 | `mod.fog_color` | Modules | 0 | 1 | 1 |
+| 52 | `mod.freelook` | Modules | 0 | 1 | 1 |
+| 53 | `mod.custom_inventory` | Modules | 0 | 1 | 1 |
+| 54 | `mod.camera_tilt` | Modules | 0 | 1 | 1 |
+| 55 | `mod.schematic` | Modules | 0 | 1 | 1 |
+| 56 | `mod.inventory_hud` | Modules | 0 | 1 | 1 |
 | 104 | `hud.keystrokes.x` | Hud | 0 | 10000 | 1 |
 | 105 | `hud.keystrokes.y` | Hud | 0 | 10000 | 1 |
 | 106 | `hud.keystrokes.scale` | Hud | 50 | 300 | 1 |
@@ -119,6 +135,15 @@
 | 176 | `hud.combo.x` | Hud | 0 | 10000 | 1 |
 | 177 | `hud.combo.y` | Hud | 0 | 10000 | 1 |
 | 178 | `hud.combo.scale` | Hud | 50 | 300 | 1 |
+| 180 | `hud.potion_effects.x` | Hud | 0 | 10000 | 1 |
+| 181 | `hud.potion_effects.y` | Hud | 0 | 10000 | 1 |
+| 182 | `hud.potion_effects.scale` | Hud | 50 | 300 | 1 |
+| 184 | `hud.paper_doll.x` | Hud | 0 | 10000 | 1 |
+| 185 | `hud.paper_doll.y` | Hud | 0 | 10000 | 1 |
+| 186 | `hud.paper_doll.scale` | Hud | 50 | 300 | 1 |
+| 188 | `hud.inventory_hud.x` | Hud | 0 | 10000 | 1 |
+| 189 | `hud.inventory_hud.y` | Hud | 0 | 10000 | 1 |
+| 190 | `hud.inventory_hud.scale` | Hud | 50 | 250 | 1 |
 | 300 | `theme.dark` | Theme | 0 | 1 | 1 |
 | 301 | `theme.accent` | Theme | 0 | 7 | 1 |
 | 302 | `theme.light` | Theme | 0 | 6 | 1 |

@@ -69,10 +69,92 @@ inline int DetectGame(std::string_view text) {
         {"bedwars", 0}, {"skywars", 1}, {"sky", 1},
         {"thebridge", 3}, {"bridge", 3}, {"murdermystery", 4}, {"murder", 4}, {"survivalgames", 5}, {"survival", 5},
         {"capturetheflag", 6}, {"ctf", 6}, {"deathrun", 7}, {"hideandseek", 8}, {"hide", 8}, {"groundwars", 9}, {"ground", 9},
+        {"justbuild", 10}, {"blockparty", 11}, {"gravity", 12},
     };
     for (const auto& k : keys) if (t.find(k.word) != std::string::npos) return k.game;
     return -1;
 }
+// The game of the match being played, from the sidebar's lines and the screen texts (title, action bar...). Hive's
+// sidebar title never names the game (2026-12-03), but each game's lines have their own shape (author's log
+// 2026-12-11, test233: Sky Wars, Bed Wars, Murder Mystery, Just Build, Capture the Flag, Hide and Seek; test234:
+// Deathrun, Gravity, Block Party). Once found, the game stays until the hub's sidebar ("Level x/y") comes back.
+// Survival Games, Ground Wars, The Bridge and Block Drop are not known yet (-1).
+struct MatchDetector {
+    int game = -1;
+    static std::string_view Trim(std::string_view s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+        return s;
+    }
+    static bool StartsWith(std::string_view s, std::string_view p) { return s.substr(0, p.size()) == p; }
+    static bool EndsWith(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.substr(s.size() - p.size()) == p; }
+    static bool Digits(std::string_view s) {
+        if (s.empty()) return false;
+        for (char c : s) if (c < '0' || c > '9') return false;
+        return true;
+    }
+    // "0/8": digits, a slash, digits. With `of`, the part after the slash must be `of` ("0/3" flags, "1/5" stages).
+    static bool Fraction(std::string_view s, std::string_view of = {}) {
+        const size_t slash = s.find('/');
+        if (slash == std::string_view::npos || !Digits(s.substr(0, slash)) || !Digits(s.substr(slash + 1))) return false;
+        return of.empty() || s.substr(slash + 1) == of;
+    }
+    // "0/3", "12/3": a team's flags in Capture the Flag.
+    static bool FlagCount(std::string_view s) { return Fraction(s, "3"); }
+    // "05:00": a match clock.
+    static bool Clock(std::string_view s) {
+        return s.size() == 5 && s[2] == ':' && s[0] >= '0' && s[0] <= '9' && s[1] >= '0' && s[1] <= '9' &&
+               s[3] >= '0' && s[3] <= '9' && s[4] >= '0' && s[4] <= '9';
+    }
+    // A word DetectGame maps back to the game ("" when unknown): the HUD reads the game from the title it is sent.
+    std::string Word() const {
+        static const char* const words[] = {"bedwars", "skywars", "", "thebridge", "murdermystery", "survivalgames",
+                                            "capturetheflag", "deathrun", "hideandseek", "groundwars", "justbuild",
+                                            "blockparty", "gravity"};
+        return game >= 0 && game < static_cast<int>(sizeof words / sizeof words[0]) ? words[game] : "";
+    }
+    bool Set(int g) { const bool changed = g != game; game = g; return changed; }
+    // The sidebar's lines, top to bottom, without colour codes. Returns whether the game changed.
+    bool Sidebar(const std::vector<std::string>& raw) {
+        std::vector<std::string_view> lines;
+        for (const auto& l : raw) lines.push_back(Trim(l));
+        for (auto l : lines)
+            if (StartsWith(l, "Level ") && l.find('/') != std::string_view::npos) return Set(-1);   // the hub
+        if (game >= 0) return false;
+        bool warmup = false, taunt = false, left = false, role = false;
+        int flags = 0;
+        for (auto l : lines) {
+            warmup |= StartsWith(l, "Warmup");
+            taunt |= l == "Taunt Ready";
+            left |= EndsWith(l, " Left");
+            role |= l == "Innocent" || l == "Murderer" || l == "Detective";
+            flags += FlagCount(l);
+        }
+        const bool lastTeam = !lines.empty() && EndsWith(lines.back(), " Team");
+        if (warmup) return Set(1);
+        if (taunt) return Set(8);
+        if (left && role) return Set(4);
+        if (flags >= 2 && lastTeam) return Set(6);
+        if (lines.size() == 5 && lastTeam) return Set(1);                                  // 09:30 | 0 | 02:00 |  | Blue Team
+        if (lines.size() == 4 && EndsWith(lines[2], " Team")) return Set(0);              // 25:00 |  | Blue Team | 0
+        if (lines.size() == 3 && Clock(lines[0]) && Digits(lines[1]) && Fraction(lines[2])) return Set(7);   // 05:00 | 0 | 0/8 (checkpoints)
+        if (lines.size() == 4 && Clock(lines[0]) && Fraction(lines[1], "5")) return Set(12);  // 05:00 | 1/5 | 0 | 236 (stage)
+        if (lines.size() == 2 && Clock(lines[0]) && !lines[1].empty() && !Digits(lines[1])) return Set(10);   // 05:00 | Mystery (the theme)
+        return false;
+    }
+    // A title, subtitle, action bar, tip or popup text, without colour codes. Returns whether the game changed.
+    bool ScreenText(std::string_view text) {
+        if (game >= 0) return false;
+        text = Trim(text);
+        if (StartsWith(text, "Theme Voting")) return Set(10);
+        if (StartsWith(text, "Spawn protection")) return Set(0);
+        if (StartsWith(text, "Team Capture!")) return Set(6);
+        if (StartsWith(text, "Hiding") || text == "Hidden") return Set(8);
+        if (StartsWith(text, "Checkpoint!") || StartsWith(text, "Leap Recharging")) return Set(7);
+        if (StartsWith(text, "\xC2\xBB\xC2\xBB\xC2\xBB ") && EndsWith(text, " \xC2\xAB\xC2\xAB\xC2\xAB")) return Set(11);   // >>> Black <<<
+        return false;
+    }
+};
 // prestige: how many times the player reset from max level (Bed Wars etc.). Each prestige starts the
 // level (and the xp the API reports) again at 1, so the level alone hides it: compare prestige first.
 struct Stats { double xp = 0; uint32_t played = 0, victories = 0, kills = 0, deaths = 0, prestige = 0; bool hasKd = false; };

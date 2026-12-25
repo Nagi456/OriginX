@@ -38,6 +38,9 @@ def main():
         first = int(sys.argv[sys.argv.index("--first") + 1])
     with open(sys.argv[1], "rb") as f:
         raw = f.read(HEADER.size)
+        if len(raw) != HEADER.size:
+            print("Truncated file header: not enough bytes for a replay header.")
+            return 1
         magic, version, duration, start, game = HEADER.unpack(raw)
         if magic != b"MCREC001":
             print("Not a MyClient recording (bad magic).")
@@ -48,20 +51,29 @@ def main():
         total_ms = n = 0
         mark_ms = None
         listing = []
+        damaged_tail = False
         while True:
             head = f.read(8)
+            if not head:
+                break
             if len(head) < 8:
+                print("Truncated record header: playing the complete prefix only.")
+                damaged_tail = True
                 break
             size, delta = struct.unpack("<II", head)
             sent = bool(size & 0x80000000)  # v3: bit 31 = packet the client sent
             size &= 0x7FFFFFFF
+            if size == 0 and sent:  # v4: a mark already saved as its own recording (skipped)
+                total_ms += delta
+                continue
             if size == 0:  # v2: the player pressed record here (earlier packets = buffer since joining)
                 total_ms += delta
                 mark_ms = total_ms
                 continue
             data = f.read(size)
             if len(data) < size:
-                print("(file ends in the middle of a packet)")
+                print("Truncated record payload: playing the complete prefix only.")
+                damaged_tail = True
                 break
             pid, _ = varint(data)
             pid = (pid & 0x3FF) if pid is not None else -1  # low 10 bits = packet id
@@ -85,7 +97,7 @@ def main():
     print("\npacket ids by total bytes (dir, id, name, count, bytes):")
     for (d, pid), total in sizes.most_common(25):
         print(f"  {d:3s}  {pid:4d}  {NAMES.get(pid, '?'):24s} {counts[(d, pid)]:7d}  {total}")
-    return 0
+    return 1 if damaged_tail else 0
 
 
 if __name__ == "__main__":

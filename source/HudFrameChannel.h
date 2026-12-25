@@ -42,6 +42,9 @@ inline uint32_t* Pixels(Header* h) { return reinterpret_cast<uint32_t*>(reinterp
 inline const uint32_t* Pixels(const Header* h) { return reinterpret_cast<const uint32_t*>(reinterpret_cast<const char*>(h) + sizeof(Header)); }
 inline bool Fresh(uint64_t at, uint64_t now, uint64_t limit = StaleMs) { return at != 0 && at <= now && now - at <= limit; }
 
+// HUD side: does the DLL draw? `drawing`: the picture is with it already, then a pause of the game's frames changes nothing.
+inline bool DllThere(uint64_t dllAt, uint64_t now, bool drawing) { return Fresh(dllAt, now, drawing ? 3000 : 500); }
+
 // HUD side: copies rows [top, bottom) of a width*height picture. A new size always copies everything.
 inline bool Write(Header* h, const uint32_t* picture, uint32_t width, uint32_t height, uint32_t top, uint32_t bottom, uint64_t now) {
     if (!h || width == 0 || height == 0 || width > MaxWidth || height > MaxHeight) return false;
@@ -63,19 +66,20 @@ struct Reader {
     uint32_t seenSeq = 0, width = 0, height = 0;
     bool have = false;
     // Returns true when something changed: rows [top, bottom) of `out` (width*height) were refreshed.
-    // `out` must hold MaxWidth*MaxHeight pixels or at least width*height of the current picture.
-    bool Take(const Header* h, uint32_t* out, uint32_t& top, uint32_t& bottom) {
+    // `out` must hold outWidth * outHeight pixels.
+    bool Take(const Header* h, uint32_t* out, uint32_t outWidth, uint32_t outHeight, uint32_t& top, uint32_t& bottom) {
         const uint32_t s1 = h->seq.load(std::memory_order_acquire);
         if (s1 & 1u) return false;               // the HUD is writing right now: next frame
         if (have && s1 == seenSeq) return false; // nothing new
         const uint32_t w = h->width, ht = h->height;
-        if (w == 0 || ht == 0 || w > MaxWidth || ht > MaxHeight) return false;
+        if (w == 0 || ht == 0 || w > MaxWidth || ht > MaxHeight || w != outWidth || ht != outHeight) return false;
         // Exactly one write since our copy: only its rows. Otherwise (missed writes, new size): everything.
         const bool one = have && s1 == seenSeq + 2 && w == width && ht == height;
         uint32_t t = one ? h->dirtyTop : 0, b = one ? h->dirtyBottom : ht;
         if (b > ht) b = ht;
         if (t > b) t = b;
         if (b > t) std::memcpy(out + size_t(t) * w, Pixels(h) + size_t(t) * w, size_t(b - t) * w * 4);
+        std::atomic_thread_fence(std::memory_order_acquire);   // the reads above stay before the check below
         if (h->seq.load(std::memory_order_acquire) != s1) { have = false; return false; }   // torn: retry in full
         seenSeq = s1; width = w; height = ht; have = true;
         top = t; bottom = b;

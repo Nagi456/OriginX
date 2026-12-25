@@ -15,8 +15,9 @@ int main()
     assert(FindExe(0x6AA482FDu, 0x12C01000u) == v51 && FindExe(0x6AD79EE4u, 0x1383B000u) == v60);
     const int v45 = FindExe(0x6A8378BAu, 0x12888000u);
     assert(v45 >= 0 && FindExe(0x6A8378BAu, 0x12889000u) == -1);
-    // 26.62 still has only preliminary matching, and remains unavailable.
-    assert(FindExe(0x6AEA437Eu, 0x1383D000u) == -1);
+    const int v62 = FindExe(0x6AEA437Eu, 0x1383D000u);
+    assert(v62 >= 0 && v62 != v45 && v62 != v51 && v62 != v60);
+    assert(FindExe(0x6AEA437Eu, 0x1383E000u) == -1);
     size_t rows51 = 0, rows60 = 0;
     for (size_t i = 0; i < kRowCount; ++i)
     {

@@ -39,8 +39,15 @@ class AgentWorkflowTest(unittest.TestCase):
         self.assertTrue(release.startswith("#") and "name: build-release" in release)   # build-* : the Worker's OIDC rule
 
     def test_publishers_share_one_concurrency_group(self):
-        for name in ("build-dll.yml", "build-launcher.yml", "promote-build.yml"):
+        for name in ("build-dll.yml", "promote-build.yml"):
             self.assertIn("originx-publish", self.read(name), name)
+
+    def test_the_launcher_build_publishes_nothing(self):
+        # The site hands out the build named in the list the author signs (worker/src/stable-launcher.ts); a copy of its
+        # own for the site could be forgotten or replaced (2026-12-25).
+        self.assertNotIn("publish_r2.py file", self.read("build-launcher.yml"))
+        script = (Path(__file__).resolve().parents[1] / "tools/cloud_build_launcher.sh").read_text(encoding="utf-8")
+        self.assertNotIn("publish_r2.py", script)
 
     def test_a_stable_publish_starts_from_the_branch_head(self):
         dll = self.read("build-dll.yml")
@@ -48,6 +55,14 @@ class AgentWorkflowTest(unittest.TestCase):
         # the new stable list is built on the live one, never on a branch's possibly old copy
         self.assertIn('--catalog "$RUNNER_TEMP/live-stable.json"', dll)
         self.assertNotIn("--catalog launcher/catalog.json", dll)
+
+    def test_the_hud_is_built_under_the_name_it_is_published_as(self):
+        # HudRelease.h: "r58" leaves Replay out, "r58-test350" does not; package_update.py refuses any other name.
+        self.assertIn("release: ${{ inputs.channel == 'test' && format('r{0}-test{1}'", self.read("build-dll.yml"))
+        self.assertIn("RELEASE: ${{ inputs.release }}", self.read("build-hud.yml"))
+        build = (Path(__file__).resolve().parents[1] / "build.sh").read_text(encoding="utf-8")
+        for text in (self.read("build-hud.yml"), build):
+            self.assertIn('-DMYCLIENT_RELEASE="\\"$release\\""', text)
 
     def test_the_worker_lists_the_release_branches(self):
         wrangler = (WORKFLOWS.parents[1] / "wrangler.jsonc").read_text(encoding="utf-8")

@@ -37,6 +37,14 @@ inline bool Valid(const Shared& data, uint32_t pid) {
            data.pid == pid && data.count <= MaxPlayers;
 }
 inline bool Fresh(uint64_t at, uint64_t now) { return at != 0 && at <= now && now - at <= StaleMs; }
+inline void CopySnapshot(Shared& out, const Shared& snapshot, uint64_t at) {
+    std::memcpy(out.names, snapshot.names, sizeof(out.names));
+    out.count = snapshot.count; out.total = snapshot.total;
+    std::memcpy(out.title, snapshot.title, sizeof(out.title));
+    out.boxCount = snapshot.boxCount; out.hive = snapshot.hive;
+    std::memcpy(out.boxes, snapshot.boxes, sizeof(out.boxes));
+    out.at = at;
+}
 
 // Cuts a UTF-8 name to NameSize-1 bytes without splitting a multi-byte character.
 inline void CopyName(char* out, std::string_view s) {
@@ -112,13 +120,7 @@ public:
     bool Publish(DWORD pid, const Shared& snapshot, uint64_t at) {
         if (!data_ || !Lock()) return false;
         if (!Valid(*data_, pid)) Reset(pid);
-        std::memcpy(data_->names, snapshot.names, sizeof(data_->names));
-        data_->count = snapshot.count;
-        data_->total = snapshot.total;
-        std::memcpy(data_->title, snapshot.title, sizeof(data_->title));
-        data_->boxCount = snapshot.boxCount;
-        std::memcpy(data_->boxes, snapshot.boxes, sizeof(data_->boxes));
-        data_->at = at;
+        CopySnapshot(*data_, snapshot, at);
         Unlock();
         return true;
     }

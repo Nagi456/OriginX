@@ -170,3 +170,13 @@ describe("cape roles in the status answer", () => {
     expect(plain.roles.capes).toEqual([2]);
   });
 });
+
+
+it("does not log the member id or arbitrary Discord error body", async () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  await ask(new Response("private-member-info", { status: 500 }));
+  const output = error.mock.calls.flat().map(String).join(" ");
+  expect(output).not.toContain("42");
+  expect(output).not.toContain("private-member-info");
+  error.mockRestore();
+});

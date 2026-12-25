@@ -77,6 +77,22 @@ inline DetailFeature ModuleFeature(uint16_t id)
     case 38: return DetailFeature::JavaChat;
     case 39: return DetailFeature::Minimap;
     case 40: return DetailFeature::Combo;
+    case 41: return DetailFeature::BlockAnimation;
+    case 42: return DetailFeature::GameLanguage;   // On/Off only: the languages themselves stay personal
+    case 43: return DetailFeature::MotionBlur;
+    case 44: return DetailFeature::AutoJump;
+    case 45: return DetailFeature::AutoSneak;
+    case 46: return DetailFeature::AutoSprint;
+    case 47: return DetailFeature::DeathCoords;
+    case 48: return DetailFeature::PotionEffects;
+    case 49: return DetailFeature::FovChanger;
+    case 50: return DetailFeature::PaperDoll;
+    case 51: return DetailFeature::FogColor;
+    case 52: return DetailFeature::Freelook;
+    case 53: return DetailFeature::CustomInventory;
+    case 54: return DetailFeature::CameraTilt;
+    case 55: return DetailFeature::Schematic;
+    case 56: return DetailFeature::InventoryHud;
     default: return DetailFeature::None;
     }
 }

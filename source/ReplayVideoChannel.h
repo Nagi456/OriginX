@@ -9,13 +9,14 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <type_traits>
 
 namespace MyClientReplayVideo {
-constexpr uint32_t Magic = 0x4d435256, Version = 1;
+constexpr uint32_t Magic = 0x4d435256, Version = 2;   // 2 (2026-12-01): the editor clip's Look at the end
 constexpr uint32_t NoFrame = 0xFFFFFFFFu;
 constexpr size_t PathChars = 260;
 enum State : uint32_t { Idle = 0, Running = 1, Done = 2, Failed = 3 };
@@ -39,19 +40,37 @@ struct Shared {
     uint32_t doneFrame;                            // the last frame written (NoFrame = none)
     uint32_t backWidth, backHeight;                // the game picture's size when the export started
     char error[160];                               // why it failed (UTF-8)
+    // HUD -> DLL (version 2): the Look of the editor clip at the red line / the frame being exported
+    float lookFov;                                 // degrees, 0 = the game's own
+    uint32_t lookHideGui;                          // 1 = hide the game's HUD (hotbar, crosshair...)
+    // the Effect item there (ReplayEffects.h Params): drawn on the preview and on every exported frame
+    uint32_t fxColor;
+    float fxBrightness, fxSaturation, fxVignette;
 };
 static_assert(std::is_trivially_copyable<Shared>::value);
 static_assert(sizeof(wchar_t) == 2 || sizeof(wchar_t) == 4);
+static_assert(sizeof(Shared) == (sizeof(wchar_t) == 2 ? 808 : 1328));
+static_assert(offsetof(Shared, lookFov) == (sizeof(wchar_t) == 2 ? 780 : 1300));
+static_assert(offsetof(Shared, fxColor) == (sizeof(wchar_t) == 2 ? 788 : 1308));
 
 inline void Reset(Shared& s, uint32_t pid) {
     std::memset(&s, 0, sizeof s);
     s.magic = Magic; s.version = Version; s.size = sizeof(Shared); s.pid = pid;
     s.requestFrame = NoFrame; s.doneFrame = NoFrame;
+    s.fxSaturation = 1.f;   // no effect
 }
 inline bool Valid(const Shared& s, uint32_t pid) {
     return s.magic == Magic && s.version == Version && s.size == sizeof(Shared) && s.pid == pid;
 }
+inline void Invalidate(Shared& s) {
+    s.hudAt = 0; s.dllAt = 0; s.exportId = 0;
+    s.requestFrame = NoFrame; s.doneFrame = NoFrame;
+    s.finish = Cancel; s.path[0] = 0;
+}
 inline bool Fresh(uint64_t at, uint64_t now, uint64_t limitMs) { return at != 0 && at <= now && now - at <= limitMs; }
+
+// A FOV the DLL may use (degrees): 0 (the game's) for anything outside 30..110.
+inline float LookFov(float fov) { return fov >= 30.f && fov <= 110.f ? fov : 0.f; }
 
 // A box inside the picture, at least 5% of it each way.
 inline bool PreviewWanted(float x, float y, float w, float h) {
@@ -88,7 +107,7 @@ public:
     }
     bool Open(DWORD pid, bool producer) {
         Close();
-        const auto name = std::wstring(L"Local\\MyClient.ReplayVideo.v1.") + std::to_wstring(pid);
+        const auto name = std::wstring(L"Local\\MyClient.ReplayVideo.v2.") + std::to_wstring(pid);
         mutex_ = producer ? CreateMutexW(nullptr, FALSE, (name + L".Lock").c_str())
             : OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, (name + L".Lock").c_str());
         if (!mutex_) return false;
@@ -103,6 +122,7 @@ public:
     template <class F> bool With(F&& f) {
         if (!data_) return false;
         const DWORD result = WaitForSingleObject(mutex_, 5);
+        if (result == WAIT_ABANDONED) { Invalidate(*data_); ReleaseMutex(mutex_); return false; }
         if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) return false;
         f(*data_);
         ReleaseMutex(mutex_);

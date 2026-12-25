@@ -6,11 +6,40 @@
 #include <limits>
 using namespace MyClientFeatures;
 int main() {
-    static_assert(Version == 17 && sizeof(Shared) == 1608);
+    static_assert(Version == 25 && sizeof(Shared) == 1936 && offsetof(Shared, hitboxEye) == 1920 && offsetof(Shared, motionBlur) == 1672 &&
+                  offsetof(Shared, tools) == 1680 && offsetof(Shared, effects) == 1712);
+    // Game Language (version 19): HUD -> DLL request by number, DLL -> HUD current code and flags.
+    static_assert(offsetof(Shared,langRequest)==1616 && offsetof(Shared,langRequestSeq)==1632 && offsetof(Shared,langCurrent)==1636);
+    static_assert(offsetof(Shared,langDoneSeq)==1652 && offsetof(Shared,langFlags)==1656 && offsetof(Shared,langAppliedSeq)==1660);
+    static_assert(offsetof(Shared,langWatch)==1664 && offsetof(Shared,toggleSound)==1668);
+    static_assert(LangSwitchable == 1u && LangFailed == 2u);
     static_assert(offsetof(Shared,combo)==1592 && offsetof(Shared,comboAt)==1600);
     Shared comboTest{}; comboTest.combo=3; comboTest.comboFlags=1; comboTest.comboAt=123;
     Shared comboCopy=comboTest;
     assert(comboCopy.combo==3 && comboCopy.comboFlags==1 && comboCopy.comboAt==123);
+    // Block Animation: on / off and the amount in one field; the amount is kept in 0..2.
+    static_assert(offsetof(Shared,blockAnimation)==1608 && offsetof(Shared,blockAnimationFlags)==1612);
+    assert(EncodeBlockAnimation(false, 1) == 0 && !BlockAnimationWanted(EncodeBlockAnimation(false, 2)));
+    for (int amount = 0; amount <= 2; amount++) {
+        const uint32_t field = EncodeBlockAnimation(true, amount);
+        assert(BlockAnimationWanted(field) && BlockAnimationAmountOf(field) == amount);
+    }
+    assert(BlockAnimationAmountOf(EncodeBlockAnimation(true, 7)) == 2 && BlockAnimationAmountOf(EncodeBlockAnimation(true, -3)) == 0);
+    assert(BlockAnimationAmountOf(BlockAnimationOn | 0x55u) == 2);
+    assert(BlockAnimationBursts(0) == 1);
+    assert(BlockAnimationBursts(1) == 3);
+    assert(BlockAnimationBursts(2) == 6);
+    {
+        const int expected[6][3] = {{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
+        for (int face = 0; face < 6; face++) {
+            int x = 10, y = 64, z = -5;
+            FaceNeighbour(face, x, y, z);
+            assert(x == 10 + expected[face][0] && y == 64 + expected[face][1] && z == -5 + expected[face][2]);
+        }
+        int x = 1, y = 2, z = 3;
+        FaceNeighbour(6, x, y, z);
+        assert(x == 1 && y == 2 && z == 3);   // an unknown face changes nothing
+    }
 
     assert(MyClientFeatures::JavaChatJsonSupportOf(MyClientFeatures::FlagJavaChatChecked | MyClientFeatures::FlagJavaChatAvailable, true) == 0); // native-only old DLL
     assert(MyClientFeatures::JavaChatJsonSupportOf(MyClientFeatures::FlagJavaChatChecked | MyClientFeatures::FlagJavaChatAvailable | MyClientFeatures::FlagJavaChatJson, true) == 1);
@@ -166,6 +195,11 @@ int main() {
     Shared shared{}; shared.magic=Magic; shared.version=Version; shared.size=sizeof shared; shared.pid=123;
     assert(Valid(shared, 123) && !Valid(shared, 124));
     shared.version++; assert(!Valid(shared, 123));
+    // Another DLL's channel: same magic, another version or size (the game started before an update).
+    assert(!OtherVersion(Magic, Version, sizeof(Shared)));
+    assert(OtherVersion(Magic, Version - 1, 1616) && OtherVersion(Magic, Version + 1, sizeof(Shared)));
+    assert(OtherVersion(Magic, Version, sizeof(Shared) - 8));
+    assert(!OtherVersion(0, 0, 0) && !OtherVersion(Magic + 1, Version - 1, 1616));   // not ours, or nothing yet
     // HUD menu flag: its own bit of the autoRq field, untouched by Auto RQ / Render Distance / Left Hand.
     const uint32_t field = EncodeAutoRqField(10, 48, 255) | LeftHandBit;
     assert(!HudMenuOf(field) && HudMenuOf(field | HudMenuBit) && LeftHandOf(field | HudMenuBit));
@@ -189,6 +223,20 @@ int main() {
         assert(back.verticalRows == 3 && back.blockEntityBlocks == 40 && back.noSky && back.cullBehind && back.noClouds);
         assert(!DecodeOptimizeExtras(older).noClouds && !DecodeOptimizeExtras(0).noClouds);
         assert(EncodeOptimizeExtras(OptimizeExtras{0, 0, false, false, true}) == NoCloudsBit);
+        // WallBitsIndependent: the wall culling switches (bits 25, 26) touch nothing else; older values decode both off.
+        {
+            OptimizeExtras w; w.cullWalls = true; w.cullWallPlayers = true;
+            const OptimizeExtras wb = DecodeOptimizeExtras(EncodeOptimizeExtras(w));
+            assert(wb.cullWalls && wb.cullWallPlayers && !wb.noClouds && !wb.cullBehind);
+            assert(EncodeOptimizeExtras(OptimizeExtras{0, 0, false, false, false, true, false}) == CullWallsBit);
+            assert(EncodeOptimizeExtras(OptimizeExtras{0, 0, false, false, false, false, true}) == CullWallPlayersBit);
+            assert(((CullWallsBit | CullWallPlayersBit) & (FpsLimitMask | bits | older)) == 0);
+            OptimizeExtras fast; fast.fastScreens = true;   // Fast Inventory (test334)
+            assert(EncodeOptimizeExtras(fast) == FastScreensBit && DecodeOptimizeExtras(FastScreensBit).fastScreens && !DecodeOptimizeExtras(~FastScreensBit).fastScreens);
+            assert((FastScreensBit & (CullWallsBit | CullWallPlayersBit | FpsLimitMask | bits | older)) == 0);
+            assert(!DecodeOptimizeExtras(0).cullWalls && !DecodeOptimizeExtras(0).cullWallPlayers);
+            assert(!DecodeOptimizeExtras(bits | older | FpsLimitMask).cullWalls);
+        }
         assert(PlayerDistanceBlocks(bits | older) == EntityDistanceMax && (DecodeOptimizeExtras(older).verticalRows == 0));
         OptimizeExtras big; big.verticalRows = 99; big.blockEntityBlocks = 9999;
         const OptimizeExtras clamped = DecodeOptimizeExtras(EncodeOptimizeExtras(big));

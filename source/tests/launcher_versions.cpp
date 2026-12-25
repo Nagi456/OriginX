@@ -23,6 +23,8 @@ std::string Config(const std::string& name, const std::string& version)
 
 int main()
 {
+    assert(VersionForMessage("1.26.6501.0") == "26.65.1");
+    assert(VersionForMessage("unknown") == "unknown");
     // Version spellings: MicrosoftGame.config packs patch and build, the database pads the build.
     assert(VersionId("1.26.5101.0") == "26.51.1");
     assert(VersionId("1.26.51.01") == "26.51.1");
@@ -131,6 +133,30 @@ int main()
     assert(order[1] == "http://assets1.xboxlive.com/x/Microsoft.MinecraftUWP_1.26.6005.0_x64__8wekyb3d8bbwe.msixvc");
     assert(order[2].rfind("https://d1.xboxlive.cn/", 0) == 0 && order[3].rfind("http://d1.xboxlive.cn/", 0) == 0);
     assert(ParseVersionLinks(Json::parse("[]")).empty());
+    // Pieces of a game package: consecutive, covering every byte once, the last one shorter.
+    {
+        using namespace PackageDownload;
+        const auto pieces = Plan(100, 32);
+        assert(pieces.size() == 4);
+        assert(pieces[0].first == 0 && pieces[0].last == 31 && pieces[1].first == 32 && pieces[3].first == 96 && pieces[3].last == 99);
+        assert(Plan(64, 32).size() == 2 && Plan(64, 32)[1].last == 63);
+        assert(Plan(0, 32).empty() && Plan(10, 0).empty());
+        const unsigned long long big = 2490064896ull;   // the 26.45.1 package
+        const auto real = Plan(big);
+        unsigned long long covered = 0;
+        for (size_t i = 0; i < real.size(); ++i)
+        {
+            assert(real[i].first == covered && real[i].last >= real[i].first);
+            covered = real[i].last + 1;
+        }
+        assert(covered == big && real.size() == 75);
+        assert(RangesAccepted("bytes") && RangesAccepted("Bytes") && !RangesAccepted("none") && !RangesAccepted(""));
+        assert(ContentRangeIs("bytes 32-63/100", {32, 63}, 100));
+        assert(ContentRangeIs("Bytes 32-63/100", {32, 63}, 100));
+        assert(!ContentRangeIs("bytes 32-64/100", {32, 63}, 100));
+        assert(!ContentRangeIs("bytes 32-63/*", {32, 63}, 100));
+        assert(!ContentRangeIs("bytes 32-63/101", {32, 63}, 100));
+    }
     const auto marked = VersionRows(published, {}, {}, {"26.60.5", "9.9.9"});
     assert(marked.size() == 3 && marked[0].downloadable && !marked[1].downloadable);
     // The real database, when the test is given its path.

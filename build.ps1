@@ -135,7 +135,7 @@ if (-not $SkipHud -and -not $failed) {
                Args = $flags + @('MyClient.cpp', 'MinecraftDataProvider.cpp', 'PingMonitor.cpp', 'ReplayPlayer.cpp',
                                  'build/myclient_res.o', '-o', 'build/MyClient.exe', '-mwindows', '-luser32', '-lgdi32',
                                  '-lshell32', '-lws2_32', '-lwinhttp', '-lwinmm', '-lole32', '-luuid', '-lwindowscodecs',
-                                 '-lmsimg32') },
+                                 '-lmsimg32', '-limm32') },
             @{ Name = 'HUD: MyClientLauncher.exe'; Exe = $Cxx
                Args = $flags + @('-Ilauncher/vendor', '-I.', 'launcher/MyClientLauncher.cpp',
                                  'launcher/vendor/tinyxml2/tinyxml2.cpp', 'build/myclient_res.o',

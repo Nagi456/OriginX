@@ -2,3 +2,5 @@
 GAMELAUNCHHELPER RCDATA "build/gamelaunchhelper.dll"
 // The loader preparation script, written out when the launcher runs without the folder it ships in.
 PREPARERUNTIME RCDATA "launcher/PrepareRuntime.ps1"
+// Home's screenshot area: the author's own Minecraft screenshot (HomeShot.h).
+HOMESHOT RCDATA "launcher/home-shot.jpg"

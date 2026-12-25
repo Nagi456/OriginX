@@ -2,59 +2,61 @@
 // MyClient's own function hooks (2026-11-05, step 1 of leaving LeviLamina on 26.51).
 //
 // MYCLIENT_TYPE_INSTANCE_HOOK / MYCLIENT_INSTANCE_HOOK / MYCLIENT_STATIC_HOOK / MYCLIENT_AUTO_TYPE_INSTANCE_HOOK are
-// written like LeviLamina's LL_* hook macros (same arguments, `origin(...)`, `Name::hook()` returning 0 when
-// hooked, `Name::_AutoHookCount`), so every hook in client/ switched by renaming. With MYCLIENT_OWN_HOOKS (the
-// default) they patch the game with MinHook (client/vendor/minhook, OwnHook.cpp); with MYCLIENT_OWN_HOOKS=0 they
-// are LeviLamina's macros again, to compare the two. The priority argument is kept for that and otherwise unused.
-// Hooks are never removed: the DLL is not unloaded while the game runs (see EnableFeatures).
-//
-// The target is a symbol (ll::memory::SymbolView, still looked up through LeviLamina until step 2) or an address
-// (uintptr_t / void*). A target that cannot be found makes hook() return -1, as before.
-#ifndef MYCLIENT_OWN_HOOKS
-#define MYCLIENT_OWN_HOOKS 1
-#endif
+// retain their existing arguments and origin() calls. MinHook installs the detours.
+#include "GameHook.h"
 
 #include <atomic>
-#include <cstdint>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <utility>
-
-#if !MYCLIENT_OWN_HOOKS
-#include "ll/api/memory/Hook.h"
-#define MYCLIENT_TYPE_INSTANCE_HOOK LL_TYPE_INSTANCE_HOOK
-#define MYCLIENT_INSTANCE_HOOK LL_INSTANCE_HOOK
-#define MYCLIENT_STATIC_HOOK LL_STATIC_HOOK
-#define MYCLIENT_AUTO_TYPE_INSTANCE_HOOK LL_AUTO_TYPE_INSTANCE_HOOK
-#else
-#ifndef MYCLIENT_HOOK_NO_LEVILAMINA   // tests/own_hook.cpp builds without it
-#include "ll/api/memory/Hook.h"   // ll::memory::HookPriority / SymbolView in the hook arguments (step 2 drops it)
-#endif
-
-namespace MyClientGame {
-uintptr_t RvaFallback(const char* symbol);   // GameRva.cpp: the game's own code for a name, 0 = not in the table
-}
 
 namespace MyClientHook {
 // Puts a jump to detour at target. *original gets the way back to the game's code (a trampoline) before the
 // jump is written, so a call that arrives at once already has it. 0 = hooked; otherwise a MinHook status (> 0)
 // or -1 (no target / no detour). Thread-safe; the game's other threads are paused while the bytes change.
 int Install(void* target, void* detour, void** original);
-// The address is inside Minecraft.Windows.exe's own image. A symbol LeviLamina looks up through PreLoader is a
-// jump stub in PreLoader's read-only mapped memory, not the game's code (2026-11-05, r33 log: nearly every hook
-// MH_ERROR_MEMORY_PROTECT): MinHook cannot patch it, LeviLamina's hook can (it follows the stub). Such targets
-// still go through LeviLamina until MyClient knows the real address itself (GameRva).
+// Restore a diagnostic target while keeping its trampoline valid for in-flight calls.
+bool DisableDiagnostic(void* target);
+// Whether the address is inside the game's executable image.
 bool InGameImage(const void* address);
 // How many hooks were put in, and the text of the last failure, for the log.
 unsigned Installed();
-const char* LastError();
+const char* LastError(); // thread-owned snapshot, valid until this thread calls LastError again
 // Diagnostics (2026-11-11, the FPS regression): a hook named in %LOCALAPPDATA%\MyClient\disabled-hooks.txt (one
 // struct name per line, # comments) is not put in at all (hook() returns -2, as if its target were missing), so
 // its cost can be measured by starting the game with and without it. Every hook that is put in counts the calls
 // that reach its origin(); CallReport() lists the busiest since the last report, per second.
 bool Disabled(const char* name);
-void Track(const char* name, std::atomic<std::uint64_t>* calls);
+void Track(const char* name, std::atomic<std::uint64_t>* calls, std::atomic<std::uint64_t>* ns = nullptr);
 std::string CallReport(double seconds, std::size_t top = 15);
+// test305 (diagnostics, remove once the server slowdown is found): each detour's own time, i.e. the time inside the
+// detour minus the time inside the game's function it calls through origin(). TimeReport() lists the hooks that
+// took the most since the last report, as ms per second and calls per second.
+std::string TimeReport(double seconds, std::size_t top = 12);
+inline thread_local std::uint64_t originNs = 0;   // time spent in origin() on this thread, ever
+inline std::uint64_t NowNs() noexcept
+{
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+struct OriginClock
+{
+    std::uint64_t start = NowNs();
+    ~OriginClock() { originNs += NowNs() - start; }
+};
+struct DetourClock
+{
+    std::atomic<std::uint64_t>* total;
+    std::uint64_t start = NowNs();
+    std::uint64_t originAtStart = originNs;
+    explicit DetourClock(std::atomic<std::uint64_t>* t) noexcept : total(t) {}
+    ~DetourClock()
+    {
+        const std::uint64_t all = NowNs() - start, inside = originNs - originAtStart;
+        if (all > inside) total->fetch_add(all - inside, std::memory_order_relaxed);
+    }
+};
 std::string DisabledReport();
 
 template <class Fn>
@@ -67,17 +69,13 @@ void* ToPointer(Fn fn)
     std::memcpy(&address, &fn, sizeof(address));
     return address;
 }
+// A hook's `this` comes from the game. C++ lets the compiler treat `this` as never null, so a plain `if (!this)` is
+// removed at /O2 (clang: -Wundefined-bool-conversion, found 2026-11-30). Read through a volatile copy, which the
+// compiler cannot see through, the check stays in the DLL.
+inline bool Present(const void* self) noexcept { const void* volatile copy = self; return copy != nullptr; }
 inline void* Resolve(uintptr_t address) { return reinterpret_cast<void*>(address); }
 inline void* Resolve(void* address) { return address; }
-#ifndef MYCLIENT_HOOK_NO_LEVILAMINA
-// By name: the real address from the table first (GameRva), else LeviLamina's lookup (a PreLoader stub).
-inline void* Resolve(ll::memory::SymbolView symbol)
-{
-    const std::string name(symbol.raw());
-    if (const uintptr_t address = ::MyClientGame::RvaFallback(name.c_str())) return reinterpret_cast<void*>(address);
-    return symbol.resolve(true);
-}
-#endif
+inline void* Resolve(MyClientGame::Symbol symbol) { return symbol.Resolve(); }
 
 struct Empty {};
 
@@ -88,17 +86,8 @@ struct AutoInstall
 };
 } // namespace MyClientHook
 
-#ifndef MYCLIENT_HOOK_NO_LEVILAMINA
-#define MYCLIENT_HOOK_THROUGH_LEVILAMINA(DEF_TYPE)                                                                     \
-    if (!::MyClientHook::InGameImage(_HookTarget)) {                                                                   \
-        const int viaLoader = ::ll::memory::hook(_HookTarget, ::MyClientHook::ToPointer(&DEF_TYPE::detour),            \
-                                  reinterpret_cast<void**>(&_OriginalFunc), ::ll::memory::HookPriority::Normal);       \
-        if (viaLoader == 0) ::MyClientHook::Track(#DEF_TYPE, &_Calls);                                                 \
-        return viaLoader;                                                                                              \
-    }
-#else
-#define MYCLIENT_HOOK_THROUGH_LEVILAMINA(DEF_TYPE)
-#endif
+// test305: first statement of a detour body; times the detour (see DetourClock).
+#define MYCLIENT_HOOK_TIME ::MyClientHook::DetourClock _detourClock(&_OwnNs)
 
 // MSVC-style preprocessors pass __VA_ARGS__ on as one argument unless it is expanded again (as LL_VA_EXPAND does)
 #define MYCLIENT_VA_EXPAND(...) __VA_ARGS__
@@ -107,6 +96,7 @@ struct AutoInstall
     struct DEF_TYPE : public TYPE {                                                                                    \
         [[maybe_unused]] inline static ::std::atomic_uint _AutoHookCount{};                                                            \
         alignas(64) inline static ::std::atomic<::std::uint64_t> _Calls{};  /* own cache line: hot hooks */            \
+        inline static ::std::atomic<::std::uint64_t> _OwnNs{};  /* test305: own time */                                \
                                                                                                                        \
     private:                                                                                                           \
         using _OriginFuncType = RET_TYPE FUNC_PTR(__VA_ARGS__);                                                        \
@@ -117,6 +107,7 @@ struct AutoInstall
         template <class... Args>                                                                                       \
         STATIC RET_TYPE origin(Args&&... params) {                                                                     \
             _Calls.fetch_add(1, ::std::memory_order_relaxed);                                                          \
+            ::MyClientHook::OriginClock _clock;                                                                        \
             return CALL(::std::forward<Args>(params)...);                                                              \
         }                                                                                                              \
         STATIC RET_TYPE detour(__VA_ARGS__);                                                                           \
@@ -124,10 +115,9 @@ struct AutoInstall
             if (::MyClientHook::Disabled(#DEF_TYPE)) return -2;                                                        \
             if (!_HookTarget) _HookTarget = ::MyClientHook::Resolve(IDENTIFIER);                                       \
             if (!_HookTarget) return -1;                                                                               \
-            MYCLIENT_HOOK_THROUGH_LEVILAMINA(DEF_TYPE)                                                                 \
             const int result = ::MyClientHook::Install(_HookTarget, ::MyClientHook::ToPointer(&DEF_TYPE::detour),     \
                                                        reinterpret_cast<void**>(&_OriginalFunc));                      \
-            if (result == 0) ::MyClientHook::Track(#DEF_TYPE, &_Calls);                                                \
+            if (result == 0) ::MyClientHook::Track(#DEF_TYPE, &_Calls, &_OwnNs);                                                \
             return result;                                                                                             \
         }                                                                                                              \
     };                                                                                                                 \
@@ -145,4 +135,3 @@ struct AutoInstall
 #define MYCLIENT_AUTO_TYPE_INSTANCE_HOOK(DEF_TYPE, PRIORITY, TYPE, IDENTIFIER, RET_TYPE, ...)                          \
     MYCLIENT_VA_EXPAND(MYCLIENT_HOOK_IMPL(inline ::MyClientHook::AutoInstall<DEF_TYPE> DEF_TYPE##AutoRegister, (TYPE::*), ,             \
                        (this->*_OriginalFunc), DEF_TYPE, TYPE, IDENTIFIER, RET_TYPE, __VA_ARGS__))
-#endif

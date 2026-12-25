@@ -121,6 +121,34 @@ int main()
         fs::last_write_time(shared / "minecraftpe" / "global_resource_packs.json", fs::last_write_time(user / "minecraftpe" / "options.txt") + std::chrono::hours(1));
         const State byOptions = Scan(CandidateRoots(appData, local));
         assert(byOptions.root == user && byOptions.stack.size() == 7);
+        // What the game says itself (the DLL's note) wins: here another account's options.txt was written last (our copy
+        // of the key settings, or another client), and the packs were switched in a list the game never read (2026-12-23).
+        fs::last_write_time(other / "minecraftpe" / "options.txt", fs::last_write_time(user / "minecraftpe" / "options.txt") + std::chrono::minutes(1));
+        assert(Scan(CandidateRoots(appData, local)).root == other);   // the guess from options.txt alone
+        const fs::path note = MyClientGameFolder::NoteFile(local);
+        assert(MyClientGameFolder::Read(note).root.empty());
+        const auto list = [](const fs::path& root) { return (root / "minecraftpe" / "global_resource_packs.json").generic_string(); };
+        assert(MyClientGameFolder::Write(note, list(user)));
+        fs::last_write_time(note, fs::last_write_time(other / "minecraftpe" / "options.txt") + std::chrono::minutes(1));
+        const State told = Scan(CandidateRoots(appData, local), MyClientGameFolder::Read(note));
+        assert(told.root == user && told.stack.size() == 7 && told.byGame);
+        // A later sign wins over an older note: the game was started without OriginX, with another account.
+        fs::last_write_time(other / "minecraftpe" / "options.txt", fs::last_write_time(note) + std::chrono::minutes(1));
+        const State later = Scan(CandidateRoots(appData, local), MyClientGameFolder::Read(note));
+        assert(later.root == other && !later.byGame);
+        // A folder that is on no list of ours is still the game's; a note that is no such path, or of a folder that is gone, is not used.
+        const fs::path elsewhere = base / "elsewhere" / "games" / "com.mojang";
+        Write(elsewhere / "resource_packs" / "E" / "manifest.json", R"({"header":{"name":"Else","uuid":"eeeeeeee-0000-0000-0000-000000000001","version":[1,0,0]},"modules":[{"type":"resources","uuid":"eeeeeeee-0000-0000-0000-000000000002","version":[1,0,0]}]})");
+        assert(MyClientGameFolder::Write(note, list(elsewhere)));
+        fs::last_write_time(note, fs::last_write_time(other / "minecraftpe" / "options.txt") + std::chrono::minutes(1));
+        const State outside = Scan(CandidateRoots(appData, local), MyClientGameFolder::Read(note));
+        assert(outside.root == elsewhere && std::any_of(outside.packs.begin(), outside.packs.end(), [](const Pack& q) { return q.name == "Else"; }));
+        for (const std::string bad : {std::string("global_resource_packs.json"), std::string(), list(base / "gone" / "games" / "com.mojang"), (user / "other.json").generic_string()}) {
+            MyClientGameFolder::Write(note, bad);
+            assert(MyClientGameFolder::Read(note).root.empty());
+        }
+        fs::remove(note);
+        fs::remove_all(base / "elsewhere");
         fs::remove_all(appData / "Minecraft Bedrock" / "Users" / "999");
         fs::remove(shared / "minecraftpe" / "global_resource_packs.json");
     }
@@ -140,6 +168,22 @@ int main()
     assert(SubpackOf(again) == "x16$" && again.json.find("x32") == std::string::npos);
     assert(SubpackOf(entries[0]) == "low" && SubpackOf(WithSubpack(entries[0], "high")) == "high");
     assert(WithSubpack(entries[0], "high").json.find("\"version\": [1, 0, 0]") != std::string::npos);   // other fields kept
+    // The folders a picture is looked up in: the active packs in order, each one's chosen subpack before the pack itself
+    // (the game lays the subpack's files over the pack's).
+    {
+        State state;
+        Pack other = pack;
+        withSubs.folder = "packs/sub"; other.folder = "packs/other";
+        state.packs = {other, withSubs};
+        state.stack = {WithSubpack(EntryFor(withSubs), "x32"), EntryFor(other), EntryFor(withSubs)};
+        state.stack[2].uuid = "33333333-0000-0000-0000-000000000003";   // listed, but not on this PC
+        const auto folders = PictureFolders(state);
+        assert((folders == std::vector<fs::path>{fs::path("packs/sub") / "subpacks" / "x32", "packs/sub", "packs/other"}));
+        state.stack = {EntryFor(withSubs)};
+        assert((PictureFolders(state) == std::vector<fs::path>{"packs/sub"}));
+        state.stack = {WithSubpack(EntryFor(withSubs), "../../elsewhere")};   // only a folder the pack itself names
+        assert((PictureFolders(state) == std::vector<fs::path>{"packs/sub"}));
+    }
     // nothing found
     State none = Scan({base / "does-not-exist"});
     assert(!none.found && !none.note.empty());

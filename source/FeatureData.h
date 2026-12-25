@@ -10,7 +10,8 @@
 // arrow/target data; feature commands and snapshots use a separate v1 mapping.
 namespace MyClientFeatures {
 constexpr uint32_t Magic = 0x4d434631;
-constexpr uint32_t Version = 17;   // 10: armorItems (Armor HUD icons); 11: presentedFps / frameGen (Frame Generation); 12: optimize; 13: clock; 14: debug; 15: hitboxRgb; 16: look; 17: combo
+enum : uint32_t { ToggleSoundOn = 1, ToggleSoundOff = 2, ToggleSoundCustom = 3 };
+constexpr uint32_t Version = 25;   // 25: presentedFps = what FG could add (the HUD adds the game's FPS); 24: Hitbox's lines and rainbow; 23: Tools.extras, Effects.heldBack (same size); 22: tools + effects (PlayerTools.h); 21: presentedFps = what FG could reach, frameGen's top half = really shown per second; 20: motionBlur; 10: armorItems (Armor HUD icons); 11: presentedFps / frameGen (Frame Generation); 12: optimize; 13: clock; 14: debug; 15: hitboxRgb; 16: look; 17: combo; 18: blockAnimation; 19: game language
 constexpr uint64_t StaleMs = 2000, CommandLeaseMs = 250;
 enum ArmorState : uint32_t { Unknown, Empty, NoDurability, Durable };
 struct Armor { uint32_t state, remaining, maximum; };
@@ -25,6 +26,7 @@ struct Command { uint64_t at; uint32_t zoom, key, fullbright, nametag, outline, 
 constexpr uint32_t FlagFullbright = 1, FlagNametag = 2, FlagOutline = 4, FlagOutlineColored = 8, FlagTextures = 16;
 constexpr uint32_t FlagJavaChatJson = 256; // JSON profile protocol, not the older native-hide backend
 constexpr uint32_t FlagJavaChatChecked = 64, FlagJavaChatAvailable = 128; // additive bits; no shared-layout change
+constexpr uint32_t FlagFastScreens = 512;   // Fast Inventory works through the game's Screen Animations setting (else: the pack)
 constexpr uint32_t FlagLiveTextures = 32;   // all live-reload barriers/hooks available, separate from title reload
 // Available: bit FlagOutline = the outline hook is installed.
 // Active:    FlagOutline = the game ran the outline code recently, FlagOutlineColored = a colour call was overridden.
@@ -81,6 +83,15 @@ struct Look {
     char held[48];
     uint8_t requiresTool, canHarvest, known, reserved[5];
 };
+// What the player's tools ask of the DLL (HUD -> DLL; PlayerTools.h): flags, the FOV in degrees, the fog's colour
+// (0xRRGGBB) and density (1 = the game's), the Paper Doll's box: its middle and height as parts of the screen, and
+// extras: PackExtras (Camera Tilt's strengths, the CPS limits).
+struct Tools { uint32_t flags; float fov; uint32_t fogRgb; float fogDensity, dollX, dollY, dollHeight; uint32_t extras; };
+// Your potion effects (DLL -> HUD): ticks -1 = no end. `at` is refreshed while a world is played. `ready`: the
+// Tools.flags bits this game build can do. heldBack: PackHeld, the clicks the CPS Limiter kept from the game.
+struct Effect { uint32_t id; int32_t level, ticks; };
+constexpr uint32_t EffectsMax = 16;
+struct Effects { uint64_t at; uint16_t count, heldBack; uint32_t ready; Effect list[EffectsMax]; };
 struct Shared {
     uint32_t magic, version, size, pid;
     Command command;
@@ -117,27 +128,64 @@ struct Shared {
     uint32_t gpuDirectX, gpuFeatureLevel, gpuVideoMb, gpuVendor;
     uint64_t gpuDriver;
     // Hitbox colours (HUD -> DLL), one per kind (player, item, entity, mob): HitboxCustom | 0xRRGGBB, or 0 for the
-    // kind's own colour. Version 15.
+    // rainbow (HitboxLook.h). Version 15; until 23, 0 was a colour of the kind's own.
     uint32_t hitboxRgb[4];
     Look look;   // version 16
     uint32_t combo, comboFlags; // version 17: bit0 = the packet hooks it reads are in (Combo Counter can count)
     uint64_t comboAt; // monotonic milliseconds; zero outside a world
+    // Block Animation, version 18. blockAnimation (HUD -> DLL, under command.at's lease): EncodeBlockAnimation.
+    // blockAnimationFlags (DLL -> HUD, refreshed with comboAt): BlockAnimationHooked once GameMode::buildBlock is hooked.
+    uint32_t blockAnimation, blockAnimationFlags;
+    // Game Language, version 19 (docs/superpowers/specs/2026-11-28-game-language-design.md).
+    // HUD -> DLL: langRequest = the language code to switch to ("ja_JP", NUL-terminated); langRequestSeq goes up by one
+    //             per request (0 = none yet). Handled once per number, not under command.at's lease.
+    //             langWatch (under command.at's lease) = 1 while the module is On or its page is open: only then does
+    //             the DLL read the game's language once a second (the call is a virtual of the game's options).
+    // DLL -> HUD: langCurrent = the game's language code (empty = unknown); langDoneSeq = the last request taken;
+    //             langAppliedSeq = the last request carried out on the game tick; langFlags = LangSwitchable |
+    //             LangFailed (below). An older DLL has another channel version, which the HUD reports as not available.
+    char langRequest[16];
+    uint32_t langRequestSeq;
+    char langCurrent[16];
+    uint32_t langDoneSeq, langFlags, langAppliedSeq;
+    uint32_t langWatch;
+    // Toggle sound (HUD -> DLL): (number << 4) | ToggleSound*; the DLL plays the clip inside the game once per new number,
+    // so OBS records it with the game's audio. It was the unused `langSpare`: same layout and Version; an older DLL
+    // ignores it (the HUD then stays silent while the game runs).
+    uint32_t toggleSound;
+    // Motion Blur (HUD -> DLL): MyClientMotionBlur::Encode (bit 0 on, bits 1-2 strength). Version 20.
+    uint32_t motionBlur;
+    uint32_t motionBlurSpare;
+    Tools tools;       // version 22 (HUD -> DLL, under command.at's lease)
+    Effects effects;   // version 22 (DLL -> HUD)
+    // Hitbox (HUD -> DLL), version 24: the line at eye height and the line where the body looks (HitboxCustom | 0xRRGGBB,
+    // 0 = off), and how long the rainbow takes to go round once (0 = 4000 ms).
+    uint32_t hitboxEye, hitboxLook, hitboxPeriodMs, hitboxSpare;
 };
+constexpr uint32_t LangSwitchable = 1u;   // this game build can switch the language
+constexpr uint32_t LangFailed = 2u;       // the last request was refused (unknown code, or the call threw)
 static_assert(sizeof(Armor) == 12 && sizeof(Command) == 48 && sizeof(Telemetry) == 152 &&
-              sizeof(Server) == 80 && sizeof(Stats) == 48 && sizeof(Shared) == 1608 && sizeof(Debug) == 120 && sizeof(Look) == 504);
+              sizeof(Server) == 80 && sizeof(Stats) == 48 && sizeof(Shared) == 1936 && sizeof(Tools) == 32 && sizeof(Effects) == 208 && sizeof(Debug) == 120 && sizeof(Look) == 504);
 static_assert(offsetof(Shared, combo) == 1592 && offsetof(Shared, comboFlags) == 1596 && offsetof(Shared, comboAt) == 1600);
+static_assert(offsetof(Shared, blockAnimation) == 1608 && offsetof(Shared, blockAnimationFlags) == 1612);
+static_assert(offsetof(Shared, langRequest) == 1616 && offsetof(Shared, langRequestSeq) == 1632 &&
+              offsetof(Shared, langCurrent) == 1636 && offsetof(Shared, langDoneSeq) == 1652 &&
+              offsetof(Shared, langFlags) == 1656 && offsetof(Shared, langAppliedSeq) == 1660 &&
+              offsetof(Shared, langWatch) == 1664 && offsetof(Shared, toggleSound) == 1668 && offsetof(Shared, motionBlur) == 1672 &&
+              offsetof(Shared, tools) == 1680 && offsetof(Shared, effects) == 1712 && offsetof(Shared, hitboxEye) == 1920);
 static_assert(std::is_trivially_copyable<Shared>::value);
-// Hitbox colours by kind (player, item, entity, mob) and Shared.hitboxRgb.
-constexpr uint32_t HitboxDefaultRgb[4] = {0xFF4646, 0xFFD23C, 0xEBEBEB, 0x5ADC78};
+// A colour is set in Shared.hitboxRgb / hitboxEye / hitboxLook (what 0 means there: see the fields).
 constexpr uint32_t HitboxCustom = 0x01000000;
-inline uint32_t HitboxRgbOf(uint32_t field, uint32_t kind) {
-    return (field & HitboxCustom) ? (field & 0xFFFFFFu) : HitboxDefaultRgb[kind & 3];
-}
 inline bool Fresh(uint64_t at, uint64_t now, uint64_t timeout = StaleMs) {
     return at != 0 && at <= now && now - at <= timeout;
 }
 inline bool Valid(const Shared& data, uint32_t pid) {
     return data.magic == Magic && data.version == Version && data.size == sizeof(Shared) && data.pid == pid;
+}
+// HUD: the channel is a MyClient DLL's but of another layout (its game was started before an update, or after one the
+// HUD has not had yet): the header fields only, as an older or newer DLL writes them at the same place.
+inline bool OtherVersion(uint32_t magic, uint32_t version, uint32_t size) {
+    return magic == Magic && (version != Version || size != sizeof(Shared));
 }
 inline bool ValidHostChar(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == ':';
@@ -247,15 +295,16 @@ inline bool ShulkerHoverOf(uint32_t field) { return (field & ShulkerHoverBit) !=
 // 29..30 = how the extra frames are made (FrameGenMethod); bit 31 = no pacing (extra frames go out at once).
 enum FrameGenMethod : uint32_t { FrameGenMotion = 0, FrameGenBlend = 1, FrameGenCopy = 2 };
 enum FrameGenState : uint32_t { FrameGenOff = 0, FrameGenRunning = 1, FrameGenPaused = 2, FrameGenUnavailable = 3 };
-// Shared.frameGen: the FrameGenState in bits 0..7; while running, bits 8..15 = frames shown per game frame right now
-// (1 + the made-up ones) and bits 16..23 = the most the measured GPU cost fits in one game frame (any multiplier).
-// 0 there = not known (older DLL). The HUD shows them next to the multiplier, which is only an upper limit.
-inline uint32_t EncodeFrameGenStatus(uint32_t state, uint32_t shownPerFrame, uint32_t fitsPerFrame) {
-    return (state & 0xFFu) | (std::min(shownPerFrame, 255u) << 8) | (std::min(fitsPerFrame, 255u) << 16);
+// Shared.frameGen: the FrameGenState in bits 0..7; while running, bits 8..15 = 2 while made-up frames
+// are shown, else 1 and bits 16..31 = the pictures really shown per second while FG fills up to the display's rate
+// (0 = no made-up frames now: the game's own FPS is the real one). Shared.presentedFps = what FG could add per second on this
+// PC (FrameGenPacing.h AddedFps), also in menus.
+inline uint32_t EncodeFrameGenStatus(uint32_t state, uint32_t shownPerFrame, uint32_t realFps) {
+    return (state & 0xFFu) | (std::min(shownPerFrame, 255u) << 8) | (std::min(realFps, 65535u) << 16);
 }
 inline uint32_t FrameGenStateOf(uint32_t field) { return field & 0xFFu; }
 inline uint32_t FrameGenShownOf(uint32_t field) { return (field >> 8) & 0xFFu; }
-inline uint32_t FrameGenFitsOf(uint32_t field) { return (field >> 16) & 0xFFu; }
+inline uint32_t FrameGenRealFpsOf(uint32_t field) { return field >> 16; }
 inline uint32_t EncodeFrameGen(uint32_t multiplier, uint32_t method, bool pacing) {
     const uint32_t extra = multiplier >= 3 ? 2u : multiplier == 2 ? 1u : 0u;
     if (!extra) return 0;
@@ -285,7 +334,29 @@ inline bool FrameGenPacingOf(uint32_t field) { return (field & (1u << 31)) == 0;
 // GameTitleKnown: this DLL reports GameOnTitle (older DLLs never set either). GameOnTitle: the title screen
 // (start_screen, the one with Play / Settings) is on top - not the Play / Settings / Marketplace screens.
 constexpr uint32_t GameScreenKnown = 1, GameMenuOpen = 2, GamePaused = 4, GameWorldKnown = 8, GameInWorld = 16,
-                   GameTitleKnown = 32, GameOnTitle = 64;
+                   GameTitleKnown = 32, GameOnTitle = 64, GameChatKnown = 128, GameChatOpen = 256;
+// Block Animation (Shared.blockAnimation): BlockAnimationOn | the amount (0 Low, 1 Normal, 2 High) in the low byte.
+constexpr uint32_t BlockAnimationOn = 0x100, BlockAnimationHooked = 1;
+inline uint32_t EncodeBlockAnimation(bool on, int amount) {
+    return on ? BlockAnimationOn | static_cast<uint32_t>(amount < 0 ? 0 : amount > 2 ? 2 : amount) : 0u;
+}
+inline bool BlockAnimationWanted(uint32_t field) { return (field & BlockAnimationOn) != 0; }
+inline int BlockAnimationAmountOf(uint32_t field) { const uint32_t amount = field & 0xFFu; return amount > 2 ? 2 : static_cast<int>(amount); }
+// The intensity Level::addTerrainParticleEffect gets for each amount (breaking a block uses about 1).
+inline int BlockAnimationBursts(int amount) { return amount <= 0 ? 1 : amount == 1 ? 3 : 6; }
+inline constexpr float BlockAnimationIntensityValue = 1.0f;
+// The block a face of `pos` points at (face: 0 down, 1 up, 2 north = -z, 3 south = +z, 4 west = -x, 5 east = +x).
+inline void FaceNeighbour(int face, int& x, int& y, int& z) {
+    switch (face) {
+    case 0: --y; break;
+    case 1: ++y; break;
+    case 2: --z; break;
+    case 3: ++z; break;
+    case 4: --x; break;
+    case 5: ++x; break;
+    default: break;
+    }
+}
 // Shared.clockReserved: the player's health (see there).
 constexpr uint32_t HealthKnown = 0x80000000u;
 inline uint32_t EncodeHealth(int points) { return HealthKnown | static_cast<uint32_t>(points < 0 ? 0 : points > 0xFFFF ? 0xFFFF : points); }
@@ -334,13 +405,21 @@ inline uint32_t PlayerDistanceBlocks(uint32_t optimize) {
 // sub-chunk rows (16 blocks) above and below the camera are drawn (0 = all), bits 14..18 the block entity distance
 // (chests, signs, banners...) in steps of 8 blocks (0 = all), bit 19 skips the sky itself, bit 20 skips actors behind
 // the camera, bit 21 controls clouds through the game's options. Older DLLs ignore these bits; older HUDs leave them 0.
+// Bits 25, 26 (2026-12-20): skip actors behind walls, and players too.
 constexpr uint32_t VerticalRowsMax = 8, NoSkyBit = 1u << 19, CullBehindBit = 1u << 20, NoCloudsBit = 1u << 21;
-struct OptimizeExtras { uint32_t verticalRows = 0, blockEntityBlocks = 0; bool noSky = false, cullBehind = false, noClouds = false; };
+constexpr uint32_t CullWallsBit = 1u << 25, CullWallPlayersBit = 1u << 26;
+// Bit 27 (test334): Fast Inventory, the game's own Screen Animations setting held off (ScreenAnimations.h).
+constexpr uint32_t FastScreensBit = 1u << 27;
+struct OptimizeExtras {
+    uint32_t verticalRows = 0, blockEntityBlocks = 0;
+    bool noSky = false, cullBehind = false, noClouds = false, cullWalls = false, cullWallPlayers = false, fastScreens = false;
+};
 inline uint32_t EncodeOptimizeExtras(const OptimizeExtras& e) {
     const uint32_t rows = std::min(e.verticalRows, VerticalRowsMax);
     const uint32_t steps = std::min(e.blockEntityBlocks / EntityDistanceStep, EntityDistanceMax / EntityDistanceStep);
     return (rows << 10) | (steps << 14) | (e.noSky ? NoSkyBit : 0u) | (e.cullBehind ? CullBehindBit : 0u) |
-           (e.noClouds ? NoCloudsBit : 0u);
+           (e.noClouds ? NoCloudsBit : 0u) | (e.cullWalls ? CullWallsBit : 0u) | (e.cullWallPlayers ? CullWallPlayersBit : 0u) |
+           (e.fastScreens ? FastScreensBit : 0u);
 }
 inline OptimizeExtras DecodeOptimizeExtras(uint32_t optimize) {
     OptimizeExtras e;
@@ -349,6 +428,9 @@ inline OptimizeExtras DecodeOptimizeExtras(uint32_t optimize) {
     e.noSky = (optimize & NoSkyBit) != 0;
     e.cullBehind = (optimize & CullBehindBit) != 0;
     e.noClouds = (optimize & NoCloudsBit) != 0;
+    e.cullWalls = (optimize & CullWallsBit) != 0;
+    e.cullWallPlayers = (optimize & CullWallPlayersBit) != 0;
+    e.fastScreens = (optimize & FastScreensBit) != 0;
     return e;
 }
 // A sub-chunk row (`chunkRow`, block y / 16) is left out when it is more than `rows` rows away from the camera's.

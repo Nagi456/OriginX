@@ -2,6 +2,8 @@
 #include "../Lang.h"
 #include <windows.h>
 #include <bcrypt.h>
+#include <fstream>
+#include <functional>
 #include "Install.h"
 
 namespace MyClientLauncher {
@@ -25,12 +27,12 @@ inline void RequireExecutableVersion(const fs::path& game, const Target& target 
     UINT length = 0;
     if (!GetFileVersionInfoW(game.c_str(), 0, size, bytes.data()) ||
         !VerQueryValueW(bytes.data(), L"\\", reinterpret_cast<void**>(&version), &length) ||
-        length < sizeof(VS_FIXEDFILEINFO) || version->dwSignature != 0xfeef04bd)
+        !version || length < sizeof(VS_FIXEDFILEINFO) || version->dwSignature != 0xfeef04bd)
         throw std::runtime_error(Lang::T("ゲーム本体のバージョン情報が不正です。", "The game's version information is invalid."));
     const std::string actual = std::to_string(HIWORD(version->dwFileVersionMS)) + "." +
         std::to_string(LOWORD(version->dwFileVersionMS)) + "." + std::to_string(HIWORD(version->dwFileVersionLS)) + "." +
         std::to_string(LOWORD(version->dwFileVersionLS));
-    if (!SupportedGameVersion(actual, target)) throw std::runtime_error("Minecraft " + target.id + Lang::T("が必要です。本体のファイルバージョン: ", " is required. Game file version: ") + actual);
+    if (!SupportedGameVersion(actual, target)) throw std::runtime_error("Minecraft " + target.id + Lang::T("が必要です。本体のファイルバージョン: ", " is required. Game file version: ") + VersionForMessage(actual));
 }
 
 inline std::string Sha256File(const fs::path& path)
@@ -67,6 +69,33 @@ inline std::string Sha256File(const fs::path& path)
     std::string result;
     for (unsigned char byte : digest) { result += digits[byte >> 4]; result += digits[byte & 15]; }
     return result;
+}
+
+// Launcher 61: the hash of a big file that has not changed since it was last checked (same size and write time) is
+// read back instead of computed again (user 2026-12-19: launch faster). Any change to the file changes its write time.
+inline fs::path& HashCacheDirectory() { static fs::path directory; return directory; }
+inline std::string CachedSha256File(const fs::path& path)
+{
+    const auto& directory = HashCacheDirectory();
+    if (directory.empty()) return Sha256File(path);
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec) return Sha256File(path);
+    const auto written = fs::last_write_time(path, ec).time_since_epoch().count();
+    if (ec) return Sha256File(path);
+    const auto key = std::to_string(std::hash<std::wstring>{}(fs::absolute(path, ec).wstring()));
+    const auto entry = directory / (key + ".txt");
+    {
+        std::ifstream in(entry, std::ios::binary);
+        unsigned long long savedSize = 0; long long savedTime = 0; std::string savedHash;
+        if (in >> savedSize >> savedTime >> savedHash && savedSize == size && savedTime == static_cast<long long>(written) && savedHash.size() == 64)
+            return savedHash;
+    }
+    const auto hash = Sha256File(path);
+    fs::create_directories(directory, ec);
+    std::ofstream out(entry, std::ios::binary | std::ios::trunc);
+    out << static_cast<unsigned long long>(size) << ' ' << static_cast<long long>(written) << ' ' << hash;
+    return hash;
 }
 
 inline void RequireRuntime(const fs::path& directory, const fs::path& lockPath, const Target& target = {})

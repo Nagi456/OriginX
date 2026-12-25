@@ -15,15 +15,16 @@ namespace MyClientReplayExport {
 enum class Resolution : uint8_t { P720, P1080, P1440, Native };
 enum class Quality : uint8_t { Low, Medium, High };
 
-// Frames at startMs, startMs + 1/fps, ... before endMs (recording milliseconds).
+// Frames at startMs, startMs + speed/fps, ... before endMs (recording milliseconds).
 struct Plan {
     uint64_t startMs = 0, endMs = 0;
     int fps = 60;
-    bool Valid() const { return endMs > startMs && (fps == 30 || fps == 60); }
-    double StepMs() const { return 1000.0 / fps; }
+    double speed = 1.0;   // recording time per video time (0.5: slow motion, 2: fast); the editor's clip speed
+    bool Valid() const { return endMs > startMs && (fps == 30 || fps == 60) && speed > 0; }
+    double StepMs() const { return 1000.0 / fps * speed; }
     uint32_t FrameCount() const {
         if (!Valid()) return 0;
-        return static_cast<uint32_t>(std::ceil(static_cast<double>(endMs - startMs) * fps / 1000.0 - 1e-9));
+        return static_cast<uint32_t>(std::ceil(static_cast<double>(endMs - startMs) / StepMs() - 1e-9));
     }
     double TimeOf(uint32_t frame) const { return static_cast<double>(startMs) + frame * StepMs(); }
 };

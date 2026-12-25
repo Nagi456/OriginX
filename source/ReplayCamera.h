@@ -147,7 +147,8 @@ inline bool FromJson(const std::string& text, std::vector<Keyframe>& path, std::
         std::smatch n;
         if (!std::regex_search(object, n, re)) return false;
         char* end = nullptr;
-        value = std::strtod(n[1].str().c_str(), &end);
+        const std::string token = n[1].str();
+        value = std::strtod(token.c_str(), &end);
         return end && *end == '\0' && std::isfinite(value);
     };
     static const std::regex easeRe("\"ease\"\\s*:\\s*\"([a-z]+)\"");

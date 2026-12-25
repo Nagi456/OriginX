@@ -36,12 +36,20 @@ class ChannelPackageTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def build(self, name, game="26.51.1", revision=54, test_number=1, previous=None, marker=b"1", channel="test"):
+    def build(self, name, game="26.51.1", revision=54, test_number=1, previous=None, marker=b"1", channel="test",
+              release=None, hud_release=None):
         pkg = self.root / f"pkg-{name}"
-        write_package(pkg, game, marker)
+        # a test build's DLL names its own build (client/ReleaseTag.h), so the log says which test is running
+        if release is None:
+            release = f"r{revision}-test{test_number}" if channel == "test" else f"r{revision}"
+        write_package(pkg, game, marker + b"\0OriginX release " + release.encode() + b"\0")
         out = self.root / f"out-{name}"
+        hud = None
+        if hud_release is not None:
+            hud = self.root / f"hud-{name}.exe"
+            hud.write_bytes(pe(b"OriginX HUD release " + hud_release.encode() + b"\0"))
         package_update.package(self.root, out, revision=revision, package_dir=pkg, version=game, channel=channel,
-                               test_number=test_number, catalog_path=previous)
+                               test_number=test_number, catalog_path=previous, hud=hud)
         return out
 
     def test_a_test_build_has_its_own_tag_key_urls_and_entry_json_and_leaves_the_stable_list_alone(self):
@@ -68,6 +76,30 @@ class ChannelPackageTest(unittest.TestCase):
         self.assertEqual(package_update.supported_images("26.45.1", self.root / "tools/sigs.json")["images"][0]["imageSizes"], ["0x12888000"])
         with self.assertRaises(ValueError):
             package_update.supported_images("26.99.1", self.root / "tools/sigs.json")
+
+    def test_a_test_dll_must_carry_the_test_number_it_is_published_as(self):
+        self.build("ok", test_number=7)
+        with self.assertRaises(ValueError):
+            self.build("other", test_number=7, release="r54-test6")
+        with self.assertRaises(ValueError):
+            self.build("dev", test_number=7, release="dev")
+        with self.assertRaises(ValueError):
+            self.build("prefix", test_number=7, release="r54-test70")   # the tag ends at the NUL
+
+    def test_a_general_release_takes_only_what_was_built_as_one(self):
+        # 2026-12-25 rehearsal: a DLL and a HUD built as r58-test349 could be packed as the general r58. The HUD leaves
+        # Replay out only when it is built as the general release (HudRelease.h), so the names must match.
+        stable = {"channel": "stable", "test_number": None, "revision": 58}
+        self.build("ok", hud_release="r58", **stable)
+        for n, (dll, hud) in enumerate((("r58-test349", "r58"), ("r58", "r58-test349"), ("dev", "r58"), ("r58", "dev"), ("r57", "r58"), ("r58", "r57"))):
+            with self.assertRaises(ValueError, msg=f"{dll} + {hud}"):
+                self.build(f"bad{n}", release=dll, hud_release=hud, **stable)
+
+    def test_a_test_build_does_not_take_the_general_hud(self):
+        self.build("ok", test_number=7, hud_release="r54-test7")
+        for n, hud in enumerate(("r54", "dev", "r54-test6")):
+            with self.assertRaises(ValueError, msg=hud):
+                self.build(f"bad{n}", test_number=7, hud_release=hud)
 
     def test_a_test_build_needs_a_test_number(self):
         for number in (None, 0, -1):
@@ -120,7 +152,7 @@ class StandalonePackageTest(unittest.TestCase):
             self.skipTest("needs a locally built standalone DLL (tools/build_client.py --standalone)")
         pkg = self.root / "pkg"
         write_package(pkg, "26.51.1", b"1")
-        (pkg / "mods/MyClientData/MyClientData.dll").write_bytes(dll.read_bytes())
+        (pkg / "mods/MyClientData/MyClientData.dll").write_bytes(dll.read_bytes() + b"\0OriginX release r60-test1\0")
         out = self.root / "out"
         package_update.package(self.root, out, revision=60, package_dir=pkg, version="26.51.1", channel="test",
                                test_number=1, standalone=True)

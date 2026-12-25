@@ -3,6 +3,28 @@
 #include <cstdio>
 using namespace OverlayAlpha;
 
+// GlassCoverage as first written (8x8 samples per corner pixel, every time): the fast version must match it.
+static uint32_t ReferenceCoverage(const Glass& g, int x, int y)
+{
+    if (x < g.left || y < g.top || x >= g.right || y >= g.bottom) return 0;
+    const int r = g.radius;
+    const int cx = x < g.left + r ? g.left + r : (x >= g.right - r ? g.right - r : x);
+    const int cy = y < g.top + r ? g.top + r : (y >= g.bottom - r ? g.bottom - r : y);
+    if (r <= 0 || (cx == x && cy == y)) return 255;
+    const int corner = (x < g.left + r ? 0 : 1) + (y < g.top + r ? 0 : 2);
+    const int shape = (g.corners >> (2 * corner)) & 3;
+    if (shape == Square) return 255;
+    int inside = 0;
+    for (int sy = 0; sy < 8; sy++)
+        for (int sx = 0; sx < 8; sx++) {
+            const float dx = x + (sx + 0.5f) / 8 - cx, dy = y + (sy + 0.5f) / 8 - cy;
+            if (shape == Cut ? (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy) <= static_cast<float>(r)
+                             : dx * dx + dy * dy <= static_cast<float>(r) * r)
+                inside++;
+        }
+    return static_cast<uint32_t>(inside * 255 / 64);
+}
+
 int main()
 {
     // 4x2: key, box colour, text white, box colour | key, key, box colour outside the rect, red
@@ -107,6 +129,132 @@ int main()
         std::vector<uint32_t> tiny(3 * 3, 0u);
         Vignette(tiny.data(), 3, 3, 0x00FF0000u, 255, 50);             // band wider than the picture
         assert((tiny[4] >> 24) > 0);
+    }
+    // Underlay (the home screen's art): goes under the picture. Clear pixels become the art, solid ones stay,
+    // a half see-through text edge gets the art under its uncovered part.
+    {
+        std::vector<uint32_t> v = {0u, 0xFFFFFFFFu, Premultiply(0x00FFFFFFu, 128), 0u};
+        const std::vector<uint32_t> art = {Premultiply(0x00102030u, 200), Premultiply(0x00102030u, 200), 0xFF000000u, 0u};
+        Underlay(v.data(), 4, 1, art.data());
+        assert(v[0] == art[0]);                                        // clear: the art
+        assert(v[1] == 0xFFFFFFFFu);                                   // solid: unchanged
+        assert((v[2] >> 24) == 255 && ((v[2] >> 16) & 0xFF) == 128);   // half white over black: opaque grey
+        assert(v[3] == 0u);                                            // no art: still clear
+        Underlay(v.data(), 4, 1, nullptr);                             // no art at all: nothing happens
+        assert(v[0] == art[0]);
+    }
+    {
+        // The coverage table gives exactly the sampled coverage: every corner shape, radii from 1 to 40, boxes
+        // narrower than two radii, off-screen positions.
+        const Glass boxes[] = {{-7, 3, 90, 60, 12, 0, 255, AllRound},
+                               {5, 5, 25, 15, 8, 0, 255, Corners(Round, Cut, Square, Round)},
+                               {0, 0, 9, 40, 6, 0, 255, Corners(Cut, Round, Round, Cut)},
+                               {100, 50, 180, 51, 3, 0, 255, AllRound},
+                               {2, 2, 120, 120, 40, 0, 255, Corners(Round, Round, Cut, Cut)},
+                               {0, 0, 3, 3, 1, 0, 255, AllRound}};
+        for (const Glass& g : boxes)
+            for (int y = g.top - 2; y < g.bottom + 2; y++)
+                for (int x = g.left - 2; x < g.right + 2; x++)
+                    if (GlassCoverage(g, x, y) != ReferenceCoverage(g, x, y)) {
+                        std::printf("coverage differs at %d,%d (box %d,%d r%d)\n", x, y, g.left, g.top, g.radius);
+                        return 1;
+                    }
+        assert(CornerTableBuilds() > 0);   // the table, not the 8x8 sampling, answered
+    }
+    {   // Backdrop: the game behind the open menu darkened under see-through pixels, then the whole picture faded
+        uint32_t px[4] = {0u, 0xFF102030u, 0x80000000u, 0x80402010u};
+        Backdrop(px, 4, 1, 64, 255);
+        assert(px[0] == 0x40000000u);                     // see-through -> black at 64
+        assert(px[1] == 0xFF102030u);                     // solid stays
+        assert(px[2] == ((128u + 64u * 127u / 255u) << 24));   // a half-clear shadow gets the dim under it
+        assert((px[3] & 0x00FFFFFFu) == 0x00402010u && (px[3] >> 24) == 128u + 64u * 127u / 255u);
+        uint32_t q[2] = {0u, 0xFF804020u};
+        Backdrop(q, 2, 1, 64, 128);                       // half way through the opening: everything at half
+        assert(q[0] == (((64u * 128u) / 255u) << 24));
+        assert(q[1] == ((255u * 128u / 255u) << 24 | (0x80u * 128u / 255u) << 16 | (0x40u * 128u / 255u) << 8 | (0x20u * 128u / 255u)));
+        uint32_t z[1] = {0xFF112233u};
+        Backdrop(z, 1, 1, 0, 255);                        // menu closed: untouched
+        assert(z[0] == 0xFF112233u);
+    }
+    {   // Finish on some rows gives exactly what the three passes over the whole picture give there; Convert against
+        // the plain reading of its rule; Backdrop on some rows; boxes with a hole as four boxes (test334).
+        uint32_t seed = 7;
+        const auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return (int)((seed >> 8) % (uint32_t)n); };
+        for (int round = 0; round < 40; round++) {
+            const int W = 61 + rnd(9), H = 47 + rnd(9);
+            uint32_t pal[6] = {Key, 0x102030, 0x203040, 0xF0F0F0, 0x000001, 0x405060};
+            std::vector<uint32_t> raw((size_t)W * H, Key);
+            std::vector<Translucent> t; std::vector<Glass> g; std::vector<Ink> ink;
+            for (int k = 0; k < 7; k++) {
+                const int l = rnd(W) - 8, tp = rnd(H) - 8, w = 4 + rnd(40), h = 4 + rnd(30), r = std::min(rnd(9), std::min(w, h) / 2);
+                const uint8_t a = k % 3 == 0 ? 255 : (uint8_t)(30 + rnd(200));
+                const Glass box{l, tp, l + w, tp + h, r, pal[1 + rnd(5)], a, AllRound};
+                for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) if (GlassCoverage(box, x, y) >= 128) raw[(size_t)y * W + x] = box.color;
+                t.push_back({l, tp, l + w, tp + h, box.color, a}); g.push_back(box);
+                ink.push_back({l + 1, tp + 1, l + w, tp + h / 2, 0xF0F0F0});
+                for (int n = 0; n < 12; n++) { const int x = rnd(W), y = rnd(H); raw[(size_t)y * W + x] = 0x808890 + rnd(40); }
+            }
+            std::vector<uint32_t> want = raw;   // the rule, pixel by pixel
+            for (auto& p : want) p = (p & 0xFFFFFF) == Key ? 0 : 0xFF000000u | (p & 0xFFFFFF);
+            for (const auto& b : t) if (b.alpha != 255)
+                for (int y = std::max(0, b.top); y < std::min(H, b.bottom); y++) for (int x = std::max(0, b.left); x < std::min(W, b.right); x++)
+                    if (want[(size_t)y * W + x] == (0xFF000000u | b.color)) want[(size_t)y * W + x] = Premultiply(b.color, b.alpha);
+            std::vector<uint32_t> full = raw;
+            Convert(full.data(), W, H, t);
+            assert(full == want);
+            SoftenInk(full.data(), W, H, t, ink);
+            SmoothGlass(full.data(), W, H, g);
+            const int top = rnd(H), bottom = top + 1 + rnd(H - top);
+            std::vector<uint32_t> part = raw;
+            Finish(part.data(), W, H, top, bottom, t, ink, g);
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                const size_t i = (size_t)y * W + x;
+                assert(part[i] == (y >= top && y < bottom ? full[i] : raw[i]));
+            }
+            // Backdrop: 4 pixels at a time and the rest one by one, the same numbers
+            std::vector<uint32_t> d = full;
+            Backdrop(d.data(), W, H, 90, 255);
+            for (size_t i = 0; i < d.size(); i++) {
+                const uint32_t a = full[i] >> 24;
+                assert(d[i] == ((full[i] & 0xFFFFFF) | ((a < 255 ? a + 90 * (255 - a) / 255 : a) << 24)));
+            }
+        }
+        // The hole of a box (what a later solid box covers): what is left of it, without overlap, nothing lost.
+        const auto check = [](const Translucent& box, int hl, int ht, int hr, int hb) {
+            Translucent out[4];
+            const int n = AroundHole(box, hl, ht, hr, hb, out);
+            for (int y = -5; y < 60; y++) for (int x = -5; x < 60; x++) {
+                const auto in = [&](const Translucent& b) { return x >= b.left && x < b.right && y >= b.top && y < b.bottom; };
+                int hits = 0;
+                for (int k = 0; k < n; k++) hits += in(out[k]);
+                const bool hole = x >= hl && x < hr && y >= ht && y < hb;
+                assert(hits == (in(box) && !hole ? 1 : 0));
+            }
+        };
+        const Translucent box{0, 2, 50, 40, 0x112233, 90};
+        check(box, 10, 12, 40, 30); check(box, -5, 12, 55, 30); check(box, 0, 2, 50, 40);
+        check(box, 55, 2, 58, 9); check(box, 10, 30, 10, 35); check(box, 30, 30, 55, 58);
+    }
+    {   // the see-through menu: surfaces at their alpha, text solid, soft edges between, nothing outside or already see-through
+        const std::vector<Surface> menu{{0x10162A, 153}, {0x2A3860, 204}};
+        std::vector<uint32_t> p(8 * 2, 0xFF10162Au);
+        p[1] = 0xFFE8ECF8u; p[2] = 0xFF2A3860u; p[3] = 0x40010203u; p[4] = 0xFF404659u; p[7] = 0xFF10162Au;
+        Veil(p.data(), 8, 2, 0, 0, 7, 1, menu, 0);
+        assert(p[0] == Premultiply(0x10162A, 153) || (p[0] >> 24) == 153);
+        assert(p[1] == 0xFFE8ECF8u && (p[2] >> 24) == 204 && p[3] == 0x40010203u);
+        assert((p[4] >> 24) > 204 && (p[4] >> 24) < 255);
+        assert(p[7] == 0xFF10162Au && p[8] == 0xFF10162Au);
+        for (const uint32_t v : p) for (int sh = 0; sh < 24; sh += 8) assert(((v >> sh) & 0xFF) <= (v >> 24));   // premultiplied
+        std::vector<uint32_t> d(1, 0xFF10162Au);
+        Veil(d.data(), 1, 1, 0, 0, 1, 1, menu, 64);
+        assert((d[0] >> 24) == 153u + 64 * 102 / 255 && (d[0] & 0xFFFFFF) == (p[0] & 0xFFFFFF));
+        std::vector<uint32_t> same(1, 0xFF10162Au);
+        Veil(same.data(), 1, 1, 0, 0, 1, 1, {{0x10162A, 255}}, 64);
+        assert(same[0] == 0xFF10162Au);   // fully opaque: as before
+        std::vector<uint32_t> art(12 * 12, 0xFF10162Au);   // a kept picture stays solid, its round corners do not
+        Veil(art.data(), 12, 12, 0, 0, 12, 12, menu, 0, {{2, 2, 10, 10, 3}});
+        assert(art[6 * 12 + 6] == 0xFF10162Au && art[2 * 12 + 6] == 0xFF10162Au && art[6 * 12 + 2] == 0xFF10162Au);
+        assert((art[2 * 12 + 2] >> 24) == 153 && (art[0] >> 24) == 153 && (art[10 * 12 + 6] >> 24) == 153);
     }
     std::puts("overlay alpha ok");
 }

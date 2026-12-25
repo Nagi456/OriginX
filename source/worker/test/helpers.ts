@@ -21,12 +21,23 @@ export async function discordKeys() {
 export function memoryBucket(files: Record<string, string> = {}) {
   const gets: string[] = [];
   const puts: Record<string, Uint8Array> = {};
+  const versions: Record<string, number> = {};
   return {
     gets,
     puts,
-    async put(key: string, value: ArrayBuffer) {
+    async put(key: string, value: ArrayBuffer, options?: { onlyIf?: Headers | { etagMatches?: string; etagDoesNotMatch?: string } }) {
+      const etag = String(versions[key] ?? 0);
+      const condition = options?.onlyIf;
+      if (condition instanceof Headers) {
+        if (condition.get("If-None-Match") === "*" && key in files) return null;
+      } else {
+        if (condition?.etagMatches !== undefined && (!(key in files) || condition.etagMatches !== etag)) return null;
+        if (condition?.etagDoesNotMatch === etag && key in files) return null;
+      }
+      versions[key] = (versions[key] ?? 0) + 1;
       puts[key] = new Uint8Array(value);
       files[key] = new TextDecoder().decode(value);
+      return { etag: String(versions[key]) };
     },
     async head(key: string) {
       if (!(key in files)) return null;
@@ -35,12 +46,15 @@ export function memoryBucket(files: Record<string, string> = {}) {
     async get(key: string, options?: { range?: { offset: number; length: number } }) {
       gets.push(key);
       if (!(key in files)) return null;
-      const bytes = new TextEncoder().encode(files[key]);
+      const value = files[key];
+      const etag = String(versions[key] ?? 0);
+      const bytes = new TextEncoder().encode(value);
       const part = options?.range ? bytes.slice(options.range.offset, options.range.offset + options.range.length) : bytes;
       return {
         size: bytes.length,
+        etag,
         body: new Response(part).body as ReadableStream,
-        async text() { return files[key]; },
+        async text() { return value; },
       };
     },
   };

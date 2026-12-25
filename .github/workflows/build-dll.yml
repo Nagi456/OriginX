@@ -24,7 +24,7 @@ on:
         description: "catalog.json sequence, used when publishing"
         default: "37"
       game:
-        description: "Game version to build for (26.51.1, or one with source/tools/sdks/<game>.lock.json)"
+        description: "Game version to build for (26.51.1, or one with source/tools/sdks/<game>.lock.json; 26.62.1 requires standalone)"
         default: "26.51.1"
       channel:
         description: "stable = a public release (default). test = the moderators' test channel: nothing public changes"
@@ -59,11 +59,13 @@ jobs:
   hud:
     if: inputs.publish
     uses: ./.github/workflows/build-hud.yml
+    with:   # the HUD carries the DLL's name; the general one (r58) leaves Replay out (source/HudRelease.h)
+      release: ${{ inputs.channel == 'test' && format('r{0}-test{1}', inputs.revision, inputs.test_number) || format('r{0}', inputs.revision) }}
   build:
     needs: hud
     # runs when the HUD was built or skipped (no publish)
     if: ${{ !failure() && !cancelled() }}
-    runs-on: windows-latest
+    runs-on: windows-2022
     # One publish at a time (two would race for the catalog's sequence and the channel lists). Builds that do not
     # publish never wait. A third publish queued behind a waiting one replaces it (GitHub's rule): start it again.
     concurrency:
@@ -86,6 +88,12 @@ jobs:
       STANDALONE: ${{ inputs.standalone && '--standalone' || '' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Require standalone for Minecraft 26.62.1
+        if: matrix.game == '26.62.1' && (!inputs.standalone || inputs.loader_tag != '')
+        shell: bash
+        run: |
+          echo "Minecraft 26.62.1 requires standalone and uses the pinned 26.60.5 SDK."
+          exit 1
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -111,7 +119,7 @@ jobs:
       - name: Run feature, pack, and address-table regression tests
         shell: pwsh
         run: |
-          foreach ($testName in @('features', 'lite', 'game_rva', 'game_sigs', 'framegen', 'skin')) {
+          foreach ($testName in @('features', 'lite', 'game_rva', 'game_sigs', 'framegen', 'skin', 'motion_blur')) {
             $testExe = Join-Path $env:RUNNER_TEMP "myclient-$testName.exe"
             $testObj = Join-Path $env:RUNNER_TEMP "myclient-$testName.obj"
             & clang-cl /nologo /std:c++20 /EHsc /utf-8 /I. /DNOMINMAX /DWIN32_LEAN_AND_MEAN "tests/$testName.cpp" "/Fe$testExe" "/Fo$testObj"
@@ -121,7 +129,10 @@ jobs:
           }
       - name: Build MyClientData.dll
         shell: bash
-        run: python tools/build_client.py --game "$GAME" $STANDALONE
+        run: |
+          # the DLL names its build in the game's log (client/ReleaseTag.h); package_update.py checks it for test
+          if [ "$CHANNEL" = test ]; then export ORIGINX_RELEASE="r$REVISION-test$TEST_NUMBER"; else export ORIGINX_RELEASE="r$REVISION"; fi
+          python tools/build_client.py --game "$GAME" $STANDALONE
       - name: Collect output
         shell: bash
         run: |

@@ -13,6 +13,8 @@
 #include <system_error>
 #include <vector>
 
+#include "GameDataFolder.h"
+
 namespace TexturePacks {
 
 namespace fs = std::filesystem;
@@ -42,6 +44,7 @@ struct Entry {
 struct State {
     bool found = false;                 // a Minecraft data folder was located
     fs::path root;                      // ...\games\com.mojang that holds the active-pack list
+    bool byGame = false;                // the game itself named that folder (GameDataFolder.h)
     fs::path globalFile;                // root\minecraftpe\global_resource_packs.json
     std::vector<Pack> packs;
     std::vector<std::string> active;    // uuids currently active (lower-case), highest priority first
@@ -284,6 +287,23 @@ inline std::string SubpackOf(const Entry& e)
     return std::regex_search(e.json, m, re) ? DecodeJsonString(m[1].str()) : std::string();
 }
 
+// Where the pictures of the active packs are looked up, highest priority first. The chosen subpack comes before its pack: the
+// game lays its files over the pack's own.
+inline std::vector<fs::path> PictureFolders(const State& state)
+{
+    std::vector<fs::path> folders;
+    for (const auto& entry : state.stack)
+        for (const auto& pack : state.packs) {
+            if (pack.uuid != entry.uuid) continue;
+            const std::string chosen = SubpackOf(entry);
+            for (const auto& sub : pack.subpacks)
+                if (sub.folder == chosen) { folders.push_back(pack.folder / "subpacks" / fs::u8path(chosen)); break; }
+            folders.push_back(pack.folder);
+            break;
+        }
+    return folders;
+}
+
 // The same entry selecting `folder` (other fields kept). Folder names are plain file names.
 inline Entry WithSubpack(Entry e, const std::string& folder)
 {
@@ -373,13 +393,16 @@ inline fs::file_time_type WriteTime(const fs::path& path)
     return ec ? fs::file_time_type::min() : t;
 }
 
-// Finds the packs and the active list. The data folder the game uses is the one whose options.txt it wrote most
-// recently (only the game writes that file). The newest global_resource_packs.json decided before, but MyClient
-// writes that file itself: once it had written into another user's (or Shared's) folder, that folder stayed the
-// newest and every later switch went to a list the game never reads (2026-10-28: nothing changed, OriginX Lite never
-// listed). The newest list is used only when no folder has an options.txt. Packs are collected from every folder.
-inline State Scan(const std::vector<fs::path>& roots)
+// Finds the packs and the active list. The data folder the game uses is the one it named itself (`game`), or, when a
+// folder's options.txt was written after that (or the game has not said), the one with the newest options.txt. The newest
+// global_resource_packs.json decided before, but MyClient writes that file itself: once it had written into another
+// user's (or Shared's) folder, that folder stayed the newest and every later switch went to a list the game never reads
+// (2026-10-28: nothing changed, OriginX Lite never listed). The newest list is used only when no folder has an
+// options.txt. Packs are collected from every folder.
+inline State Scan(std::vector<fs::path> roots, const MyClientGameFolder::Folder& game = {})
 {
+    if (!game.root.empty() && std::none_of(roots.begin(), roots.end(), [&](const fs::path& r) { return MyClientGameFolder::Same(r, game.root); }))
+        roots.push_back(game.root);
     State state;
     std::error_code ec;
     fs::file_time_type bestTime = fs::file_time_type::min();
@@ -395,6 +418,11 @@ inline State Scan(const std::vector<fs::path>& roots)
         const auto t = WriteTime(hasOptions ? options : file);
         if (hasOptions && !byOptions) { byOptions = true; haveBest = false; }
         if (!haveBest || t > bestTime) { bestTime = t; state.root = root; haveBest = true; }
+    }
+    if (!game.root.empty() && (!byOptions || game.at >= bestTime || MyClientGameFolder::Same(state.root, game.root))) {
+        for (const auto& root : roots)
+            if (MyClientGameFolder::Same(root, game.root)) { state.root = root; break; }
+        state.byGame = true;
     }
     if (!state.found) { state.note = "Minecraft's data folder was not found."; return state; }
     state.globalFile = state.root / "minecraftpe" / "global_resource_packs.json";

@@ -39,6 +39,22 @@ int main() {
     assert(AcceptCommand("Test Player") == "/party accept \"Test Player\"");
     for (auto invalid : {"", " Alex", "Alex ", "Alex\n", "Alex\"", "Alex;op", "@a", "こんにちは"})
         assert(AcceptCommand(invalid).empty());
+    assert(NoInviteReply("§cその人から招待は来ていません！", 0, false));
+    assert(NoInviteReply("その人から招待が来ていません", 6, false));
+    for (auto reply : {"NO INVITE from that player", "They have not invited you",
+                       "You don't have an invite", "You do not have an invite", "No pending invite"})
+        assert(NoInviteReply(reply, 6, false));
+    assert(!NoInviteReply("No invite", 0, true));
+    assert(!NoInviteReply("No invite", 1, false));
+    assert(!NoInviteReply("Alex wants you to join their party!", 0, false));
+    assert(AcceptAnyCommand() == "/party accept");
+    assert(RetryState(10000, 10000) == Retry::Wait);
+    assert(RetryState(10000, 12999) == Retry::Wait);
+    assert(RetryState(10000, 13000) == Retry::Send);
+    assert(RetryState(10000, 18000) == Retry::Send);
+    assert(RetryState(10000, 18001) == Retry::Expired);
+    assert(RetryState(10000, 9000) == Retry::Expired);
+    assert(RetryState(0, 5000) == Retry::Expired);
     Gate gate;
     assert(gate.Allow("Alex",100)); gate.Sent("Alex",100);
     assert(!gate.Allow("Bob",101)); assert(!gate.Allow("alex",2100));

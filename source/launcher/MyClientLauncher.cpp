@@ -21,13 +21,20 @@
 #include "RuntimeWin.h"
 #include "DownloadWin.h"
 #include "GameVersions.h"
+#include "ClientOffer.h"
+#include "UpdateCheck.h"
 #include "SwitchErrors.h"
+#include "SwitchScript.h"
+#include "InstallBar.h"
 #include "PackageCache.h"
 #include "StandaloneWin.h"
 #include "SelfUpdate.h"
+#include "TestLauncherDiagnostics.h"
 #include "GameImageCheck.h"
 #include "ManifestSignature.h"
 #include "RemoteStop.h"
+#include "HomeShot.h"
+#include "LoadingClock.h"
 #include "../BridgeChannel.h"
 #include "../LogPrivacy.h"
 #include <atomic>
@@ -52,7 +59,7 @@ constexpr COLORREF ColBg = RGB(5, 6, 10), ColPanel = RGB(14, 17, 25), ColSide = 
 constexpr UINT PreparedMessage = WM_APP + 1;
 constexpr UINT UpdatedMessage = WM_APP + 2, PackageMessage = WM_APP + 3, CheckMessage = WM_APP + 4, VersionDbMessage = WM_APP + 5,
            SwitchedMessage = WM_APP + 6, LauncherUpdateMessage = WM_APP + 7, ApplyLauncherMessage = WM_APP + 8, LoginMessage = WM_APP + 9,
-           NormalVersionMessage = WM_APP + 10;
+           NormalVersionMessage = WM_APP + 10, LauncherFoundMessage = WM_APP + 11, AvatarMessage = WM_APP + 12;
 enum class State { Idle, Preparing, Installing, Waiting, Checking, Fetching, Attaching, Switching };
 // Attach mode: the protected GDK executable is never copied or edited. The game is
 // started normally and PreLoader.dll is injected into the running process.
@@ -70,6 +77,7 @@ std::atomic<unsigned long long> copyDone{0}, copyTotal{0};   // written by the g
 std::wstring progressText;
 int dpi = 96;
 State state = State::Idle;
+bool closeAfterLaunch = false;   // the window was closed while the game started (WM_CLOSE)
 HANDLE installer = nullptr;
 HANDLE gameProcess = nullptr;
 HANDLE hudProcess = nullptr;
@@ -104,6 +112,8 @@ std::thread switchThread;
 HANDLE singleInstance = nullptr;
 fs::path launcherExe, readyLauncher;
 uint64_t readyLauncherBuild = 0;
+uint64_t launcherFound = 0;          // a newer launcher the lists name: offered at once, downloaded meanwhile (author, 2026-12-22)
+std::atomic<uint64_t> launcherGot{0}, launcherBytes{0};   // that download so far
 uint64_t skippedLauncherBuild = 0;   // a build that was installed but did not start: not tried again (launcher.json)
 DWORD afterUpdateFrom = 0;           // --after-update <pid>: the launcher that just installed this one waits for our mark
 std::thread selfUpdateThread;
@@ -111,9 +121,29 @@ struct LauncherUpdateResult { fs::path file; uint64_t build = 0; std::string err
 // The remote stop in force (RemoteStop.h): the saved, signature-checked list at start, then the site's.
 RemoteStop remoteStop;
 std::string switchingId;
-std::atomic<int> switchPhase{0};   // 0 = checking, 1 = downloading, 2 = installing
+std::atomic<int> switchPhase{0};   // 0 = checking, 1 = downloading, 2 = installing, 3 = stopped because the window was closed
+// Closing the window before Windows is changed stops the switch: nothing of the game was touched, so the previous
+// version stays (user, 2026-11-22). The phase moves only by compare-exchange, so a close and the start of the
+// install cannot both win.
+constexpr int SwitchStopped = 3;
+bool closeAfterSwitch = false;
+std::atomic<bool> switchCancel{false};   // read by the download
+struct SwitchCancelled : std::runtime_error { SwitchCancelled() : std::runtime_error("stopped: the window was closed") {} };
+void SwitchPhaseFrom(int from, int to)
+{
+    if (!switchPhase.compare_exchange_strong(from, to)) throw SwitchCancelled();
+}
 std::atomic<unsigned long long> switchDone{0}, switchTotal{0};
-struct SwitchResult { std::string id, error, warning; bool launchAfter = false; };
+// What the switch screen shows (design 2026-11-26): when each phase started, whether the package came from the cache,
+// and the install step the script wrote to switch-progress.txt ("prepare", "install <percent>", "finish").
+std::atomic<bool> switchFromCache{false};
+ULONGLONG switchStartTick = 0, switchPhaseTick[4] = {}, switchPhaseEndTick[4] = {};
+int switchSeenPhase = -1, switchInstallPercent = -1;
+std::string switchStep;
+struct SwitchResult { std::string id, error, warning; bool launchAfter = false; int need = 0; };
+// Thrown on the switch thread when the UI must ask first (design 2026-11-19 section 5): consent for a folder
+// registration (exit 11), or Developer Mode is off (exit 12).
+struct SwitchNeeds : std::runtime_error { int need; SwitchNeeds(int what, const std::string& text) : std::runtime_error(text), need(what) {} };
 
 void ApplyClient();
 void StartAccount(bool interactive);
@@ -121,7 +151,11 @@ void ReloadAvatar();
 void RefreshVersions(const std::string& preferred);
 void CheckForUpdates();
 void PollSwitchProgress();
-void StartSwitch(const std::string& id, bool launchAfter = false);
+RECT SwitchStepsArea();
+RECT SwitchTrackArea();
+constexpr UINT_PTR WorkingTimer = 5;   // (4 is CloseAfterLaunchTimer: sharing it closed the window during the install)
+                                       // the moving light on the switch card while Windows reports no percent
+void StartSwitch(const std::string& id, bool launchAfter = false, bool confirmed = false);
 void SelectUserVersion(const std::string& id);
 void SyncVersionCards();
 void GoTo(int target);
@@ -132,26 +166,46 @@ ULONGLONG startedAt = 0;
 // Launch pressed: the update list is fetched first, then the newest DLL / HUD is taken and the game started.
 // (Before, Launch used the list fetched when the launcher opened, so a release made while it stayed open was missed.)
 bool launchAfterCheck = false;
+bool launchHeldForCheck = false; // Launch pressed while the update check was still running: an update found then stops it
+UpdateCheck updateCheck;         // the check behind Home's bar (UpdateCheck.h)
+ULONGLONG launchClickAt = 0;     // launch timing in launcher.log (user, 2026-12-19: make the launch faster; measure first)
+DWORD lateAttachPid = 0;         // a running Minecraft OriginX was loaded into (user, 2026-12-19: load during play)
+void LaunchTime(const char* step);
+// Update banner on Home (user, 2026-11-26 mock): an update is offered, not applied behind the user's back, and Launch
+// waits until it is done (ClientOffer.h).
+Offer offer = Offer::None;
+bool offerRunning = false, offerDone = false, prefetchOnly = false;
+std::wstring offerDetail;
+void UpdateLaunchGate();
+void UpdateAnswer(UpdateCheck::Part part, bool ok);
 // Launch continues when Windows' normal-launch version could not be changed (2026-11-09): the note is shown with the launch result.
 std::wstring launchNote;
 // The release channel chosen for Launch (launcher.json "channel"; only stable unless the account may use another)
 // and what /launcher/status last said about the logged-in account (nullopt = not logged in / not asked yet).
 Channel wantedChannel = Channel::Stable;
 std::optional<AccountStatus> accountStatus;
+ULONGLONG accountStatusAt = 0;   // launcher 61/62: Launch reuses a status under 5 minutes old
 AccountEpoch accountEpoch;   // Logout() invalidates it: results that started before are not adopted (Channels.h)
 StoredAccount storedAccount;   // account.json as last read / written (the home screen draws from it)
+bool accountBusy = false;      // a login or a status request is running
 bool accountExpired = false;   // /launcher/status said 401 for the saved key: the login button is shown again
 std::vector<HWND> editable;
 
 // ---- Reskinned UI state (sidebar + cards). Behaviour of the controls is unchanged. ----
 struct LogLine { std::wstring time, text; bool error = false, live = false; };
 std::vector<LogLine> history;
-int page = 0;                       // 0 = Home, 1 = Settings (below Home)
-int settingsTab = 0;                // 0 = General, 1 = Version, 2 = Logs
+int page = 0;                       // 0 = Home, 1 = the other tabs (below Home)
+int settingsTab = 0;                // 0 = Settings (General), 1 = Versions, 2 = Logs, 3 = News
+// 2026-11 redesign: the tab content moved left (no side panel) and down (top bar). Authored at the old place.
+constexpr int kTabDx = -146, kTabDy = 104;   // 2026-12-05: below the Settings panel's header
 constexpr int VersionCardsShown = 1, VersionCardControl = 300;
 HWND versionCardControls[VersionCardsShown] = {};
 WNDPROC nativeVersionSelectorProc = nullptr, nativeVersionListProc = nullptr;
 std::vector<VersionFamilyRows> versionFamilies;
+bool folderSwitchConsent = false;   // design 2026-11-19 section 5: asked once, then kept (user, 2026-11-19)
+// The user already said yes to this switch (the download question): the unregister question is not asked on top
+// of it (user, 2026-11-22: "二重はいらない"). Set before the switch thread starts, read only by it.
+bool switchConfirmed = false;
 bool syncNormal = true;       // Settings > General: Launch / Versions cards also switch Windows' normal-launch version (user, 2026-11-09)
 std::string normalVersionId; // What Windows starts normally: read with switch-game.ps1 -Mode query, or the last successful switch.
 // Reading it runs PowerShell on a thread at startup and after every switch (NormalVersionMessage).
@@ -166,7 +220,13 @@ ULONGLONG scrollStart = 0;
 bool scrolling = false;
 HFONT heroFont = nullptr, symFont = nullptr, titleFont = nullptr, greetFont = nullptr;
 HFONT versionLabelFont = nullptr;
+HFONT menuNameFont = nullptr, menuNoteFont = nullptr;
+HFONT iconFont = nullptr, eyebrowFont = nullptr, tabFont = nullptr;   // 2026-11 redesign: top bar and Home panel   // channel menu (2026-11-24: smaller)
 HICON logoIcon = nullptr;
+HBITMAP logoBitmap = nullptr;   // the logo scaled to logoBitmapSize by HomeShot::Logo
+int logoBitmapSize = 0;
+HFONT launchFont = nullptr, launchSubFont = nullptr;   // launcher v2: the big two-line LAUNCH
+HFONT greetBigFont = nullptr, homeButtonFont = nullptr, settingsButtonFont = nullptr, newsFont = nullptr;   // 2026-12-05 Flarial-style Home
 std::wstring NowText()
 {
     SYSTEMTIME t;
@@ -175,7 +235,7 @@ std::wstring NowText()
     swprintf(buffer, 16, L"%02d:%02d", t.wHour, t.wMinute);
     return buffer;
 }
-void Refresh() { if (window) InvalidateRect(window, nullptr, FALSE); }
+void Refresh() { if (window) RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN); }   // v2: Launch shows the version
 void PushLog(const std::wstring& text, bool error, bool live)
 {
     if (live && !history.empty() && history.back().live)
@@ -233,6 +293,16 @@ std::wstring Text(int id)
     return result;
 }
 
+void Status(const std::wstring& text);
+void LaunchTime(const char* step)
+{
+    if (!launchClickAt) return;
+    std::ofstream log(privateDirectory / "launcher.log", std::ios::app | std::ios::binary);
+    SYSTEMTIME t{}; GetLocalTime(&t);   // launcher 62: the clock too, to line up with the DLL's log
+    char clock[32]; std::snprintf(clock, sizeof clock, "%02u:%02u:%02u.%03u", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    log << "Launch timing: " << step << " at +" << (GetTickCount64() - launchClickAt) << " ms (" << clock << ")\n";
+}
+
 void Status(const std::wstring& text)
 {
     statusError = false;
@@ -276,7 +346,8 @@ void TrimLauncherLog()
 }
 
 int Px(int value);
-COLORREF HomeSky(int y, int height);
+constexpr COLORREF HomePanelFill = RGB(18, 20, 26), HomePanelEdge = RGB(35, 38, 46), HomeRowFill = RGB(26, 29, 36);
+void SmoothBox(HDC dc, RECT r, int radius, COLORREF fill, COLORREF edge, bool border, int shadow = 0);
 inline int Sc(int value) { return Px(static_cast<int>(value * 0.82 + 0.5)); }   // layout is authored at 1164x750
 
 RECT ProgressBarArea()
@@ -378,11 +449,12 @@ void PollCopyProgress()
 void Busy(State next)
 {
     state = next;
+    if (closeAfterLaunch && next == State::Idle && window) PostMessageW(window, WM_CLOSE, 0, 0);
     for (HWND control : editable) EnableWindow(control, state == State::Idle);
     for (HWND control : versionCardControls) if (control) EnableWindow(control, state == State::Idle);
     SetWindowTextW(GetDlgItem(window, Apply), state == State::Idle ? L"Launch" : L"Working\u2026");
+    UpdateLaunchGate();
     Refresh();
-    if (state == State::Idle && !readyLauncher.empty()) PostMessageW(window, ApplyLauncherMessage, 0, 0);
 }
 
 // Signature checks of the lists from the site (ManifestSignature.h). Names and results only, never list contents.
@@ -459,7 +531,12 @@ void DownloadNewLauncher(const LauncherInfo& info, const fs::path& folder, Launc
 {
     fs::create_directories(folder);
     const auto file = folder / "MyClientLauncher.exe";
-    DownloadHttps(info.url, file, info.bytes);
+    launcherGot = 0;
+    launcherBytes = info.bytes;
+    std::error_code ec;
+    // Fetched at an earlier start and not installed yet: checked below like a new download, not fetched again.
+    if (!(fs::file_size(file, ec) == info.bytes && !ec && Sha256File(file) == info.sha256))
+        DownloadHttps(info.url, file, info.bytes, &launcherGot);
     if (fs::file_size(file) != info.bytes || Sha256File(file) != info.sha256)
         throw std::runtime_error(Lang::T("ダウンロードした新しいランチャーの SHA256 が一致しません。", "The SHA256 of the downloaded new launcher does not match."));
     RequireX64Pe(file);
@@ -529,7 +606,11 @@ void CheckLauncherUpdate()
             result->stop = ParseRemoteStop(doc);
             result->stopFetched = true;
             KeepSignedList(list, SavedLauncherList(), Lang::T("ランチャーの一覧を保存できません。", "Cannot save the launcher list."));
-            if (LauncherBuild && LauncherUpdateWanted(LauncherBuild, info, skipped)) DownloadNewLauncher(info, folder, *result);
+            if (LauncherBuild && LauncherUpdateWanted(LauncherBuild, info, skipped))
+            {
+                PostMessageW(window, LauncherFoundMessage, static_cast<WPARAM>(info.build), 0);   // offered now, not after the download
+                DownloadNewLauncher(info, folder, *result);
+            }
         }
         catch (const std::exception& error) { result->error = error.what(); }
         std::error_code ignored; fs::remove(list, ignored); fs::remove(SigPath(list), ignored);
@@ -540,13 +621,32 @@ void CheckLauncherUpdate()
 // The test channel's launcher (SelfUpdate.h ParseTestLauncherInfo): only while the test channel is chosen and the
 // account's status carried a list whose signature (launcher/test) and channel ("test") were checked. Never for
 // stable or early, so a test build does not reach them. Runs when no other launcher download is going on.
+void LauncherUpdateDiagnostic(const std::string& message)
+{
+    if (privateDirectory.empty()) return;
+    std::ofstream log(privateDirectory / "launcher.log", std::ios::app | std::ios::binary);
+    if (log) log << message << '\n';
+}
+
 void CheckTestLauncherUpdate()
 {
-    if (!LauncherBuild || launcherExe.empty() || signatureStopped || wantedChannel != Channel::Test || !accountStatus ||
-        !accountStatus->testLauncher || selfUpdateThread.joinable() || !readyLauncher.empty())
-        return;
+    static std::string previousReason;
+    std::optional<uint64_t> offered;
+    if (accountStatus && accountStatus->testLauncher) offered = accountStatus->testLauncher->build;
+    const auto reason = MyClientTestLauncher::SkipReason({
+        LauncherBuild, !launcherExe.empty(), signatureStopped, wantedChannel == Channel::Test,
+        accountStatus.has_value(), offered, selfUpdateThread.joinable(), !readyLauncher.empty(), skippedLauncherBuild
+    });
+    if (reason != previousReason) {
+        previousReason = reason;
+        if (!reason.empty()) LauncherUpdateDiagnostic("Test launcher: " + reason);
+    }
+    if (!reason.empty()) return;
     const LauncherInfo info = *accountStatus->testLauncher;
-    if (!LauncherUpdateWanted(LauncherBuild, info, skippedLauncherBuild)) return;
+    launcherFound = info.build;
+    LauncherUpdateDiagnostic("Test launcher: build " + std::to_string(info.build) + " found; offered while it downloads");
+    UpdateLaunchGate();
+    Refresh();
     selfUpdateThread = std::thread([info] {
         auto result = new LauncherUpdateResult;
         try { DownloadNewLauncher(info, privateDirectory / "launcher-update", *result); }
@@ -634,7 +734,7 @@ void ApplyLauncherUpdate()
 void Save()
 {
     sources[selected.target.id] = fs::path(Text(Game)).u8string();
-    Json config{{"sources", sources}, {"selectedVersion", selected.target.id}, {"imports", imports}, {"xboxSeen", xboxSeen}, {"channel", ChannelKey(wantedChannel)}, {"syncNormal", syncNormal}, {"skippedLauncherBuild", skippedLauncherBuild}, {"minSigningKey", minSigningKeyId.load()}, {"minTestSigningKey", minTestSigningKeyId.load()}, {"schemaVersion", 3}};
+    Json config{{"sources", sources}, {"selectedVersion", selected.target.id}, {"imports", imports}, {"xboxSeen", xboxSeen}, {"channel", ChannelKey(wantedChannel)}, {"syncNormal", syncNormal}, {"folderSwitchConsent", folderSwitchConsent}, {"skippedLauncherBuild", skippedLauncherBuild}, {"minSigningKey", minSigningKeyId.load()}, {"minTestSigningKey", minTestSigningKeyId.load()}, {"schemaVersion", 3}};
     const auto temporary = privateDirectory / "launcher.json.tmp";
     std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
     output << config.dump(2);
@@ -648,6 +748,12 @@ void Save()
 void NoteAccountStatus(const AccountStatus& status)
 {
     accountStatus = status;
+    accountStatusAt = GetTickCount64();
+    if (status.testLauncher)
+        LauncherUpdateDiagnostic("Test launcher: offered build " + std::to_string(status.testLauncher->build));
+    else
+        LauncherUpdateDiagnostic("Test launcher: offered none (" +
+            (status.testLauncherProblem.empty() ? std::string("not offered") : status.testLauncherProblem) + ")");
     accountExpired = false;
     if (!status.signatureProblem.empty())
     {
@@ -900,7 +1006,7 @@ void StartHud(DWORD pid)
     hudProcess = Start(hud, {L"--minecraft-pid=" + std::to_wstring(pid)}, hud.parent_path());
     hudGamePid = pid;
     Busy(State::Idle);
-    Status(Lang::T(L"DLLへの接続を確認し、HUDを起動しました。\r\nワールドに入り、G → Arrow Counter / Block OutlineをONにしてください。", L"Connected to the DLL and started the HUD.\r\nJoin a world, then press G and turn on Arrow Counter / Block Outline.") +
+    Status(Lang::T(L"OriginX を起動しました。", L"OriginX started.") +
            (launchNote.empty() ? std::wstring{} : L"\r\n" + launchNote));
 }
 
@@ -1039,11 +1145,43 @@ InjectResult InjectDll(DWORD pid, const fs::path& dll)
 // the package is loaded into it, then the game goes on. Nothing is installed into the game's folder.
 fs::path StandaloneDll() { return packageRoot / "mods/MyClientData/MyClientData.dll"; }
 
+enum class GameCheck { Ok, Retry, Unsupported };
+GameCheck CheckRunningGame(DWORD pid, std::string& message);
+void GrantAppPackageAccess(const fs::path& directory);
+
+// A Minecraft that is already running (OriginX's copy or the normal launch): OriginX's DLL is loaded into it the
+// way OderSo does (user, 2026-12-19). Only a version the package supports; a second load is never made (Ready).
+// What the game sets up at its start (the swap chain flags, options read at start) applies from the next start.
+void LateAttach(DWORD pid)
+{
+    RequireStandaloneDll(StandaloneDll());
+    std::string why;
+    const GameCheck check = CheckRunningGame(pid, why);
+    if (check != GameCheck::Ok)
+        throw std::runtime_error(Lang::T("起動中のMinecraftには読み込めません: ", "Cannot load into the running Minecraft: ") + why);
+    GrantAppPackageAccess(StandaloneDll().parent_path());
+    LaunchTime("late load: checks done");
+    const auto result = InjectDll(pid, StandaloneDll());
+    if (!result.ok) throw std::runtime_error(Lang::T("起動中のMinecraftへの読み込みに失敗しました: ", "Loading into the running Minecraft failed: ") + result.message);
+    LaunchTime("late load: DLL loaded");
+    if (gameProcess) { CloseHandle(gameProcess); gameProcess = nullptr; }
+    gameProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    lateAttachPid = pid;
+    startedAt = GetTickCount64();
+    Busy(State::Waiting);
+    Status(Lang::T(L"起動中のMinecraftにOriginXを読み込みました。接続を待っています…\r\n（起動時に設定する一部の機能は、次にOriginXから起動したときに有効になります）",
+                   L"Loaded OriginX into the running Minecraft. Waiting for it to connect…\r\n(Some features set up at the game's start take effect from the next launch through OriginX.)"));
+}
+
 void LaunchStandalone()
 {
     DiagnosticsEnvironment();
     if (LaunchWithoutOriginX(true, pending.directory)) return;
-    const DWORD pid = GamePid(pending.directory);
+    LaunchTime("start of the standalone launch");
+    DWORD pid = GamePid(pending.directory);
+    if (!pid) pid = GamePidAny();
+    LaunchTime("running game looked for");
+    if (pid && !Ready(pid)) { LateAttach(pid); return; }
     if (pid)
     {
         if (!Ready(pid))
@@ -1052,12 +1190,21 @@ void LaunchStandalone()
         return;
     }
     RequireStandaloneDll(StandaloneDll());
+    LaunchTime("DLL checked");
     UseOriginalExe(pending.directory);
+    LaunchTime("original game file in place");
     RequireExecutableVersion(pending.directory / "Minecraft.Windows.exe", launchTarget);
+    LaunchTime("game version checked");
     if (gameProcess) { CloseHandle(gameProcess); gameProcess = nullptr; }
     const auto started = StartSuspendedWithDll(pending.directory / "Minecraft.Windows.exe", pending.directory, StandaloneDll(),
-        [](DWORD target, const fs::path& dll) { const auto result = InjectDll(target, dll); return result.ok ? std::string{} : result.message; });
+        [](DWORD target, const fs::path& dll) {
+            LaunchTime("game process made (suspended)");
+            const auto result = InjectDll(target, dll);
+            LaunchTime("DLL loaded into the game; waiting for its load step");
+            return result.ok ? std::string{} : result.message; });
     gameProcess = started.process;
+    lateAttachPid = 0;
+    LaunchTime("game started with the DLL");
     startedAt = GetTickCount64();
     Busy(State::Waiting);
     Status(std::wstring(Lang::T(L"Minecraftを起動し、OriginXのDLLを読み込みました（LeviLaminaなし）。DLLへの接続を待っています…", L"Started Minecraft and loaded the OriginX DLL (without LeviLamina). Waiting for the DLL to connect…")) +
@@ -1081,7 +1228,6 @@ void GrantAppPackageAccess(const fs::path& directory)
 
 // Checked just before injecting into a running Minecraft (GameImageCheck.h): its image in memory against the
 // package's supported.json. Ok: inject. Retry: the image could not be read yet (a process that has just started).
-enum class GameCheck { Ok, Retry, Unsupported };
 GameCheck CheckRunningGame(DWORD pid, std::string& message)
 {
     const auto tablePath = packageRoot / SupportedFile;
@@ -1282,8 +1428,12 @@ void ApplyClient()
     });
 }
 
+void LaunchIfChecked();
 void Tick()
 {
+    if (offerRunning && offer == Offer::Launcher && readyLauncher.empty())   // Update pressed before the download was done
+        progressPercent = launcherBytes ? static_cast<int>(std::min<uint64_t>(launcherGot * 100 / launcherBytes, 100)) : 0;
+    LaunchIfChecked();   // the check ran out of time
     if (state == State::Installing)
     {
         const DWORD wait = WaitForSingleObject(installer, 0);
@@ -1364,8 +1514,26 @@ void Tick()
     }
     else if (state == State::Waiting)
     {
+        if (lateAttachPid)
+        {   // a late load: watch that process; when it ends, the launcher can load again (user, 2026-12-19)
+            if (gameProcess && WaitForSingleObject(gameProcess, 0) == WAIT_OBJECT_0)
+            {
+                lateAttachPid = 0;
+                Busy(State::Idle);
+                Status(Lang::T(L"Minecraftが終了しました。もう一度起動・読み込みできます。", L"Minecraft closed. You can launch or load again."));
+                return;
+            }
+            if (Ready(lateAttachPid)) { LaunchTime("DLL connected (late load)"); const DWORD p = lateAttachPid; lateAttachPid = 0; StartHud(p); return; }
+            if (GetTickCount64() - startedAt > 60000)
+            {
+                lateAttachPid = 0;
+                Busy(State::Idle);
+                Status(Lang::T(L"読み込みましたが、DLLへの接続を確認できませんでした。ログを開いて確認してください。", L"Loaded, but the DLL did not connect. Open the logs."));
+            }
+            return;
+        }
         const DWORD pid = GamePid(pending.directory);
-        if (Ready(pid)) { StartHud(pid); return; }
+        if (Ready(pid)) { LaunchTime("DLL connected"); StartHud(pid); return; }
         if (!pid && gameProcess && WaitForSingleObject(gameProcess, 0) == WAIT_OBJECT_0)
         {
             DWORD exitCode = 0;
@@ -1395,11 +1563,17 @@ void DrawButtonFace(HDC dc, RECT area, const wchar_t* label, UINT id, bool disab
     HBRUSH underBrush = CreateSolidBrush(under);
     FillRect(dc, &area, underBrush);
     DeleteObject(underBrush);
+    if (primary)
+    {
+        // Launch: smooth rounded corners (2026-11 redesign); v2 a larger radius and a light rim.
+        SmoothBox(dc, area, Sc(16), fill, disabled ? fill : RGB(120, 165, 255), !disabled);
+        if (focus && !disabled) SmoothBox(dc, RECT{area.left + Px(3), area.top + Px(3), area.right - Px(3), area.bottom - Px(3)}, Px(8), fill, ColAccentHi, true);
+    }
     HPEN pen = CreatePen(PS_SOLID, 1, edge);
     HBRUSH brush = CreateSolidBrush(fill);
     HGDIOBJ oldPen = SelectObject(dc, pen), oldBrush = SelectObject(dc, brush);
-    RoundRect(dc, area.left, area.top, area.right - 1, area.bottom - 1, Px(12), Px(12));
-    if (focus && !disabled)
+    if (!primary) RoundRect(dc, area.left, area.top, area.right - 1, area.bottom - 1, Px(12), Px(12));
+    if (focus && !disabled && !primary)
     {
         HPEN ring = CreatePen(PS_SOLID, 1, ColAccentHi);
         SelectObject(dc, ring);
@@ -1430,6 +1604,34 @@ void DrawButtonFace(HDC dc, RECT area, const wchar_t* label, UINT id, bool disab
         RECT text{left + glyph + gap, area.top, area.right, area.bottom};
         DrawTextW(dc, label, -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
+    else if (primary && wcscmp(label, L"Launch") == 0 && launchFont)
+    {
+        // v2: a play triangle, then "LAUNCH" and under it the version OriginX starts.
+        const std::wstring big = L"LAUNCH", sub = L"OriginX " + Wide(selected.target.id);
+        SIZE bigSize{}, subSize{};
+        SelectObject(dc, launchFont);
+        GetTextExtentPoint32W(dc, big.c_str(), static_cast<int>(big.size()), &bigSize);
+        SelectObject(dc, launchSubFont);
+        GetTextExtentPoint32W(dc, sub.c_str(), static_cast<int>(sub.size()), &subSize);
+        const int textWidth = std::max(bigSize.cx, subSize.cx), tri = Sc(24), gap = Sc(16);
+        const int left = area.left + (area.right - area.left - (tri + gap + textWidth)) / 2;
+        const int mid = (area.top + area.bottom) / 2;
+        POINT points[3] = {{left, mid - tri / 2 - 1}, {left, mid + tri / 2 + 1}, {left + tri, mid}};
+        HBRUSH white = CreateSolidBrush(disabled ? ColDisabledText : RGB(255, 255, 255));
+        HGDIOBJ ob = SelectObject(dc, white), op = SelectObject(dc, GetStockObject(NULL_PEN));
+        Polygon(dc, points, 3);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(white);
+        const int block = bigSize.cy + subSize.cy;
+        RECT top{left + tri + gap, mid - block / 2, area.right, mid - block / 2 + bigSize.cy};
+        SelectObject(dc, launchFont);
+        DrawTextW(dc, big.c_str(), -1, &top, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        RECT bottom{top.left, top.bottom, area.right, top.bottom + subSize.cy};
+        SelectObject(dc, launchSubFont);
+        SetTextColor(dc, disabled ? ColDisabledText : RGB(219, 231, 255));
+        DrawTextW(dc, sub.c_str(), -1, &bottom, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    }
     else if (primary && wcscmp(label, L"Launch") == 0)
     {
         // Play triangle drawn by hand so it does not depend on the font having the glyph.
@@ -1456,10 +1658,8 @@ void DrawButtonFace(HDC dc, RECT area, const wchar_t* label, UINT id, bool disab
 // Home buttons sit on the sky, the others on a panel.
 COLORREF ButtonUnder(UINT id, int middleY)
 {
-    if (id != Apply && id != HomeSettings) return ColPanel;
-    RECT client;
-    GetClientRect(window, &client);
-    return HomeSky(middleY, client.bottom);
+    (void)middleY;
+    return id == Apply ? RGB(16, 17, 20) : ColPanel;
 }
 
 void DrawButton(const DRAWITEMSTRUCT& item)
@@ -1658,6 +1858,7 @@ void SelectVersion()
     if (!path.empty() && Lower(path.filename().u8string()) != "minecraft.windows.exe") path.clear();
     SetWindowTextW(GetDlgItem(window, Game), path.c_str());
     EnableWindow(GetDlgItem(window, Apply), selected.available);
+    UpdateLaunchGate();
     EnableWindow(GetDlgItem(window, PickGame), selected.available);
     EnableWindow(GetDlgItem(window, AutoDetect), selected.available);
     // Always look for an installed game quietly, so a stale saved path (for example the
@@ -1772,83 +1973,6 @@ void FetchVersionDb()
 
 // ---- Changing the installed Minecraft to another released version ----
 // Checks run before the download; the install is Windows' own Add-AppxPackage.
-constexpr const char* SwitchScript = R"ps(param([string]$Mode, [string]$Package, [string]$Helper, [string]$ExpectedId)
-function Get-MinecraftVersionId([version]$Version) {
-    $parts = @($Version.Major, $Version.Minor, $Version.Build, $Version.Revision)
-    if ($parts[0] -ge 26) { $parts = $parts[0..2] }
-    elseif ($parts[3] -eq 0 -and $parts[2] -ge 100) {
-        $parts = @($parts[0], $parts[1], [int][math]::Floor($parts[2] / 100), ($parts[2] % 100))
-    }
-    if ($parts.Count -eq 4 -and $parts[0] -eq 1 -and $parts[1] -ge 26) { $parts = $parts[1..3] }
-    return ($parts -join '.')
-}
-$ErrorActionPreference = 'Stop'
-try {
-    if (-not (Get-AppxPackage -Name Microsoft.GamingServices)) { Write-Output 'Gaming Services is not installed.'; exit 2 }
-    $game = Get-AppxPackage -Name Microsoft.MinecraftUWP | Select-Object -First 1
-    if (-not $game) { Write-Output 'Minecraft is not installed.'; exit 3 }
-    Write-Output ('Installed: ' + $game.Version + ' (' + $game.SignatureKind + ')')
-    if ($Mode -eq 'query') { Write-Output ('NormalId: ' + (Get-MinecraftVersionId $game.Version)); exit 0 }
-    # Not only the Xbox app / Store: Minecraft bought elsewhere (e.g. a code from Amazon) can report another kind.
-    # Windows itself refuses the install below when the installed package cannot be replaced.
-    if ("$($game.SignatureKind)" -ne 'Store') { Write-Output ('Not from the Store: ' + $game.SignatureKind) }
-    # A game registered from a plain folder (OderSo and similar launchers: SignatureKind None or Developer) blocks
-    # every packaged install with 0x80073CFB (2026-11-18). Build 35 unregistered it without asking; from build 37 the
-    # launcher does not touch it (user, 2026-11-19): it says so before any download (exit 11). Asking first and
-    # unregistering with consent is the new engine's job (docs/superpowers/specs/2026-11-19-version-switch-engine-design.md).
-    # Decision A (user, 2026-11-19): a developer-mode registration (IsDevelopmentMode True or SignatureKind None,
-    # e.g. OderSo's 1.26.5101.0) is never downloaded over, unregistered or written to; only guidance is shown,
-    # until a way to restore it after unregistering has been confirmed.
-    Write-Output ('Development mode registration: ' + $game.IsDevelopmentMode)
-    try {
-        $unlock = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -ErrorAction Stop
-        Write-Output ('Developer mode: ' + $unlock.AllowDevelopmentWithoutDevLicense)
-    } catch { Write-Output 'Developer mode: unknown' }
-    $loose = ("$($game.SignatureKind)" -eq 'None' -or "$($game.SignatureKind)" -eq 'Developer' -or "$($game.IsDevelopmentMode)" -eq 'True')
-    if ($loose) { Write-Output ('Folder registration: ' + $game.InstallLocation) }
-    if ($Mode -ne 'install') {
-        if ($Mode -eq 'check' -and $ExpectedId -and (Get-MinecraftVersionId $game.Version) -eq $ExpectedId) {
-            Write-Output ('Normal launch is already ' + $ExpectedId)
-            exit 10
-        }
-        if ($Mode -eq 'check' -and $loose) { exit 11 }
-        exit 0
-    }
-    if ($loose) { exit 11 }
-    if (-not $ExpectedId) { throw 'Expected Minecraft version is missing.' }
-    if (Get-Process -Name Minecraft.Windows -ErrorAction SilentlyContinue) { throw 'Close Minecraft before changing the normal-launch version.' }
-    try { Add-AppxPackage -Path $Package -ForceUpdateFromAnyVersion }
-    catch {
-        # Windows' own reason: the error code and, through the ActivityId in the message, its install log.
-        $message = $_.Exception.Message
-        Write-Output $message
-        Write-Output ('HRESULT: ' + ('0x{0:X8}' -f $_.Exception.HResult))
-        if ($message -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
-            $activity = $Matches[1]
-            Write-Output ('ActivityId: ' + $activity)
-            try {
-                Get-AppPackageLog -ActivityID $activity -ErrorAction Stop | Select-Object -Last 25 |
-                    ForEach-Object { Write-Output ('  [' + $_.Id + '] ' + ("$($_.Message)" -replace '\s+', ' ')) }
-            } catch { Write-Output ('Could not read the Windows install log: ' + $_.Exception.Message) }
-        }
-        exit 4
-    }
-    $game = Get-AppxPackage -Name Microsoft.MinecraftUWP | Select-Object -First 1
-    if (-not $game -or (Get-MinecraftVersionId $game.Version) -ne $ExpectedId) {
-        throw ('Windows did not register the requested normal-launch version ' + $ExpectedId)
-    }
-    Write-Output ('Now: ' + $game.Version + ' at ' + $game.InstallLocation)
-    if ($Helper) {
-        try { Copy-Item -LiteralPath $Helper -Destination (Join-Path $game.InstallLocation 'gamelaunchhelper.dll') -Force }
-        catch { Write-Output ('Could not replace gamelaunchhelper.dll: ' + $_.Exception.Message); exit 5 }
-        Write-Output 'Replaced gamelaunchhelper.dll'
-    }
-    exit 0
-} catch {
-    Write-Output $_.Exception.Message
-    exit 1
-}
-)ps";
 
 // Text Windows PowerShell wrote to a redirected file is in the console code page (CP932 on Japanese Windows), not
 // UTF-8. Everything the launcher shows and logs is UTF-8: a message that joined both was read as one or the other
@@ -1890,7 +2014,7 @@ std::string LogTail(const fs::path& log, size_t limit = 600)
 }
 
 DWORD RunSwitchScript(const fs::path& script, const std::wstring& mode, const fs::path& package, const fs::path& helper,
-                      const fs::path& log, const std::string& expectedId)
+                      const fs::path& log, const std::string& expectedId, const fs::path& backup = {})
 {
     std::vector<wchar_t> systemPath(32768);
     const UINT length = GetSystemDirectoryW(systemPath.data(), static_cast<UINT>(systemPath.size()));
@@ -1898,7 +2022,8 @@ DWORD RunSwitchScript(const fs::path& script, const std::wstring& mode, const fs
     const auto powershell = fs::path(std::wstring(systemPath.data(), length)) / "WindowsPowerShell/v1.0/powershell.exe";
     HANDLE process = Start(powershell, {L"-NoLogo", L"-NoProfile", L"-NonInteractive", L"-ExecutionPolicy", L"Bypass", L"-File",
                                         script.wstring(), L"-Mode", mode, L"-Package", package.wstring(), L"-Helper", helper.wstring(),
-                                        L"-ExpectedId", Wide(expectedId)},
+                                        L"-ExpectedId", Wide(expectedId), L"-Consent", folderSwitchConsent || switchConfirmed ? L"1" : L"0",
+                                        L"-Backup", backup.wstring()},
                            script.parent_path(), log);
     if (!process) throw std::runtime_error(Lang::T("PowerShellを起動できません。", "Cannot start PowerShell."));
     WaitForSingleObject(process, INFINITE);
@@ -1994,29 +2119,50 @@ void DownloadToCache(const std::string& id, const std::vector<std::string>& urls
     {
         try
         {
-            DownloadGamePackage(url, partial, switchDone, switchTotal);
+            CacheLog("downloading Minecraft " + id + " from " + url);
+            DownloadGamePackage(url, partial, switchDone, switchTotal, [](const std::string& line) { CacheLog(line); }, &switchCancel);
+            if (switchCancel) throw SwitchCancelled();
             fs::rename(partial, package);
             return;
         }
         catch (const std::exception& error)
         {
+            if (switchCancel)
+            {
+                CacheLog("download of Minecraft " + id + " stopped: the window was closed; the partial file is deleted");
+                throw SwitchCancelled();
+            }
             if (!errors.empty()) errors += " / ";
             errors += error.what();
+            CacheLog(std::string("download failed: ") + error.what());
             if (std::string(error.what()).find(Lang::T("空き容量", "free space")) != std::string::npos) break;
         }
     }
     throw std::runtime_error("Minecraft " + id + Lang::T(" をダウンロードできませんでした: ", " could not be downloaded: ") + errors);
 }
 
-// The installed Minecraft is registered from a plain folder by another launcher (exit 11 of the switch script).
-// Nothing was downloaded, unregistered or written (build 37, user 2026-11-19).
-std::string FolderRegistrationMessage(const std::string& log)
+std::string DeveloperModeMessage()
 {
-    return Lang::T("今の Minecraft は別のランチャーがフォルダーから登録したものなので、OriginX からは通常起動の版を切り替えられません。"
-                   "その登録とフォルダーには何も変更していません。この版はそのランチャーで入れてください（入っている版は OriginX からも選べます）。",
-                   "The installed Minecraft was registered from a folder by another launcher, so OriginX cannot switch the normal-launch "
-                   "version. Nothing was changed in that registration or folder. Install this version with that launcher (versions it "
-                   "installed can also be chosen in OriginX).") + std::string("\n") + log;
+    return Lang::T("通常起動の版を切り替えるには、Windows の開発者モードを ON にしてください（設定 → システム → 開発者向け）。何も変更していません。",
+                   "To switch the normal-launch version, turn on Windows Developer Mode (Settings > System > For developers). Nothing was changed.");
+}
+std::string RestoredMessage(const std::string& log)
+{
+    return Lang::T("選んだ版を入れられなかったため、元の登録（別のランチャーで入れた版）に戻しました。ワールドと設定の退避は cache\\game-switch に残っています。\n",
+                   "The chosen version could not be installed, so the previous registration (from the other launcher) was put back. The backup of worlds and settings stays in cache\\game-switch.\n") + log;
+}
+std::string NotRestoredMessage(const std::string& log)
+{
+    return Lang::T("選んだ版を入れられず、元の登録にも戻せませんでした。Xbox アプリか Microsoft Store から Minecraft を入れ直してください。"
+                   "元の登録の記録（loose-registration-*.txt）とワールド・設定の退避（backup-*）は cache\\game-switch にあります。\n",
+                   "The chosen version could not be installed and the previous registration could not be put back. Reinstall Minecraft from the Xbox app or Microsoft Store. "
+                   "The record of the previous registration (loose-registration-*.txt) and the backup of worlds and settings (backup-*) are in cache\\game-switch.\n") + log;
+}
+std::string SwitchStamp()
+{
+    SYSTEMTIME now{}; GetLocalTime(&now);
+    char stamp[32]; snprintf(stamp, sizeof stamp, "%04u%02u%02u-%02u%02u%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+    return stamp;
 }
 
 void SwitchGame(const std::string& id, const std::vector<std::string>& urls, const fs::path& folder, const fs::path& helper,
@@ -2024,25 +2170,26 @@ void SwitchGame(const std::string& id, const std::vector<std::string>& urls, con
 {
     if (signatureStopped) throw std::runtime_error(SignatureFailedMessage());
     const auto script = folder / "switch-game.ps1";
-    switchPhase = 0;
     switch (const DWORD code = RunSwitchScript(script, L"check", {}, {}, folder / "switch-check.log", id))
     {
     case 0: break;
     case 10: return; // already registered: no download/install, also safe when that game is running
-    case 11: throw std::runtime_error(FolderRegistrationMessage(LogTail(folder / "switch-check.log")));
+    case 11: throw SwitchNeeds(1, "consent");
+    case 12: throw SwitchNeeds(2, DeveloperModeMessage());
     case 2: throw std::runtime_error(Lang::T("Gaming Servicesが入っていません。Microsoft Storeで「Gaming Services」を入れてから、もう一度押してください。", "Gaming Services is not installed. Install \"Gaming Services\" from the Microsoft Store, then press it again."));
     case 3: throw std::runtime_error(Lang::T("Minecraftが入っていません。先にXboxアプリかMicrosoft StoreからMinecraftを入れてください（購入済みのMinecraftを別の版に置き換える仕組みです）。", "Minecraft is not installed. Install Minecraft from the Xbox app or Microsoft Store first (this replaces your purchased Minecraft with another version)."));
     default: throw std::runtime_error(Lang::T("Minecraftの状態を確認できませんでした（", "Could not check Minecraft's state (") + std::to_string(code) + "）: " + LogTail(folder / "switch-check.log"));
     }
     if (GamePidAny()) throw std::runtime_error(Lang::T("Minecraftを終了してから版を変更してください。起動中のゲームは終了しません。", "Close Minecraft before changing the version. A running game is not closed for you."));
     if (urls.empty()) throw std::runtime_error(Lang::T("通常起動の版を変更するためのダウンロード先を取得できません。公開版の一覧を更新してから選び直してください。", "Cannot get the download for changing the normal-launch version. Refresh the published version list and choose again."));
-    switchPhase = 1;
+    SwitchPhaseFrom(0, 1);
     // The msixvc stays in the cache (design 2026-11-19 §3): the next switch to this version needs no download.
     const auto cache = PackageCacheFolder();
     const auto package = cache / PackageCache::FileName(id);
     std::error_code ignored;
     fs::create_directories(cache, ignored);
     const bool cached = fs::is_regular_file(package, ignored);
+    switchFromCache = cached;
     if (cached) fs::last_write_time(package, fs::file_time_type::clock::now(), ignored);   // most recently used
     else
     {
@@ -2051,23 +2198,27 @@ void SwitchGame(const std::string& id, const std::vector<std::string>& urls, con
     }
     if (!cached) CacheLog("downloaded Minecraft " + id + " into the cache");
     else CacheLog("Minecraft " + id + " from the cache, no download");
-    switchPhase = 2;
+    SwitchPhaseFrom(1, 2);   // from here Windows changes the game: closing waits until it is done
     // A damaged file is never kept under its finished name, whether it came from the cache or was just
     // downloaded again (2026-11-20 report #9). A cached file is downloaded once more; a fresh one is not.
     DWORD code = 0;
     for (bool again = cached;;)
     {
-        code = RunSwitchScript(script, L"install", package, helper, folder / "switch-install.log", id);
-        if (!code || code == 5 || code == 11 || !PackageCache::PackageFileDamaged(LogTail(folder / "switch-install.log", 4000))) break;
+        code = RunSwitchScript(script, L"install", package, helper, folder / "switch-install.log", id, folder / ("backup-" + SwitchStamp()));
+        if (!code || code == 5 || (code >= 11 && code <= 13) || code == 15 || !PackageCache::PackageFileDamaged(LogTail(folder / "switch-install.log", 4000))) break;
         fs::remove(package, ignored);
         CacheLog("the package file of " + id + " was unusable and was deleted");
         if (!again) break;
         again = false;
-        switchPhase = 1;
+        SwitchPhaseFrom(2, 1);
         DownloadToCache(id, urls, package);
-        switchPhase = 2;
+        SwitchPhaseFrom(1, 2);
     }
-    if (code == 11) throw std::runtime_error(FolderRegistrationMessage(LogTail(folder / "switch-install.log")));
+    if (code == 11) throw SwitchNeeds(1, "consent");
+    if (code == 12) throw SwitchNeeds(2, DeveloperModeMessage());
+    if (code == 13) throw std::runtime_error(Lang::T("ワールドと設定の退避、または登録の取り外しに失敗したため、何も変更せずに止めました。\n", "Backing up worlds and settings or unregistering failed, so nothing was changed.\n") + LogTail(folder / "switch-install.log"));
+    if (code == 14) throw std::runtime_error(RestoredMessage(LogTail(folder / "switch-install.log", 2400)));
+    if (code == 15) throw std::runtime_error(NotRestoredMessage(LogTail(folder / "switch-install.log", 2400)));
     if (code == 0 || code == 5) TrimPackageCache(id, 0);
     if (code == 5)
         warning = Lang::T("起動役（gamelaunchhelper.dll）を差し替えられませんでした。Xboxアプリから起動すると最新版への更新を求められることがあります: ", "Could not replace the launch helper (gamelaunchhelper.dll). The Xbox app may ask you to update to the latest version when launching: ") +
@@ -2083,7 +2234,7 @@ void SwitchGame(const std::string& id, const std::vector<std::string>& urls, con
     }
 }
 
-void StartSwitch(const std::string& id, bool launchAfter)
+void StartSwitch(const std::string& id, bool launchAfter, bool confirmed)
 {
     if (state != State::Idle) return;
     const auto release = std::find_if(catalog.releases.begin(), catalog.releases.end(), [&](const Release& item) {
@@ -2112,9 +2263,19 @@ void StartSwitch(const std::string& id, bool launchAfter)
     }
     if (switchThread.joinable()) switchThread.join();
     switchingId = id;
+    switchConfirmed = confirmed;
     switchPhase = 0;
+    switchCancel = false;
     switchDone = 0;
     switchTotal = 0;
+    switchFromCache = false;
+    switchStartTick = GetTickCount64();
+    for (int i = 0; i < 4; i++) switchPhaseTick[i] = switchPhaseEndTick[i] = 0;
+    switchPhaseTick[0] = switchStartTick;
+    switchSeenPhase = 0;
+    switchInstallPercent = -1;
+    switchStep.clear();
+    { std::error_code ignored; fs::remove(folder / "switch-progress.txt", ignored); }
     Busy(State::Switching);
     BeginProgress();
     Status(L"Minecraft " + Wide(id) + Lang::T(L" の通常起動を確認・変更しています…", L": checking / changing the normal launch…"));
@@ -2122,6 +2283,7 @@ void StartSwitch(const std::string& id, bool launchAfter)
     switchThread = std::thread([id, urls, folder, helper, launchAfter] {
         auto result = new SwitchResult{id, {}, {}, launchAfter};
         try { SwitchGame(id, urls, folder, helper, result->warning); }
+        catch (const SwitchNeeds& needs) { result->need = needs.need; result->error = needs.what(); }
         catch (const std::exception& error) { result->error = error.what(); }
         if (!PostMessageW(window, SwitchedMessage, 0, reinterpret_cast<LPARAM>(result))) delete result;
     });
@@ -2160,9 +2322,29 @@ void PollSwitchProgress()
     }
     else
     {
-        percent = 100;
-        detail = Lang::T(L"Windows がインストールしています。数分かかることがあります…", L"Windows is installing. This can take a few minutes…");
+        // the step the script is at, written beside it (SwitchScript.h Set-SwitchStep)
+        std::ifstream in(privateDirectory / "cache" / "game-switch" / "switch-progress.txt");
+        std::string step;
+        std::getline(in, step);
+        if (!step.empty()) switchStep = step;
+        if (switchStep.rfind("install ", 0) == 0) switchInstallPercent = std::clamp(std::atoi(switchStep.c_str() + 8), 0, 100);
+        percent = switchInstallPercent < 0 ? 0 : switchInstallPercent;
+        detail = switchStep == "prepare" ? Lang::T(L"ワールドと設定を確認しています…", L"Checking worlds and settings…")
+                 : switchStep == "finish" ? Lang::T(L"起動の準備をしています…", L"Getting ready to launch…")
+                 : Lang::T(L"Windows がインストールしています…", L"Windows is installing…");
     }
+    const int phaseNow = std::min(2, static_cast<int>(switchPhase.load())) + (switchStep == "finish" ? 1 : 0);
+    if (phaseNow != switchSeenPhase && phaseNow >= 0 && phaseNow < 4)
+    {
+        const ULONGLONG now = GetTickCount64();
+        for (int i = std::max(0, switchSeenPhase); i < phaseNow; i++) if (!switchPhaseEndTick[i]) switchPhaseEndTick[i] = now;
+        if (!switchPhaseTick[phaseNow]) switchPhaseTick[phaseNow] = now;
+        switchSeenPhase = phaseNow;
+    }
+    const RECT steps = SwitchStepsArea();
+    InvalidateRect(window, &steps, FALSE);   // the elapsed time moves every second
+    if (InstallBar::Working(std::clamp(switchSeenPhase, 0, 3), percent)) SetTimer(window, WorkingTimer, 30, nullptr);
+    else KillTimer(window, WorkingTimer);
     const std::wstring text = Lang::T(L"Minecraft を ", L"Changing Minecraft to ") + Wide(switchingId) + Lang::T(L" に変更中  ", L"  ") + std::to_wstring(percent) + L"%\r\n" + detail +
                               Lang::T(L"\r\nこのウィンドウは閉じないでください。", L"\r\nDo not close this window.");
     if (percent == progressPercent && text == progressText) return;
@@ -2194,19 +2376,166 @@ void CheckForUpdates()
     });
 }
 
+// Is the DLL package Launch would use already saved? Stable: <packages>/<id>/<revision>; a channel's build
+// (test/early, from the account's list): its own folder (Channels.h PackageFolder).
+bool ClientPackageCached()
+{
+    if (!selected.available || privateDirectory.empty()) return true;
+    const auto cache = privateDirectory / "packages" / selected.target.id;
+    std::error_code ec;
+    // A test/early build is found from the account's list; until that list is in, do not call it missing
+    // (the banner flashed "Update" for a moment at every start, user 2026-12-19).
+    if (wantedChannel != Channel::Stable && !accountStatus) return true;
+    if (wantedChannel != Channel::Stable && accountStatus)
+    {
+        try
+        {
+            const Json& doc = wantedChannel == Channel::Early ? accountStatus->early : accountStatus->test;
+            if (!doc.is_null())
+                for (const auto& release : ParseCatalog(doc, SignedFileUrl).releases)
+                    if (release.available && release.target.id == selected.target.id)
+                        return fs::exists(cache / PackageFolder(wantedChannel, release), ec);
+        }
+        catch (const std::exception&) {}
+    }
+    return fs::exists(cache / std::to_string(selected.revision), ec);
+}
+
+// Home's banner and Launch follow the offer: while an update is offered or running, Launch cannot be pressed.
+void UpdateLaunchGate()
+{
+    if (!window) return;
+    if (LauncherTakesBar(launcherFound != 0, offerRunning, offer))
+    {
+        offer = Offer::Launcher;   // put in place when the user presses Update (bar on Home)
+        offerDone = false;
+        offerDetail = Lang::T(L"ランチャー build ", L"Launcher build ") + std::to_wstring(launcherFound);
+    }
+    if (state == State::Idle && !offerRunning && offer != Offer::Launcher && !signatureStopped)
+    {
+        ClientOffer client{offer == Offer::Client, offerDone, offer == Offer::Client ? offerDetail : std::wstring{}};
+        GateClientOffer(client, !ClientPackageCached(),
+                        L"OriginX " + Wide(ChannelName(wantedChannel)) + L" (" + Wide(selected.target.id) + L")");
+        offer = client.offered ? Offer::Client : Offer::None;
+        offerDone = client.done;
+        if (client.offered) offerDetail = client.detail;
+    }
+    const bool waiting = offer != Offer::None && !offerDone;
+    const HWND launch = GetDlgItem(window, Apply);
+    if (!launch) return;
+    if (waiting)
+    {
+        EnableWindow(launch, FALSE);
+        SetWindowTextW(launch, offerRunning ? Lang::T(L"更新中…", L"Updating…") : Lang::T(L"更新が必要です", L"Update required"));
+    }
+    else if (launchAfterCheck)
+    {
+        EnableWindow(launch, FALSE);
+        SetWindowTextW(launch, L"Working\u2026");
+    }
+    else if (state == State::Idle || state == State::Checking)   // pressed during the check: it starts once the check is done
+    {
+        EnableWindow(launch, selected.available);
+        SetWindowTextW(launch, L"Launch");
+    }
+}
+
+// The launcher's list and the account's (which names the test launcher), as parts of the running updateCheck.
+void AskForLauncher()
+{
+    if (!selfUpdateThread.joinable() && readyLauncher.empty())
+    {
+        if (!launcherExe.empty() && !signatureStopped) updateCheck.Start(UpdateCheck::Launcher);
+        CheckLauncherUpdate();
+    }
+    if (!storedAccount.token.empty() && !accountBusy)
+    {
+        updateCheck.Start(UpdateCheck::Account);
+        StartAccount(false);
+    }
+}
+
+// Everything that can be newer, asked at once: the public list, the account's test/early list and the launcher's
+// list. At start, with Settings > Check for updates and with the bar's Retry. (Author, 2026-12-22: the button used
+// to ask only the public list, so a test build made after the launcher opened was not found.)
+void CheckEverything()
+{
+    if (state != State::Idle || offerRunning) return;
+    updateCheck.Begin(GetTickCount64());
+    updateCheck.Start(UpdateCheck::List);
+    AskForLauncher();
+    CheckForUpdates();
+}
+
+void UpdateAnswer(UpdateCheck::Part part, bool ok)
+{
+    const auto now = GetTickCount64();
+    if (!updateCheck.Done(part, ok, now)) return;
+    const char* names[] = {"public list", "account list", "launcher list"};
+    LauncherUpdateDiagnostic(std::string("Update check: ") + names[part] + (ok ? " ok at +" : " failed at +") +
+                             std::to_string(now - updateCheck.BegunAt()) + " ms");
+}
+
+// The found launcher could not be downloaded or put in place: Launch is free again, and a new check may find it again.
+void ForgetFoundLauncher()
+{
+    launcherFound = 0;
+    if (offer != Offer::Launcher) return;
+    offer = Offer::None;
+    if (offerRunning) EndProgress();
+    offerRunning = offerDone = false;
+}
+
+void InstallReadyLauncher()
+{
+    EndProgress();
+    ApplyLauncherUpdate();   // closes this window when the new one is up
+    ForgetFoundLauncher();
+    UpdateLaunchGate();
+    Refresh();
+}
+
+void FetchAndApply();
+// The banner's Update button.
+void StartOfferedUpdate()
+{
+    if (offerRunning || offerDone) return;
+    if (offer == Offer::Launcher && (state == State::Idle || state == State::Checking))
+    {
+        offerRunning = true;
+        progressPercent = 0;
+        UpdateLaunchGate();
+        Refresh();
+        // Not downloaded yet, or the list is still being read: installed when that is done (LauncherUpdateMessage / UpdatedMessage).
+        if (!readyLauncher.empty() && state == State::Idle) InstallReadyLauncher();
+        return;
+    }
+    if (state != State::Idle) return;
+    if (offer != Offer::Client) return;
+    offerRunning = true;
+    prefetchOnly = true;
+    try { FetchAndApply(); }
+    catch (...) { offerRunning = false; prefetchOnly = false; UpdateLaunchGate(); throw; }
+    UpdateLaunchGate();
+    Refresh();
+}
+
 void FetchAndApply()
 {
     if (!selected.available) throw std::runtime_error(selected.reason);
     Save();
     Busy(State::Fetching);
-    Status(Lang::T(L"選択した版のDLLを取得・検査しています…\r\n保存済みの同じ版は再ダウンロードしません。", L"Fetching and checking the DLL for the chosen version…\r\nA saved copy of the same version is not downloaded again."));
+    Status(Lang::T(L"DLL を準備しています…", L"Preparing the DLL…"));
     const auto release = selected;
     const Channel wanted = wantedChannel;
     const StoredAccount account = LoadAccount(privateDirectory);
     const std::string token = account.token;
     const long long verifiedAt = account.verifiedAt;
     const unsigned epoch = accountEpoch.Now();
-    preparation = std::thread([release, wanted, token, verifiedAt, epoch] {
+    // launcher 61: the status read when the launcher opened is used if it is under 5 minutes old (one less request)
+    std::optional<AccountStatus> fresh;
+    if (accountStatus && accountStatusAt && GetTickCount64() - accountStatusAt < 300000) fresh = accountStatus;   // launcher 62: 5 minutes
+    preparation = std::thread([release, wanted, token, verifiedAt, epoch, fresh] {
         auto result = new PackageResult;
         result->epoch = epoch;
         try {
@@ -2218,7 +2547,8 @@ void FetchAndApply()
             std::string error;
             if (!token.empty())
             {
-                try { status = FetchStatus(token); known = &status; result->status = status; }
+                if (fresh) { status = *fresh; known = &status; result->status = status; }
+                else try { status = FetchStatus(token); known = &status; result->status = status; }
                 catch (const std::exception& e) { error = e.what(); }
             }
             const std::string refused = MemberGate(!token.empty(), known, error, verifiedAt, static_cast<long long>(std::time(nullptr)));
@@ -2233,7 +2563,7 @@ void FetchAndApply()
                 {
                     try
                     {
-                        result->root = AcquirePackage(privateDirectory / "packages", *plan.release, Sha256File, DownloadUnlessStopped,
+                        result->root = AcquirePackage(privateDirectory / "packages", *plan.release, CachedSha256File, DownloadUnlessStopped,
                                                       PackageFolder(plan.channel, *plan.release));
                         result->local = false;
                         result->channel = plan.channel;
@@ -2255,7 +2585,7 @@ void FetchAndApply()
                         candidate.revision == release.revision && candidate.target.loader == release.target.loader) local = true;
                 result->local = local;
                 if (!local)
-                    result->root = AcquirePackage(privateDirectory / "packages", release, Sha256File, DownloadUnlessStopped);
+                    result->root = AcquirePackage(privateDirectory / "packages", release, CachedSha256File, DownloadUnlessStopped);
                 else
                 {
                     // Bundled files: taken as they are in the MyClient folder (a DLL rebuilt and copied in by hand
@@ -2270,7 +2600,7 @@ void FetchAndApply()
                     };
                     std::string folder;
                     const Release onDisk = LocalRelease(release, bundled, Sha256File, folder);
-                    result->root = AcquirePackage(privateDirectory / "packages", onDisk, Sha256File,
+                    result->root = AcquirePackage(privateDirectory / "packages", onDisk, CachedSha256File,
                         [onDisk, bundled](const std::string& url, const fs::path& destination, uint64_t) {
                             for (const auto& file : onDisk.files.items())
                                 if (file.value().at("url") == url) { fs::copy_file(bundled(file.key()), destination); return; }
@@ -2288,14 +2618,22 @@ void FetchAndApply()
 void ShowPage()
 {
     const int settings[] = {Game, PickGame, AutoDetect, ImportGame, CheckUpdates, Guide};
+    // Shown together and painted once: one by one, each control painted on its own before the window caught up.
+    SendMessageW(window, WM_SETREDRAW, FALSE, 0);
     for (int id : settings) ShowWindow(GetDlgItem(window, id), !scrolling && page == 1 && settingsTab == 0 ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(window, Apply), !scrolling && page == 0 ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(window, HomeSettings), !scrolling && page == 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(window, Apply), SW_HIDE);   // 2026-12-05: Home draws Launch itself; the button keeps its state
+    ShowWindow(GetDlgItem(window, HomeSettings), SW_HIDE);
+    SendMessageW(window, WM_SETREDRAW, TRUE, 0);
     SyncVersionCards();
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     Refresh();
 }
 
 constexpr UINT_PTR SlideTimer = 2;
+constexpr UINT_PTR CloseAfterSwitchTimer = 3;
+// Closed while the game was starting (author 2026-12-15: closing then left the game without OriginX): the window
+// hides and the launcher finishes injecting and starting the HUD, then closes. The timer stops a stuck start.
+constexpr UINT_PTR CloseAfterLaunchTimer = 4;
 constexpr double SlideMs = 320.0;
 
 // Slide between Home (0) and Settings (1). Settings is below Home: Home moves up out of view.
@@ -2347,15 +2685,15 @@ void BuildUi()
     editable.push_back(Control(L"COMBOBOX", L"", 0, 0, 10, 200, Version, CBS_DROPDOWNLIST | WS_VSCROLL));
     ShowWindow(GetDlgItem(window, Version), SW_HIDE);
     // Home: the launch and settings buttons in the middle of the window.
-    editable.push_back(Control(L"BUTTON", L"Launch", 452, 318, 260, 62, Apply, WS_TABSTOP | BS_OWNERDRAW));
-    Control(L"BUTTON", L"Settings", 452, 456, 260, 50, HomeSettings, WS_TABSTOP | BS_OWNERDRAW);   // (under Launch: the version at 384, the normal-launch line at 422)
+    editable.push_back(Control(L"BUTTON", L"Launch", 436, 572, 380, 90, Apply, WS_TABSTOP | BS_OWNERDRAW));   // v2: overlapping the bottom of the screenshot area
+    Control(L"BUTTON", L"Settings", 0, 0, 10, 10, HomeSettings, WS_TABSTOP | BS_OWNERDRAW, false, false);   // kept for its id; the gear in the top bar replaced it
     // Settings page.
-    editable.push_back(Control(L"EDIT", L"", 328, 116, 516, 42, Game, WS_BORDER | ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP));
-    editable.push_back(Control(L"BUTTON", Lang::T(L"自動検出", L"Auto-detect"), 856, 116, 126, 42, AutoDetect, WS_TABSTOP | BS_OWNERDRAW));
-    editable.push_back(Control(L"BUTTON", Lang::T(L"選択…", L"Select…"), 990, 116, 126, 42, PickGame, WS_TABSTOP | BS_OWNERDRAW));
-    editable.push_back(Control(L"BUTTON", Lang::T(L"フォルダーを追加…", L"Add folder…"), 896, 210, 220, 42, ImportGame, WS_TABSTOP | BS_OWNERDRAW));
-    editable.push_back(Control(L"BUTTON", Lang::T(L"更新を確認", L"Check for updates"), 896, 318, 220, 42, CheckUpdates, WS_TABSTOP | BS_OWNERDRAW));
-    editable.push_back(Control(L"BUTTON", Lang::T(L"使い方・必要な部品", L"Guide & required components"), 896, 426, 220, 42, Guide, WS_TABSTOP | BS_OWNERDRAW));
+    editable.push_back(Control(L"EDIT", L"", 328 + kTabDx, 116 + kTabDy, 516, 42, Game, WS_BORDER | ES_AUTOHSCROLL | ES_READONLY | WS_TABSTOP));
+    editable.push_back(Control(L"BUTTON", Lang::T(L"自動検出", L"Auto-detect"), 856 + kTabDx, 116 + kTabDy, 126, 42, AutoDetect, WS_TABSTOP | BS_OWNERDRAW));
+    editable.push_back(Control(L"BUTTON", Lang::T(L"選択…", L"Select…"), 990 + kTabDx, 116 + kTabDy, 126, 42, PickGame, WS_TABSTOP | BS_OWNERDRAW));
+    editable.push_back(Control(L"BUTTON", Lang::T(L"フォルダーを追加…", L"Add folder…"), 896 + kTabDx, 210 + kTabDy, 220, 42, ImportGame, WS_TABSTOP | BS_OWNERDRAW));
+    editable.push_back(Control(L"BUTTON", Lang::T(L"更新を確認", L"Check for updates"), 896 + kTabDx, 318 + kTabDy, 220, 42, CheckUpdates, WS_TABSTOP | BS_OWNERDRAW));
+    editable.push_back(Control(L"BUTTON", Lang::T(L"使い方・必要な部品", L"Guide & required components"), 896 + kTabDx, 426 + kTabDy, 220, 42, Guide, WS_TABSTOP | BS_OWNERDRAW));
     ShowPage();
     // Downloaded on its own (no folder around it), the launcher has no bundled list: the list comes from the
     // update check right below, and everything it names is downloaded.
@@ -2398,6 +2736,7 @@ void BuildUi()
             if (config.contains("xboxSeen") && config.at("xboxSeen").is_string()) xboxSeen = config.at("xboxSeen").get<std::string>();
             if (config.contains("channel") && config.at("channel").is_string()) wantedChannel = ParseChannel(config.at("channel").get<std::string>());
             if (config.contains("syncNormal") && config.at("syncNormal").is_boolean()) syncNormal = config.at("syncNormal").get<bool>();
+            if (config.contains("folderSwitchConsent") && config.at("folderSwitchConsent").is_boolean()) folderSwitchConsent = config.at("folderSwitchConsent").get<bool>();
             if (config.contains("skippedLauncherBuild") && config.at("skippedLauncherBuild").is_number_unsigned())
                 skippedLauncherBuild = config.at("skippedLauncherBuild").get<uint64_t>();
             for (const char* mark : {"minSigningKey", "minTestSigningKey"})
@@ -2425,27 +2764,25 @@ void BuildUi()
     FetchVersionDb();
     QueryNormalVersion();
     LoadSavedRemoteStop();
-    CheckLauncherUpdate();
     if (!SetTimer(window, 1, 500, nullptr)) throw std::runtime_error(Lang::T("接続確認タイマーを開始できません。", "Cannot start the connection check timer."));
     PostMessageW(window, CheckMessage, 0, 0);
     // The saved Discord login: the name and icon are drawn at once, the roles are asked in the background.
     storedAccount = LoadAccount(privateDirectory);
-    ReloadAvatar();
-    StartAccount(false);
+    ReloadAvatar();   // CheckMessage asks the site
     if (afterUpdateFrom) TakeOverFromUpdater();
 }
 
 
 // ----------------------------- Reskinned window painting -----------------------------
 RECT MR(int x, int y, int w, int h) { return RECT{Sc(x), Sc(y), Sc(x + w), Sc(y + h)}; }
-// Settings: tabs and Return on the left panel, the log file link on the Logs tab.
-RECT TabRect(int i) { return MR(44, 120 + i * 64, 220, 54); }
-RECT ReturnRect() { return MR(44, 650, 220, 56); }
-RECT LogFileLink() { return MR(960, 48, 156, 30); }
-// Home: links in the corners.
-RECT HomeVersionsLink() { return MR(904, 28, 104, 30); }
-RECT HomeLogsLink() { return MR(1020, 28, 104, 30); }
-RECT VersionCardRect(int i) { return MR(328, 136 + i * 154, 788, 140); }
+// Top bar (2026-11 redesign, user-approved mock): Home / News / Versions / Logs tabs, the gear for Settings,
+// the account and the release channel on the right. Drawn on both screens.
+// Launcher v2 (user-approved mock, 2026-11-26, OderSo-like): the window draws its own frame. The top bar holds the
+// logo, the name and build, the account, the channel and minimise / close; the pages are an icon rail on the left.
+RECT MinimiseRect() { return MR(1060, 16, 43, 34); }
+RECT CloseRect() { return MR(1103, 16, 43, 34); }
+constexpr int kTitleBarHeight = 64;
+RECT LogFileLink() { return MR(960, 600, 156, 30); }   // authored in the old tab place (shifted by kTabDx / kTabDy)
 
 std::vector<VersionRow> CurrentVersionRows()
 {
@@ -2490,11 +2827,11 @@ void SyncVersionCards()
     {
         HWND& control = versionCardControls[slot];
         const size_t index = static_cast<size_t>(slot);
-        const bool visible = !scrolling && page == 1 && settingsTab == 1 && index < versionFamilies.size();
+        const bool visible = false;   // 2026-12-05: Versions draws its own list (DrawVersions); the families still feed it
         if (!visible) { if (control) ShowWindow(control, SW_HIDE); continue; }
         if (!control)
         {
-            control = Control(L"COMBOBOX", L"", 700, 174 + slot * 154, 392, 270,
+            control = Control(L"COMBOBOX", L"", 700 + kTabDx, 174 + kTabDy + slot * 154, 392, 270,
                               VersionCardControl + slot, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
                               false, false); // Keep native white chrome hidden until custom painting and selection are ready.
             if (!control) throw std::runtime_error(Lang::T("バージョン選択欄を作成できません。", "Cannot create the version selector."));
@@ -2551,6 +2888,7 @@ void Txt(HDC dc, const std::wstring& text, RECT r, HFONT f, COLORREF colour,
 }
 
 // A Yes/No question in the launcher's own colours (user, 2026-11-19: the white MessageBox looked out of place).
+// With `no` empty it is a notice with one button.
 // Modal like MessageBoxW: the owner is disabled while it is open. Enter = yes, Esc or closing = no.
 struct ConfirmState { std::wstring title, body, yes, no; int hot = -1; bool done = false, answer = false; };
 RECT ConfirmButton(const RECT& client, int index)
@@ -2583,7 +2921,7 @@ LRESULT CALLBACK ConfirmProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         Txt(dc, state->body, RECT{pad, Sc(64), client.right - pad, client.bottom - Sc(84)}, font, RGB(196, 208, 228),
             DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < (state->no.empty() ? 1 : 2); ++i)
         {
             const RECT b = ConfirmButton(client, i);
             const bool hot = state->hot == i;
@@ -2602,7 +2940,7 @@ LRESULT CALLBACK ConfirmProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         RECT client; GetClientRect(window, &client);
         const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         int hot = -1;
-        for (int i = 0; i < 2; ++i) { const RECT b = ConfirmButton(client, i); if (PtInRect(&b, pt)) hot = i; }
+        for (int i = 0; i < (state->no.empty() ? 1 : 2); ++i) { const RECT b = ConfirmButton(client, i); if (PtInRect(&b, pt)) hot = i; }
         if (hot != state->hot) { state->hot = hot; InvalidateRect(window, nullptr, FALSE); }
         TRACKMOUSEEVENT track{sizeof track, TME_LEAVE, window, 0}; TrackMouseEvent(&track);
         SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(hot >= 0 ? 32649 : 32512)));
@@ -2615,7 +2953,7 @@ LRESULT CALLBACK ConfirmProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     {
         RECT client; GetClientRect(window, &client);
         const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < (state->no.empty() ? 1 : 2); ++i)
         {
             const RECT b = ConfirmButton(client, i);
             if (PtInRect(&b, pt)) { state->answer = i == 0; state->done = true; DestroyWindow(window); return 0; }
@@ -2646,7 +2984,7 @@ bool ConfirmDialog(HWND owner, const std::wstring& title, const std::wstring& bo
     RECT o{}; GetWindowRect(owner, &o);
     HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME, L"OriginXConfirm", title.c_str(), WS_POPUP,
         o.left + (o.right - o.left - w) / 2, o.top + (o.bottom - o.top - h) / 2, w, h, owner, nullptr, instance, &state);
-    if (!window) return MessageBoxW(owner, body.c_str(), title.c_str(), MB_YESNO | MB_ICONQUESTION) == IDYES;
+    if (!window) return MessageBoxW(owner, body.c_str(), title.c_str(), no.empty() ? MB_OK | MB_ICONWARNING : MB_YESNO | MB_ICONQUESTION) == IDYES;
     EnableWindow(owner, FALSE);
     ShowWindow(window, SW_SHOW); SetForegroundWindow(window); SetFocus(window);
     MSG message{};
@@ -2791,46 +3129,6 @@ std::wstring SecondLine(const std::wstring& text)
     return text.substr(a + 2, b == std::wstring::npos ? std::wstring::npos : b - a - 2);
 }
 
-// ----------------------------- Home: one full-window scene -----------------------------
-COLORREF Mix(COLORREF a, COLORREF b, double t)
-{
-    t = std::clamp(t, 0.0, 1.0);
-    const auto c = [t](int x, int y) { return static_cast<BYTE>(x + (y - x) * t + 0.5); };
-    return RGB(c(GetRValue(a), GetRValue(b)), c(GetGValue(a), GetGValue(b)), c(GetBValue(a), GetBValue(b)));
-}
-
-// Night sky brightening towards the horizon, so the buttons can paint their corners with the same colour.
-COLORREF HomeSky(int y, int height)
-{
-    const double t = height > 0 ? static_cast<double>(y) / height : 0.0;
-    // Black at the top, very dark blue, a bright blue glow on the horizon, black below.
-    constexpr COLORREF top = RGB(3, 4, 8), navy = RGB(9, 20, 48), glow = RGB(32, 92, 200), low = RGB(4, 6, 12);
-    if (t < 0.52) return Mix(top, navy, t / 0.52);
-    if (t < 0.70) return Mix(navy, glow, (t - 0.52) / 0.18);
-    return Mix(glow, low, (t - 0.70) / 0.30);
-}
-
-// A ridge of hills across the bottom: a few sine waves, filled down to the window edge.
-void DrawHills(HDC dc, int width, int height, double base, double amplitude, double phase, COLORREF colour)
-{
-    std::vector<POINT> points;
-    const int step = std::max(4, width / 120);
-    for (int x = 0; x <= width + step; x += step)
-    {
-        const double u = static_cast<double>(x) / std::max(1, width);
-        const double wave = std::sin(u * 7.1 + phase) * 0.55 + std::sin(u * 15.3 + phase * 2.3) * 0.3 + std::sin(u * 31.0 + phase) * 0.15;
-        points.push_back({x, static_cast<LONG>(height * (base - amplitude * wave))});
-    }
-    points.push_back({width + step, height});
-    points.push_back({0, height});
-    HBRUSH brush = CreateSolidBrush(colour);
-    HGDIOBJ ob = SelectObject(dc, brush), op = SelectObject(dc, GetStockObject(NULL_PEN));
-    Polygon(dc, points.data(), static_cast<int>(points.size()));
-    SelectObject(dc, op);
-    SelectObject(dc, ob);
-    DeleteObject(brush);
-}
-
 std::wstring Greeting()
 {
     SYSTEMTIME t;
@@ -2842,26 +3140,36 @@ std::wstring Greeting()
 
 // ---- Home: the Discord account and the release channel (bottom left), the version under Launch ----
 // (docs/superpowers/specs/2026-11-09-release-channels-design.md)
-struct LoginResult { std::string error, token; std::optional<AccountStatus> status; bool interactive = true; unsigned epoch = 0; };
+struct LoginResult { std::string error, token; std::optional<AccountStatus> status; bool interactive = true; unsigned epoch = 0; bool newAvatar = false; };
 std::thread accountThread;
 std::atomic<bool> loginCancel{false};
-bool accountBusy = false, channelMenuOpen = false;
+bool channelMenuOpen = false;
+std::thread avatarThread;
 HBITMAP avatarBitmap = nullptr;
 
-RECT HomeVersionUnderLaunch() { return MR(452, 384, 260, 36); }
-RECT HomeNormalLine() { return MR(452, 422, 460, 26); }
-RECT HomeAvatarRect() { return MR(28, 684, 34, 34); }
-RECT HomeLoginButton() { return MR(28, 684, 190, 34); }
-RECT HomeNameRect() { return MR(70, 684, 150, 34); }
-RECT HomeChannelButton() { return MR(228, 684, 132, 34); }
-RECT HomeChannelMenuRow(int i, int count) { return MR(228, 684 - 6 - (count - i) * 36, 230, 34); }
+RECT HomeNormalLine() { return MR(282, 500, 600, 24); }   // under Home's buttons, centred
+RECT HomeAccountPill() { return MR(22, 686, 236, 48); }   // bottom left (author, 2026-12-05)
+RECT HomeAvatarRect() { return MR(28, 692, 36, 36); }
+RECT HomeLoginButton() { return MR(22, 686, 236, 48); }
+RECT HomeNameRect() { return MR(74, 688, 176, 44); }
+RECT HomeChannelButton() { return MR(950, 23, 74, 22); }   // the chip in the version pill
+// The channel menu (user, 2026-11-24 mock): one panel under the button, a small heading, then a row per channel.
+constexpr int kMenuRow = 42, kMenuHead = 26;
+RECT HomeChannelMenuPanel(int count) { return MR(752, 60, 300, kMenuHead + count * kMenuRow + 12); }
+RECT HomeChannelMenuRow(int i, int count)
+{
+    const RECT panel = HomeChannelMenuPanel(count);
+    return RECT{panel.left + Sc(10), panel.top + Sc(kMenuHead + 2 + i * kMenuRow), panel.right - Sc(10), panel.top + Sc(kMenuHead + 2 + i * kMenuRow + kMenuRow - 4)};
+}
+// Settings > General, left of the language switch (moved out of the channel menu, user 2026-11-24).
+RECT LogoutRect() { return MR(800, 48, 124, 32); }
 
 bool LoggedIn() { return !storedAccount.token.empty() && !accountExpired; }
 
 void ReloadAvatar()
 {
     if (avatarBitmap) { DeleteObject(avatarBitmap); avatarBitmap = nullptr; }
-    if (!storedAccount.token.empty()) avatarBitmap = LoadAvatarBitmap(AvatarFile(privateDirectory), Sc(34));
+    if (!storedAccount.token.empty()) avatarBitmap = LoadAvatarBitmap(AvatarFile(privateDirectory), HomeAvatarRect().right - HomeAvatarRect().left);
 }
 
 // The browser login (interactive) or a refresh of the roles with the saved key, on a thread: both end in LoginMessage.
@@ -2887,11 +3195,24 @@ void StartAccount(bool interactive)
             const fs::path icon = AvatarFile(privateDirectory);
             std::error_code ignored;
             if (status.avatarUrl.empty()) fs::remove(icon, ignored);
-            else if (status.avatarUrl != LoadAccount(privateDirectory).avatarUrl || !fs::exists(icon, ignored)) FetchAvatar(status.avatarUrl, icon);
+            else if (status.avatarUrl != LoadAccount(privateDirectory).avatarUrl || !fs::exists(icon, ignored))
+            {
+                fs::remove(icon, ignored);
+                result->newAvatar = true;   // fetched after this answer is in: the updates do not wait for a picture
+            }
             result->status = status;
         }
         catch (const std::exception& error) { result->error = error.what(); }
         if (!PostMessageW(window, LoginMessage, 0, reinterpret_cast<LPARAM>(result))) delete result;
+    });
+}
+
+void StartAvatar(const std::string& url, unsigned epoch)
+{
+    if (avatarThread.joinable()) return;   // one is coming
+    avatarThread = std::thread([url, epoch] {
+        FetchAvatar(url, AvatarFile(privateDirectory));
+        PostMessageW(window, AvatarMessage, epoch, 0);
     });
 }
 
@@ -2911,16 +3232,71 @@ void Logout()
     Refresh();
 }
 
-struct MenuEntry { std::wstring label; bool logout; Channel channel; bool current; };
+struct MenuEntry { std::wstring label, who; Channel channel; bool current; };
 std::vector<MenuEntry> ChannelMenu()
 {
     std::vector<MenuEntry> entries;
     const auto allowed = accountStatus ? AllowedChannels(*accountStatus) : std::vector<Channel>{Channel::Stable};
     for (Channel channel : allowed)
-        entries.push_back({Wide(ChannelName(channel)) + (channel == Channel::Early ? Lang::T(L"（creator・partner）", L" (creator / partner)") : channel == Channel::Test ? L"（moderator）" : L""),
-                           false, channel, channel == wantedChannel});
-    entries.push_back({Lang::T(L"ログアウト", L"Log out"), true, Channel::Stable, false});
+        entries.push_back({Wide(ChannelName(channel)),
+                           channel == Channel::Early ? std::wstring(L"creator・partner・developer・moderator")
+                           : channel == Channel::Test ? Lang::T(L"moderator（開発中の確認）", L"moderator (work in progress)")
+                                                      : Lang::T(L"みんな（一般向け）", L"Everyone (public)"),
+                           channel, channel == wantedChannel});
     return entries;
+}
+
+// A rounded rectangle with smooth (anti-aliased) edges: coverage from the distance to the rounded outline,
+// drawn through a premultiplied 32-bit bitmap. `shadow` > 0 adds a soft dark halo of that many pixels.
+void SmoothBox(HDC dc, RECT r, int radius, COLORREF fill, COLORREF edge, bool border, int shadow)
+{
+    const int pad = shadow, w = r.right - r.left + pad * 2, h = r.bottom - r.top + pad * 2;
+    if (w <= 0 || h <= 0) return;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits) { if (bitmap) DeleteObject(bitmap); Box(dc, r, radius, fill, edge, border); return; }
+    auto* px = static_cast<uint32_t*>(bits);
+    const double rad = (std::min)(double(radius), (std::min)(r.right - r.left, r.bottom - r.top) / 2.0);
+    const double cx0 = pad + rad, cy0 = pad + rad, cx1 = pad + (r.right - r.left) - rad, cy1 = pad + (r.bottom - r.top) - rad;
+    auto distance = [&](double x, double y) {   // < 0 inside the rounded rectangle
+        const double dx = (std::max)({cx0 - x, 0.0, x - cx1}), dy = (std::max)({cy0 - y, 0.0, y - cy1});
+        const double outside = std::sqrt(dx * dx + dy * dy);
+        if (outside > 0) return outside - rad;
+        return -(std::min)({x - (cx0 - rad), (cx1 + rad) - x, y - (cy0 - rad), (cy1 + rad) - y});
+    };
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            const double d = distance(x + 0.5, y + 0.5);
+            double a = std::clamp(0.5 - d, 0.0, 1.0);
+            double cr = GetRValue(fill), cg = GetGValue(fill), cb = GetBValue(fill);
+            if (border)
+            {
+                const double e = std::clamp(1.5 + d, 0.0, 1.0) * a;   // the outer pixel ring
+                cr += (GetRValue(edge) - cr) * e; cg += (GetGValue(edge) - cg) * e; cb += (GetBValue(edge) - cb) * e;
+            }
+            double sa = 0;
+            if (shadow > 0 && d > -0.5) { const double t = std::clamp(1.0 - (d + 2.0) / shadow, 0.0, 1.0); sa = 0.45 * t * t; }
+            const double out = a + sa * (1 - a);
+            const double k = out > 0 ? a / out : 0;
+            const uint8_t A = static_cast<uint8_t>(out * 255 + 0.5);
+            const auto ch = [&](double c) { return static_cast<uint32_t>(c * k * out + 0.5); };
+            px[y * w + x] = (uint32_t(A) << 24) | (ch(cr) << 16) | (ch(cg) << 8) | ch(cb);
+        }
+    HDC source = CreateCompatibleDC(dc);
+    HGDIOBJ previous = SelectObject(source, bitmap);
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    AlphaBlend(dc, r.left - pad, r.top - pad, w, h, source, 0, 0, w, h, blend);
+    SelectObject(source, previous);
+    DeleteDC(source);
+    DeleteObject(bitmap);
 }
 
 void DrawAvatar(HDC dc, RECT r)
@@ -2930,8 +3306,11 @@ void DrawAvatar(HDC dc, RECT r)
     {
         HDC source = CreateCompatibleDC(dc);
         HGDIOBJ previous = SelectObject(source, avatarBitmap);
+        // made at this size by ReloadAvatar; the bitmap's own size is the source so it is never cut
+        BITMAP info{};
+        GetObjectW(avatarBitmap, sizeof info, &info);
         BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        AlphaBlend(dc, r.left, r.top, size, size, source, 0, 0, size, size, blend);
+        AlphaBlend(dc, r.left, r.top, size, size, source, 0, 0, info.bmWidth, info.bmHeight, blend);
         SelectObject(source, previous);
         DeleteDC(source);
         return;
@@ -2950,55 +3329,6 @@ void ChannelColours(Channel channel, COLORREF& fill, COLORREF& edge, COLORREF& t
     else { fill = RGB(15, 42, 87); edge = RGB(29, 77, 156); text = RGB(214, 228, 255); }
 }
 
-void DrawAccountArea(HDC dc)
-{
-    if (!LoggedIn())
-    {
-        const RECT button = HomeLoginButton();
-        Box(dc, button, 17, RGB(15, 42, 87), RGB(29, 77, 156));
-        Txt(dc, accountBusy ? Lang::T(L"ブラウザーで確認しています…", L"Waiting for the browser…") : (accountExpired ? Lang::T(L"Discord でログインし直す", L"Log in with Discord again") : Lang::T(L"Discord でログイン", L"Log in with Discord")), button, smallFont,
-            RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        return;
-    }
-    DrawAvatar(dc, HomeAvatarRect());
-    Txt(dc, storedAccount.name.empty() ? std::wstring(L"Discord") : Wide(storedAccount.name), HomeNameRect(), smallFont, ColText,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    COLORREF fill, edge, text;
-    ChannelColours(wantedChannel, fill, edge, text);
-    const RECT button = HomeChannelButton();
-    Box(dc, button, 17, fill, edge);
-    Txt(dc, Wide(ChannelName(wantedChannel)) + L" \u25BC", button, smallFont, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    if (!channelMenuOpen) return;
-    const auto entries = ChannelMenu();
-    const int count = static_cast<int>(entries.size());
-    for (int i = 0; i < count; i++)
-    {
-        const RECT row = HomeChannelMenuRow(i, count);
-        Box(dc, row, 10, entries[i].current ? RGB(15, 42, 87) : ColPanel, ColBorder);
-        Txt(dc, (entries[i].current ? L"\u25CF " : L"   ") + entries[i].label, RECT{row.left + Sc(12), row.top, row.right, row.bottom}, smallFont,
-            entries[i].logout ? ColMuted : ColText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    }
-}
-
-// Under Launch: the chosen game version (opens Versions); with the release channel named when it is not stable.
-void DrawVersionUnderLaunch(HDC dc, const std::wstring& id)
-{
-    const RECT area = HomeVersionUnderLaunch();
-    const std::wstring where = !selected.available ? L"waiting for DLL" : installedGames.count(selected.target.id) ? L"on this PC" : L"not on this PC";
-    const std::wstring pillText = wantedChannel == Channel::Stable ? id : id + L" \u00B7 " + Wide(ChannelName(wantedChannel));
-    SIZE pillSize{};
-    HGDIOBJ previous = SelectObject(dc, smallFont);
-    GetTextExtentPoint32W(dc, pillText.c_str(), static_cast<int>(pillText.size()), &pillSize);
-    SelectObject(dc, previous);
-    const int pillWidth = std::max<int>(Sc(96), pillSize.cx + Sc(32)), height = Sc(34);
-    RECT pill{area.left, area.top + (area.bottom - area.top - height) / 2, area.left + pillWidth, area.top + (area.bottom - area.top - height) / 2 + height};
-    COLORREF fill = ColSide, edge = ColBorder, text = ColText;
-    if (wantedChannel == Channel::Test) ChannelColours(wantedChannel, fill, edge, text);
-    Box(dc, pill, 17, fill, edge);
-    Txt(dc, pillText, pill, smallFont, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    Txt(dc, where + L"  \u203A", RECT{pill.right + Sc(12), area.top, area.right, area.bottom}, smallFont, ColMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-}
-
 // The second line under Launch: what Windows starts normally, and a switch to the chosen version when they differ.
 bool NormalSwitchOffered()
 {
@@ -3008,7 +3338,7 @@ bool NormalSwitchOffered()
 
 void DrawNormalLine(HDC dc)
 {
-    const RECT area = HomeNormalLine();
+    RECT area = HomeNormalLine();
     std::wstring label = Lang::T(L"通常起動: ", L"Normal launch: "), value, link;
     if (state == State::Switching && !switchingId.empty())
         value = (normalVersionId.empty() ? std::wstring{} : Wide(normalVersionId) + L" → ") + Wide(switchingId) + Lang::T(L" に切り替え中…", L" switching…");
@@ -3026,38 +3356,548 @@ void DrawNormalLine(HDC dc)
     GetTextExtentPoint32W(dc, value.c_str(), static_cast<int>(value.size()), &valueSize);
     SelectObject(dc, previous);
     const UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
-    Txt(dc, label, area, smallFont, ColMuted, flags);
+    SIZE linkSize{};
+    if (!link.empty())
+    {
+        previous = SelectObject(dc, smallFont);
+        GetTextExtentPoint32W(dc, link.c_str(), static_cast<int>(link.size()), &linkSize);
+        SelectObject(dc, previous);
+    }
+    const int total = labelSize.cx + valueSize.cx + (link.empty() ? 0 : Sc(14) + linkSize.cx);
+    area.left = std::max(area.left, (area.left + area.right - total) / 2);   // centred under Home's buttons
+    Txt(dc, label, area, smallFont, RGB(150, 160, 180), flags);
     RECT valueArea{area.left + labelSize.cx, area.top, area.right, area.bottom};
     Txt(dc, value, valueArea, smallFont, ColText, flags);
     if (!link.empty())
         Txt(dc, link, RECT{valueArea.left + valueSize.cx + Sc(14), area.top, area.right, area.bottom}, smallFont, ColAccentHi, flags);
 }
 
-void DrawHome(HDC dc, int width, int height)
+// The version switch on Home (design 2026-11-26, the user's approved mock): the four steps with the current one lit,
+// each finished step's time, the current step's percent, and the time since the switch began.
+RECT SwitchStepsArea() { return MR(382, 428, 400, 196); }   // in the Settings button's place while switching
+
+std::wstring Elapsed(ULONGLONG from, ULONGLONG to)
 {
-    for (int y = 0; y < height; y += 2)
+    const unsigned long long seconds = to > from ? (to - from) / 1000 : 0;
+    wchar_t text[48];
+    if (seconds >= 60) swprintf(text, 48, Lang::T(L"%llu分%02llu秒", L"%llum %02llus"), seconds / 60, seconds % 60);
+    else swprintf(text, 48, Lang::T(L"%llu秒", L"%llus"), seconds);
+    return text;
+}
+
+RECT SwitchTrackArea()
+{
+    const RECT card = SwitchStepsArea();
+    return RECT{card.left + Sc(18), card.top + Sc(140), card.right - Sc(18), card.top + Sc(146)};
+}
+
+void DrawSwitchSteps(HDC dc)
+{
+    const RECT card = SwitchStepsArea();
+    SmoothBox(dc, card, Sc(14), HomePanelFill, HomePanelEdge, true);
+    const ULONGLONG now = GetTickCount64();
+    const int current = std::clamp(switchSeenPhase, 0, 3);
+    const bool working = InstallBar::Working(current, progressPercent);
+    wchar_t size[48] = L"";
+    if (switchTotal) swprintf(size, 48, L" %.2f GB", switchTotal.load() / 1073741824.0);
+    const std::wstring names[4] = {
+        Lang::T(L"確認", L"Check"),
+        switchFromCache ? std::wstring(Lang::T(L"保存済みの版を使う（ダウンロードなし）", L"Saved copy (no download)")) : std::wstring(Lang::T(L"ダウンロード", L"Download")) + size,
+        Lang::T(L"Windows にインストール", L"Windows installs it"),
+        Lang::T(L"起動の準備", L"Getting ready")};
+    for (int i = 0; i < 4; i++)
     {
-        RECT band{0, y, width, std::min(height, y + 2)};
-        HBRUSH brush = CreateSolidBrush(HomeSky(y, height));
-        FillRect(dc, &band, brush);
+        const int top = card.top + Sc(16) + i * Sc(30);
+        const RECT dot{card.left + Sc(18), top + Sc(3), card.left + Sc(38), top + Sc(23)};
+        const bool done = i < current, lit = i == current;
+        if (done) SmoothBox(dc, dot, Sc(10), ColAccent, ColAccent, false);
+        else SmoothBox(dc, dot, Sc(10), lit ? RGB(22, 34, 64) : HomePanelFill, lit ? ColAccentHi : RGB(55, 62, 75), true);
+        Txt(dc, done ? std::wstring(L"\u2713") : std::to_wstring(i + 1), dot, smallFont, done || lit ? RGB(255, 255, 255) : ColMuted,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        const RECT name{dot.right + Sc(12), top, card.right - Sc(110), top + Sc(26)};
+        Txt(dc, names[i], name, lit ? boldFont : smallFont, lit ? RGB(255, 255, 255) : done ? RGB(154, 161, 174) : ColMuted,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        std::wstring right;
+        if (done && switchPhaseTick[i] && switchPhaseEndTick[i]) right = Lang::T(L"完了 ", L"done ") + Elapsed(switchPhaseTick[i], switchPhaseEndTick[i]);
+        else if (lit && i == 2 && working) right = Lang::T(L"作業中", L"Working");
+        else if (lit && (i == 1 || i == 2) && progressPercent >= 0) right = std::to_wstring(progressPercent) + L"%";
+        if (!right.empty())
+            Txt(dc, right, RECT{card.right - Sc(150), top, card.right - Sc(18), top + Sc(26)}, smallFont, RGB(154, 161, 174),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    const RECT track = SwitchTrackArea();
+    SmoothBox(dc, track, Sc(3), RGB(30, 33, 40), RGB(30, 33, 40), false);
+    if (working)
+    {
+        // a light moving along the bar, brightest in its middle (InstallBar.h)
+        const int width = track.right - track.left;
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        for (int x = 0; x < width; x++)
+        {
+            const double a = InstallBar::GlowAlpha((x + 0.5) / width, now);
+            if (a <= 0.0) continue;
+            const double hi = a * a;   // the middle turns lighter blue
+            auto mix = [&](int base, int accent, int light) {
+                return static_cast<int>(base + (accent - base) * a + (light - accent) * hi * a);
+            };
+            SetDCBrushColor(dc, RGB(mix(30, GetRValue(ColAccent), GetRValue(ColAccentHi)), mix(33, GetGValue(ColAccent), GetGValue(ColAccentHi)),
+                                    mix(40, GetBValue(ColAccent), GetBValue(ColAccentHi))));
+            const RECT column{track.left + x, track.top, track.left + x + 1, track.bottom};
+            FillRect(dc, &column, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        }
+        SelectObject(dc, oldBrush);
+    }
+    if (progressPercent > 0 && (current == 1 || current == 2))
+    {
+        RECT fill = track;
+        fill.right = fill.left + std::max<LONG>(Sc(6), (track.right - track.left) * progressPercent / 100);
+        SmoothBox(dc, fill, Sc(3), ColAccent, ColAccent, false);
+    }
+    Txt(dc, Lang::T(L"経過 ", L"Elapsed ") + Elapsed(switchStartTick, now) + Lang::T(L"  ・  このウィンドウは閉じないでください", L"  ·  Keep this window open"),
+        RECT{card.left + Sc(18), card.top + Sc(154), card.right - Sc(18), card.bottom - Sc(8)}, smallFont, ColMuted,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+// The background of both screens (2026-11 redesign): near black, a soft blue glow from the top, dark ridges at the
+// bottom. Built once per window size into a bitmap (per-pixel glow is too slow to redo on every paint).
+HBITMAP backdropBitmap = nullptr;
+int backdropW = 0, backdropH = 0;
+
+[[maybe_unused]] void DrawBackdrop(HDC dc, int width, int height)   // v1 background, kept for the next look
+{
+    if (!backdropBitmap || backdropW != width || backdropH != height)
+    {
+        if (backdropBitmap) DeleteObject(backdropBitmap);
+        backdropBitmap = nullptr;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap || !bits)
+        {
+            if (bitmap) DeleteObject(bitmap);
+            RECT all{0, 0, width, height};
+            HBRUSH brush = CreateSolidBrush(RGB(11, 12, 16));
+            FillRect(dc, &all, brush);
+            DeleteObject(brush);
+            return;
+        }
+        auto* px = static_cast<uint32_t*>(bits);
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                double r = 11, g = 12, b = 16;
+                const double ux = (x - width * 0.5) / (width * 0.7), uy = y / (height * 0.6);
+                const double top = std::clamp(1.0 - std::sqrt(ux * ux + uy * uy), 0.0, 1.0);
+                const double a1 = 0.30 * top * top;
+                r += (47 - r) * a1; g += (109 - g) * a1; b += (255 - b) * a1;
+                const double vx = (x - width * 0.5) / (width * 0.6), vy = (y - height * 1.1) / (height * 0.5);
+                const double low = std::clamp(1.0 - std::sqrt(vx * vx + vy * vy), 0.0, 1.0);
+                const double a2 = 0.8 * low;
+                r += (22 - r) * a2; g += (48 - g) * a2; b += (107 - b) * a2;
+                px[y * width + x] = (uint32_t(r + 0.5) << 16) | (uint32_t(g + 0.5) << 8) | uint32_t(b + 0.5);
+            }
+        HDC source = CreateCompatibleDC(dc);
+        HGDIOBJ previous = SelectObject(source, bitmap);
+        // Ridges: straight-edged peaks like the mock, two layers.
+        const double ridge[][2] = {{0, .62}, {.12, .55}, {.26, .60}, {.40, .52}, {.52, .58}, {.64, .50}, {.78, .57}, {.90, .51}, {1, .55}};
+        for (int layer = 0; layer < 2; layer++)
+        {
+            std::vector<POINT> points;
+            for (const auto& p : ridge)
+                points.push_back({static_cast<LONG>(p[0] * width), static_cast<LONG>(height * (layer ? p[1] + .14 : p[1] + .22) + (layer ? 0 : 0))});
+            points.push_back({width, height});
+            points.push_back({0, height});
+            HBRUSH brush = CreateSolidBrush(layer ? RGB(11, 15, 26) : RGB(15, 22, 40));
+            HGDIOBJ ob = SelectObject(source, brush), op = SelectObject(source, GetStockObject(NULL_PEN));
+            if (layer) for (auto& p : points) if (p.y < height) p.y = static_cast<LONG>(std::min<double>(height, p.y + height * 0.14));
+            Polygon(source, points.data(), static_cast<int>(points.size()));
+            SelectObject(source, op);
+            SelectObject(source, ob);
+            DeleteObject(brush);
+        }
+        SelectObject(source, previous);
+        DeleteDC(source);
+        backdropBitmap = bitmap;
+        backdropW = width;
+        backdropH = height;
+    }
+    HDC source = CreateCompatibleDC(dc);
+    HGDIOBJ previous = SelectObject(source, backdropBitmap);
+    BitBlt(dc, 0, 0, width, height, source, 0, 0, SRCCOPY);
+    SelectObject(source, previous);
+    DeleteDC(source);
+}
+
+// ----------------------------- Flarial-style look (docs/superpowers/specs/2026-12-05-launcher-flarial-style-design.md) ----
+// A rounded box with smooth edges, a vertical gradient fill (`fillAlpha` opaque), a rim of `edge` at `edgeAlpha` and an
+// outer glow of `glow` fading over `glowPx` pixels, drawn through a premultiplied bitmap so the background shows through.
+void FancyBox(HDC dc, RECT r, int radius, COLORREF top, COLORREF bottom, double fillAlpha, COLORREF edge, double edgeAlpha,
+              COLORREF glow = 0, int glowPx = 0, double glowAlpha = 0)
+{
+    const int pad = std::max(0, glowPx), rw = r.right - r.left, rh = r.bottom - r.top, w = rw + pad * 2, h = rh + pad * 2;
+    if (rw <= 0 || rh <= 0) return;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits) { if (bitmap) DeleteObject(bitmap); SmoothBox(dc, r, radius, top, edge, edgeAlpha > 0); return; }
+    auto* px = static_cast<uint32_t*>(bits);
+    const double rad = (std::min)(double(radius), (std::min)(rw, rh) / 2.0);
+    const double cx0 = pad + rad, cy0 = pad + rad, cx1 = pad + rw - rad, cy1 = pad + rh - rad;
+    auto distance = [&](double x, double y) {   // < 0 inside the rounded rectangle
+        const double dx = (std::max)({cx0 - x, 0.0, x - cx1}), dy = (std::max)({cy0 - y, 0.0, y - cy1});
+        const double outside = std::sqrt(dx * dx + dy * dy);
+        if (outside > 0) return outside - rad;
+        return -(std::min)({x - (cx0 - rad), (cx1 + rad) - x, y - (cy0 - rad), (cy1 + rad) - y});
+    };
+    for (int y = 0; y < h; y++)
+    {
+        const double t = std::clamp((y - pad + 0.5) / rh, 0.0, 1.0);
+        const double fr = GetRValue(top) + (GetRValue(bottom) - GetRValue(top)) * t;
+        const double fg = GetGValue(top) + (GetGValue(bottom) - GetGValue(top)) * t;
+        const double fb = GetBValue(top) + (GetBValue(bottom) - GetBValue(top)) * t;
+        for (int x = 0; x < w; x++)
+        {
+            const double d = distance(x + 0.5, y + 0.5);
+            const double cover = std::clamp(0.5 - d, 0.0, 1.0);
+            double a = cover * fillAlpha, pr = fr * a, pg = fg * a, pb = fb * a;
+            const double ra = std::clamp(1.5 + d, 0.0, 1.0) * cover * edgeAlpha;   // the outer pixel ring
+            pr = GetRValue(edge) * ra + pr * (1 - ra); pg = GetGValue(edge) * ra + pg * (1 - ra); pb = GetBValue(edge) * ra + pb * (1 - ra);
+            a = ra + a * (1 - ra);
+            if (glowPx > 0 && d > -0.5)
+            {
+                const double g = std::clamp(1.0 - (d + 0.5) / glowPx, 0.0, 1.0), ga = glowAlpha * g * g * (1 - a);
+                pr += GetRValue(glow) * ga; pg += GetGValue(glow) * ga; pb += GetBValue(glow) * ga;
+                a += ga;
+            }
+            const auto ch = [](double v) { return static_cast<uint32_t>(std::clamp(v, 0.0, 255.0) + 0.5); };
+            px[y * w + x] = (ch(a * 255) << 24) | (ch(pr) << 16) | (ch(pg) << 8) | ch(pb);
+        }
+    }
+    HDC source = CreateCompatibleDC(dc);
+    HGDIOBJ previous = SelectObject(source, bitmap);
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    AlphaBlend(dc, r.left - pad, r.top - pad, w, h, source, 0, 0, w, h, blend);
+    SelectObject(source, previous);
+    DeleteDC(source);
+    DeleteObject(bitmap);
+}
+
+// The glassy pill / panel used on the picture (dark, see-through, a faint light rim).
+void GlassBox(HDC dc, RECT r, int radius, double alpha = 0.66)
+{
+    FancyBox(dc, r, radius, RGB(11, 16, 32), RGB(11, 16, 32), alpha, RGB(255, 255, 255), 0.10);
+}
+
+// The window's background: the author's screenshot blurred and darkened (HomeShot.h), still while pages slide.
+HBITMAP backgroundBitmap = nullptr;
+int backgroundW = -1, backgroundH = -1;
+void DrawBackground(HDC dc, int width, int height)
+{
+    if (backgroundW != width || backgroundH != height)
+    {
+        if (backgroundBitmap) DeleteObject(backgroundBitmap);
+        backgroundBitmap = HomeShot::Background(width, height, std::max(4, Sc(22)));
+        backgroundW = width;
+        backgroundH = height;
+    }
+    if (!backgroundBitmap)
+    {
+        RECT all{0, 0, width, height};
+        HBRUSH base = CreateSolidBrush(RGB(8, 11, 20));
+        FillRect(dc, &all, base);
+        DeleteObject(base);
+        return;
+    }
+    HDC source = CreateCompatibleDC(dc);
+    HGDIOBJ previous = SelectObject(source, backgroundBitmap);
+    BitBlt(dc, 0, 0, width, height, source, 0, 0, SRCCOPY);
+    SelectObject(source, previous);
+    DeleteDC(source);
+}
+
+// Top right: the Minecraft version OriginX starts and the channel; it opens Settings > Versions (the chip: the
+// channel menu). The Discord account moved to Home's bottom left (author, 2026-12-05: swap them).
+RECT VersionPillRect() { return MR(760, 16, 292, 36); }
+
+void DrawChannelMenu(HDC dc)
+{
+    if (!channelMenuOpen) return;
+    const auto entries = ChannelMenu();
+    const int count = static_cast<int>(entries.size());
+    const RECT panel = HomeChannelMenuPanel(count);
+    SmoothBox(dc, panel, Sc(14), RGB(14, 18, 32), RGB(48, 58, 84), true, Sc(12));
+    Txt(dc, Lang::T(L"配信先を選ぶ", L"Choose a channel"), RECT{panel.left + Sc(20), panel.top + Sc(8), panel.right, panel.top + Sc(kMenuHead)}, smallFont,
+        RGB(150, 160, 182), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    for (int i = 0; i < count; i++)
+    {
+        const RECT row = HomeChannelMenuRow(i, count);
+        COLORREF fill, edge, text;
+        ChannelColours(entries[i].channel, fill, edge, text);
+        if (entries[i].current) SmoothBox(dc, row, Sc(10), RGB(28, 36, 60), RGB(28, 36, 60), false);
+        const int mid = (row.top + row.bottom) / 2;
+        SmoothBox(dc, RECT{row.left + Sc(14), mid - Sc(5), row.left + Sc(24), mid + Sc(5)}, Sc(5), edge, edge, false);
+        Txt(dc, entries[i].label, RECT{row.left + Sc(40), row.top + Sc(2), row.right - Sc(32), mid + Sc(1)}, menuNameFont, ColText,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        Txt(dc, entries[i].who, RECT{row.left + Sc(40), mid + Sc(1), row.right - Sc(32), row.bottom - Sc(2)}, menuNoteFont, RGB(160, 168, 188),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (entries[i].current)
+            Txt(dc, L"\u2713", RECT{row.right - Sc(32), row.top, row.right - Sc(8), row.bottom}, menuNameFont, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
+void DrawTopBar(HDC dc)
+{
+    // The logo, scaled smoothly once per size (GDI's icon scaling leaves jagged edges).
+    const int logoSize = Sc(42);
+    if (!logoBitmap || logoBitmapSize != logoSize)
+    {
+        if (logoBitmap) DeleteObject(logoBitmap);
+        logoBitmap = HomeShot::Logo(GetModuleHandleW(nullptr), logoSize);
+        logoBitmapSize = logoSize;
+    }
+    if (logoBitmap)
+    {
+        HDC source = CreateCompatibleDC(dc);
+        HGDIOBJ previous = SelectObject(source, logoBitmap);
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        AlphaBlend(dc, Sc(14), Sc(10), logoSize, logoSize, source, 0, 0, logoSize, logoSize, blend);
+        SelectObject(source, previous);
+        DeleteDC(source);
+    }
+    else if (logoIcon) DrawIconEx(dc, Sc(14), Sc(10), logoIcon, logoSize, logoSize, 0, nullptr, DI_NORMAL);
+    SIZE nameSize{};
+    HGDIOBJ previousFont = SelectObject(dc, boldFont);
+    GetTextExtentPoint32W(dc, L"OriginX", 7, &nameSize);
+    SelectObject(dc, previousFont);
+    Txt(dc, L"OriginX", MR(64, 9, 120, 28), boldFont, RGB(255, 255, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    Txt(dc, L"Client", RECT{Sc(64) + nameSize.cx + Sc(6), Sc(9), Sc(300), Sc(37)}, boldFont, RGB(255, 255, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    Txt(dc, LauncherBuild ? L"Launcher build " + std::to_wstring(LauncherBuild) : std::wstring(L"Launcher"), MR(64, 35, 200, 16), smallFont,
+        RGB(120, 128, 144), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    // The version pill: "Minecraft 26.51.1", the channel chip, a small arrow.
+    const RECT pill = VersionPillRect();
+    GlassBox(dc, pill, Sc(10));
+    const RECT chip = HomeChannelButton();
+    const int textRight = chip.left - Sc(8);
+    SIZE word{};
+    previousFont = SelectObject(dc, smallFont);
+    GetTextExtentPoint32W(dc, L"Minecraft", 9, &word);
+    SelectObject(dc, previousFont);
+    Txt(dc, L"Minecraft", RECT{pill.left + Sc(14), pill.top, textRight, pill.bottom}, smallFont, RGB(190, 198, 212), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    Txt(dc, Wide(selected.target.id), RECT{pill.left + Sc(14) + word.cx + Sc(7), pill.top, textRight, pill.bottom}, titleFont, RGB(255, 255, 255),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    COLORREF fill, edge, text;
+    ChannelColours(wantedChannel, fill, edge, text);
+    SmoothBox(dc, chip, (chip.bottom - chip.top) / 2, fill, edge, true);
+    Txt(dc, Wide(ChannelName(wantedChannel)), chip, menuNoteFont, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    Txt(dc, L"\u25BC", RECT{chip.right, pill.top, pill.right - Sc(4), pill.bottom}, smallFont, RGB(140, 148, 164), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    Txt(dc, L"\uE921", MinimiseRect(), iconFont, RGB(214, 219, 228), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);   // ChromeMinimize
+    Txt(dc, L"\uE8BB", CloseRect(), iconFont, RGB(214, 219, 228), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);      // ChromeClose
+    DrawChannelMenu(dc);
+}
+
+// Home, bottom left: the Discord account (avatar, name, "Discord connected") or the login button.
+void DrawAccountPill(HDC dc)
+{
+    const RECT pill = HomeAccountPill();
+    if (!LoggedIn())
+    {
+        FancyBox(dc, pill, (pill.bottom - pill.top) / 2, RGB(88, 101, 242), RGB(71, 82, 196), 0.92, RGB(255, 255, 255), 0.18);
+        Txt(dc, accountBusy ? Lang::T(L"ブラウザーで確認しています…", L"Waiting for the browser…") : (accountExpired ? Lang::T(L"Discord でログインし直す", L"Log in with Discord again") : Lang::T(L"Discord でログイン", L"Log in with Discord")), pill, titleFont,
+            RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        return;
+    }
+    GlassBox(dc, pill, (pill.bottom - pill.top) / 2);
+    DrawAvatar(dc, HomeAvatarRect());
+    const RECT name = HomeNameRect();
+    const int mid = (name.top + name.bottom) / 2;
+    Txt(dc, storedAccount.name.empty() ? std::wstring(L"Discord") : Wide(storedAccount.name), RECT{name.left, name.top, name.right, mid + Sc(1)}, titleFont, ColText,
+        DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    Txt(dc, Lang::T(L"Discord と連携中", L"Discord connected"), RECT{name.left, mid + Sc(2), name.right, name.bottom}, menuNoteFont, RGB(143, 160, 187),
+        DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+// Home's two buttons, drawn by the window (child buttons would show a solid colour at their corners over the
+// picture). The hidden Apply button still holds Launch's state: enabled and its label.
+RECT HomeLaunchRect() { return MR(402, 336, 360, 78); }
+RECT HomeSettingsRect() { return MR(402, 428, 360, 62); }
+RECT HomeNewsTab() { return MR(1130, 318, 34, 116); }
+
+void DrawHomeButtons(HDC dc)
+{
+    HWND apply = GetDlgItem(window, Apply);
+    const bool enabled = apply && IsWindowEnabled(apply);
+    wchar_t label[128]{};
+    if (apply) GetWindowTextW(apply, label, 127);
+    const RECT launch = HomeLaunchRect();
+    if (enabled) FancyBox(dc, launch, Sc(16), RGB(61, 141, 255), RGB(29, 99, 230), 1.0, RGB(156, 202, 255), 0.45, ColAccent, Sc(26), 0.35);
+    else FancyBox(dc, launch, Sc(16), RGB(30, 36, 52), RGB(24, 29, 42), 0.92, RGB(255, 255, 255), 0.08);
+    const COLORREF ink = enabled ? RGB(255, 255, 255) : RGB(150, 160, 180);
+    const std::wstring text = label[0] ? label : L"Launch";
+    SIZE size{};
+    HGDIOBJ previous = SelectObject(dc, homeButtonFont);
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
+    SelectObject(dc, previous);
+    const bool play = text == L"Launch";
+    const int tri = Sc(18), gap = play ? Sc(16) : 0, total = (play ? tri + gap : 0) + size.cx;
+    const int left = (launch.left + launch.right - total) / 2, mid = (launch.top + launch.bottom) / 2;
+    if (play)
+    {
+        POINT points[3] = {{left, mid - tri / 2 - 1}, {left, mid + tri / 2 + 1}, {left + tri * 7 / 8, mid}};
+        HBRUSH brush = CreateSolidBrush(ink);
+        HGDIOBJ ob = SelectObject(dc, brush), op = SelectObject(dc, GetStockObject(NULL_PEN));
+        Polygon(dc, points, 3);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
         DeleteObject(brush);
     }
-    DrawHills(dc, width, height, 0.80, 0.07, 0.4, RGB(9, 18, 40));
-    DrawHills(dc, width, height, 0.88, 0.05, 2.1, RGB(6, 10, 24));
-    DrawHills(dc, width, height, 0.95, 0.035, 4.0, RGB(3, 4, 9));
+    Txt(dc, text, RECT{left + (play ? tri + gap : 0), launch.top, launch.right, launch.bottom}, homeButtonFont, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (state == State::Switching) return;   // the switch's steps take the Settings button's place
+    const RECT settings = HomeSettingsRect();
+    FancyBox(dc, settings, Sc(14), RGB(14, 20, 36), RGB(10, 15, 28), 0.80, RGB(255, 255, 255), 0.11);
+    const std::wstring word = L"Settings";
+    previous = SelectObject(dc, settingsButtonFont);
+    GetTextExtentPoint32W(dc, word.c_str(), static_cast<int>(word.size()), &size);
+    SelectObject(dc, previous);
+    const int glyph = Sc(22), gap2 = Sc(12), start = (settings.left + settings.right - (glyph + gap2 + size.cx)) / 2;
+    Txt(dc, L"\uE713", RECT{start, settings.top, start + glyph, settings.bottom}, iconFont, RGB(226, 231, 240), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    Txt(dc, word, RECT{start + glyph + gap2, settings.top, settings.right, settings.bottom}, settingsButtonFont, RGB(226, 231, 240), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
 
-    // Top bar: name on the left, links on the right.
-    if (logoIcon) DrawIconEx(dc, Sc(28), Sc(24), logoIcon, Sc(40), Sc(40), 0, nullptr, DI_NORMAL);
-    Txt(dc, L"OriginX Client", MR(80, 24, 300, 40), boldFont, RGB(255, 255, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    Txt(dc, L"Versions", HomeVersionsLink(), font, ColText, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    Txt(dc, L"Logs", HomeLogsLink(), font, ColText, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+// The right edge: a "News" tab (opens Settings > News), its word running down.
+void DrawNewsTab(HDC dc)
+{
+    const RECT tab = HomeNewsTab();
+    FancyBox(dc, RECT{tab.left, tab.top, tab.right + Sc(14), tab.bottom}, Sc(10), RGB(11, 16, 32), RGB(11, 16, 32), 0.72, RGB(255, 255, 255), 0.10);
+    const int dot = Sc(6), cx = (tab.left + tab.right) / 2;
+    SmoothBox(dc, RECT{cx - dot / 2, tab.top + Sc(14), cx - dot / 2 + dot, tab.top + Sc(14) + dot}, dot / 2, RGB(74, 160, 255), RGB(74, 160, 255), false);
+    if (!newsFont) return;
+    const std::wstring word = L"News";
+    SIZE size{};
+    HGDIOBJ previous = SelectObject(dc, newsFont);
+    GetTextExtentPoint32W(dc, word.c_str(), static_cast<int>(word.size()), &size);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(223, 229, 239));
+    // Turned a quarter clockwise: the run goes down from (x, y) and the letters' tops face right.
+    const int x = cx + size.cy / 2, y = tab.top + Sc(28) + (tab.bottom - tab.top - Sc(28) - size.cx) / 2;
+    TextOutW(dc, x, y, word.c_str(), static_cast<int>(word.size()));
+    SelectObject(dc, previous);
+}
 
-    // Greeting, or what is happening right now.
+// The update offer (user, 2026-11-26) as a slim bar at the bottom centre, with its button.
+RECT UpdateBannerRect() { return MR(352, 682, 460, 50); }
+RECT UpdateBannerButton() { return MR(706, 689, 98, 36); }
+bool UpdateBannerShown()
+{
+    return offer != Offer::None && state != State::Switching &&
+           (offerRunning || offerDone || state == State::Idle || (offer == Offer::Launcher && state == State::Checking && !launchAfterCheck));
+}
+// While nothing is offered: checking, up to date (for a moment) or the check failed (UpdateCheck.h).
+UpdateCheck::View UpdateCheckView()
+{
+    if (state != State::Idle && state != State::Checking) return UpdateCheck::View::None;
+    return updateCheck.Show(GetTickCount64(), UpdateBannerShown());
+}
+constexpr UINT_PTR CheckTimer = 8;   // turns the ring while checking and takes "up to date" away
+void DrawUpdateCheck(HDC dc, UpdateCheck::View view)
+{
+    const RECT box = UpdateBannerRect();
+    const int round = (box.bottom - box.top) / 2, mid = (box.top + box.bottom) / 2;
+    const bool failed = view == UpdateCheck::View::Failed, current = view == UpdateCheck::View::UpToDate;
+    if (current) FancyBox(dc, box, round, RGB(16, 58, 40), RGB(14, 48, 34), 0.85, RGB(60, 207, 122), 0.6);
+    else if (failed) FancyBox(dc, box, round, RGB(40, 34, 44), RGB(32, 28, 38), 0.88, RGB(226, 160, 110), 0.5);
+    else FancyBox(dc, box, round, RGB(18, 26, 46), RGB(14, 20, 36), 0.85, RGB(110, 140, 190), 0.4);
+    const std::wstring text = failed ? Lang::T(L"更新を確認できませんでした", L"Could not check for updates") :
+                              current ? Lang::T(L"最新です", L"Up to date") : Lang::T(L"更新を確認しています…", L"Checking for updates…");
+    const COLORREF ink = current ? RGB(150, 240, 190) : RGB(226, 236, 255);
+    if (failed)
+    {
+        const RECT button = UpdateBannerButton();
+        Txt(dc, text, RECT{box.left + Sc(22), box.top, button.left - Sc(10), box.bottom}, titleFont, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        FancyBox(dc, button, (button.bottom - button.top) / 2, RGB(61, 141, 255), RGB(29, 99, 230), 1.0, RGB(156, 202, 255), 0.4);
+        Txt(dc, Lang::T(L"再試行", L"Retry"), button, titleFont, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        return;
+    }
+    SIZE size{};
+    HGDIOBJ previous = SelectObject(dc, titleFont);
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
+    SelectObject(dc, previous);
+    const int mark = Sc(18), gap = Sc(12), left = (box.left + box.right - (mark + gap + size.cx)) / 2;
+    if (current) Txt(dc, L"\uE73E", RECT{left, box.top, left + mark, box.bottom}, iconFont, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    else
+    {
+        const int lit = static_cast<int>(GetTickCount64() / 90 % 8);
+        for (int i = 0; i < 8; i++)   // a ring of dots, the lit one going round with a tail
+        {
+            const int behind = (lit - i + 8) % 8, level = std::max(60, 255 - behind * 34);
+            const double angle = i * 3.14159265 / 4;
+            const int x = left + mark / 2 + static_cast<int>(std::lround(std::cos(angle) * Sc(7))), y = mid + static_cast<int>(std::lround(std::sin(angle) * Sc(7)));
+            const COLORREF dot = RGB(level * 156 / 255, level * 202 / 255, level);
+            SmoothBox(dc, RECT{x - Sc(2), y - Sc(2), x + Sc(2), y + Sc(2)}, Sc(2), dot, dot, false);
+        }
+    }
+    Txt(dc, text, RECT{left + mark + gap, box.top, box.right, box.bottom}, titleFont, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SetTimer(window, CheckTimer, 90, nullptr);
+}
+void DrawUpdateBanner(HDC dc)
+{
+    if (const auto view = UpdateCheckView(); view != UpdateCheck::View::None) { DrawUpdateCheck(dc, view); return; }
+    if (!UpdateBannerShown()) return;
+    const RECT box = UpdateBannerRect();
+    const bool done = offerDone && !offerRunning;
+    const int round = (box.bottom - box.top) / 2;
+    if (done) FancyBox(dc, box, round, RGB(16, 58, 40), RGB(14, 48, 34), 0.85, RGB(60, 207, 122), 0.6);
+    else FancyBox(dc, box, round, RGB(19, 48, 106), RGB(16, 40, 90), 0.85, RGB(74, 141, 255), 0.55);
+    std::wstring title = done ? Lang::T(L"アップデートしました", L"Updated") : Lang::T(L"アップデート", L"Update");
+    std::wstring sub = offerDetail;
+    if (offerRunning)
+    {
+        title = Lang::T(L"アップデート中 ", L"Updating ") + (progressPercent >= 0 ? std::to_wstring(progressPercent) + L"%" : std::wstring{});
+        sub = offer == Offer::Launcher ? Lang::T(L"ランチャーを再起動します", L"Restarting the launcher") : Lang::T(L"ダウンロードして確認しています", L"Downloading and checking");
+    }
+    const int right = (!done && !offerRunning) ? UpdateBannerButton().left - Sc(10) : box.right - Sc(20);
+    SIZE size{};
+    HGDIOBJ previous = SelectObject(dc, titleFont);
+    GetTextExtentPoint32W(dc, title.c_str(), static_cast<int>(title.size()), &size);
+    SelectObject(dc, previous);
+    Txt(dc, title, RECT{box.left + Sc(22), box.top, right, box.bottom}, titleFont, done ? RGB(150, 240, 190) : RGB(156, 202, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    Txt(dc, sub, RECT{box.left + Sc(22) + size.cx + Sc(10), box.top, right, box.bottom}, smallFont, RGB(226, 236, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    if (offerRunning && progressPercent >= 0)
+    {
+        const RECT track{box.left + Sc(22), box.bottom - Sc(9), box.right - Sc(22), box.bottom - Sc(6)};
+        RECT fill = track;
+        fill.right = fill.left + std::max<LONG>(Sc(4), (track.right - track.left) * progressPercent / 100);
+        if (progressPercent > 0) SmoothBox(dc, fill, Sc(2), ColAccentHi, ColAccentHi, false);
+    }
+    if (!done && !offerRunning)
+    {
+        const RECT button = UpdateBannerButton();
+        FancyBox(dc, button, (button.bottom - button.top) / 2, RGB(61, 141, 255), RGB(29, 99, 230), 1.0, RGB(156, 202, 255), 0.4);
+        Txt(dc, Lang::T(L"更新する", L"Update"), button, titleFont, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
+void DrawHome(HDC dc, int width, int height)
+{
+    (void)width;
+    (void)height;
+    // The greeting, or what is happening, in the middle.
     const std::wstring id = Wide(selected.target.id);
     const bool found = !Text(Game).empty();
-    std::wstring title = Greeting(), sub = L"Ready to play?";
-    if (state == State::Checking) { title = L"Checking for updates"; sub = L"Fetching the list of supported versions..."; }
-    else if (state == State::Fetching) { title = L"Getting the DLL"; sub = L"Downloading and verifying files for " + id + L"..."; }
+    std::wstring title = Greeting(), sub = Lang::T(L"準備できました。遊びますか？", L"Ready to play?");
+    if (state == State::Fetching) { title = L"Getting the DLL"; sub = L"Downloading and verifying files for " + id + L"..."; }
+    else if (state == State::Switching) { title = L"Changing Minecraft to " + Wide(switchingId); sub.clear(); }
     else if (state == State::Preparing || state == State::Installing)
     {
         title = L"Preparing Minecraft " + id;
@@ -3067,91 +3907,255 @@ void DrawHome(HDC dc, int width, int height)
     else if (state == State::Waiting || state == State::Attaching) { title = L"Starting Minecraft"; sub = L"Waiting for the game to connect..."; }
     else if (!selected.available) sub = L"Minecraft " + id + L" is waiting for OriginX support.";
     else if (!found) sub = L"Minecraft " + id + L" was not found. Start the game once, or set it in Settings.";
-    Txt(dc, title, MR(0, 196, 1164, 56), greetFont, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    Txt(dc, sub, MR(160, 254, 844, 30), font, RGB(196, 208, 228), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    Txt(dc, title, MR(132, 200, 900, 70), greetBigFont ? greetBigFont : greetFont, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    if (!sub.empty()) Txt(dc, sub, MR(132, 272, 900, 28), font, RGB(200, 207, 219), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
-    // Under the buttons: the latest message (errors in red) and the progress bar.
+    DrawHomeButtons(dc);
+    if (state == State::Switching) DrawSwitchSteps(dc);
+    else DrawNormalLine(dc);
+
+    // Under the buttons: the progress bar and the latest message (errors in red).
+    if (progressPercent >= 0 && state != State::Switching && !offerRunning)
+    {
+        const RECT track = MR(452, 538, 260, 6);
+        SmoothBox(dc, track, Sc(3), RGB(30, 36, 52), RGB(30, 36, 52), false);
+        RECT fill = track;
+        fill.right = fill.left + std::max<LONG>(Sc(6), (track.right - track.left) * progressPercent / 100);
+        if (progressPercent > 0) SmoothBox(dc, fill, Sc(3), ColAccent, ColAccent, false);
+        Txt(dc, std::to_wstring(progressPercent) + L"%", MR(720, 528, 60, 26), smallFont, RGB(255, 255, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
     const std::wstring status = Text(StatusText);
-    if (!status.empty())
+    if (!status.empty() && state != State::Switching)
     {
         size_t cut = status.find(L"\r\n");   // at most two lines
         if (cut != std::wstring::npos) cut = status.find(L"\r\n", cut + 2);
-        Txt(dc, status.substr(0, cut), MR(232, 520, 700, 44), smallFont, statusError ? ColError : RGB(168, 182, 206),
+        Txt(dc, status.substr(0, cut), MR(232, 560, 700, 44), smallFont, statusError ? ColError : RGB(186, 198, 220),
             DT_CENTER | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
-    if (progressPercent >= 0)
+    DrawUpdateBanner(dc);
+    DrawAccountPill(dc);
+    DrawNewsTab(dc);
+}
+
+// ----------------------------- Loading screen (author, 2026-12-15) -----------------------------
+// While an update is downloaded and applied, the whole window shows the
+// night-sky clock (LoadingClock.h): the outer arc and the long hand follow the percent, the rest moves slowly.
+constexpr UINT_PTR LoadingTimer = 7;
+bool loadingTimerOn = false;
+ULONGLONG loadingStart = 0;
+HFONT numeralFont = nullptr, loadingWordFont = nullptr;
+LoadingClock::Canvas loadingCanvas;
+std::vector<uint32_t> loadingPixels;
+
+// Only while an update (launcher or OriginX) is being applied. After Launch the normal Home page with its progress
+// bar stays, as before the clock (author, 2026-12-16).
+bool LoadingScreenShown()
+{
+    return offerRunning;
+}
+
+void DrawLoadingScreen(HDC dc, int width, int height)
+{
+    if (!loadingStart) loadingStart = GetTickCount64();
+    const double t = (GetTickCount64() - loadingStart) / 1000.0;
+    const double progress = progressPercent >= 0 ? progressPercent / 100.0 : -1.0;
+    LoadingClock::Render(loadingCanvas, width, height, LoadingClock::Frame{t, progress});
+    loadingPixels.resize(static_cast<size_t>(width) * height);
+    LoadingClock::Pack(loadingCanvas, loadingPixels.data());
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof info.bmiHeader;
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;   // top-down
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    SetDIBitsToDevice(dc, 0, 0, width, height, 0, 0, 0, height, loadingPixels.data(), &info, DIB_RGB_COLORS);
+
+    const auto layout = LoadingClock::LayoutFor(width, height);
+    if (!numeralFont)
+        numeralFont = CreateFontW(-static_cast<int>(17 * layout.s + 0.5), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, VARIABLE_PITCH, L"Georgia");
+    if (!loadingWordFont)
+        loadingWordFont = CreateFontW(-static_cast<int>(15 * layout.s + 0.5), 0, 0, 0, FW_LIGHT, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, VARIABLE_PITCH, L"Segoe UI");
+    static const wchar_t* const roman[12] = {L"XII", L"I", L"II", L"III", L"IV", L"V", L"VI", L"VII", L"VIII", L"IX", L"X", L"XI"};
+    const int half = static_cast<int>(22 * layout.s);
+    for (int i = 0; i < 12; ++i)
     {
-        const RECT track = MR(402, 572, 300, 10);
-        Box(dc, track, 5, ColSide, ColBorder);
-        RECT fill = track;
-        fill.right = fill.left + std::max<LONG>(Sc(10), (track.right - track.left) * progressPercent / 100);
-        if (progressPercent > 0) Box(dc, fill, 5, ColAccent, ColAccent, false);
-        Txt(dc, std::to_wstring(progressPercent) + L"%", MR(712, 564, 60, 26), smallFont, RGB(255, 255, 255));
+        double x = 0, y = 0;
+        LoadingClock::NumeralPoint(width, height, i, x, y);
+        Txt(dc, roman[i], RECT{static_cast<LONG>(x) - half, static_cast<LONG>(y) - half, static_cast<LONG>(x) + half, static_cast<LONG>(y) + half},
+            numeralFont, RGB(236, 244, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    // Under Launch: the chosen version (opens Versions). Bottom left: the Discord account and the release channel.
-    // Bottom right: launcher version and readiness.
-    DrawVersionUnderLaunch(dc, id);
-    DrawNormalLine(dc);
-    DrawAccountArea(dc);
-    const std::wstring versionText = LauncherBuild ? L"v1.0.0 · build " + std::to_wstring(LauncherBuild) : std::wstring(L"v1.0.0");
-    const wchar_t* launcherVersion = versionText.c_str();
-    SIZE versionSize{};
-    HGDIOBJ previous = SelectObject(dc, smallFont);
-    GetTextExtentPoint32W(dc, launcherVersion, static_cast<int>(wcslen(launcherVersion)), &versionSize);
-    SelectObject(dc, previous);
-    const RECT versionLine = MR(820, 674, 316, 24);
-    Txt(dc, launcherVersion, versionLine, smallFont, ColAccentHi, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-    Txt(dc, L"Launcher", RECT{versionLine.left, versionLine.top, versionLine.right - versionSize.cx - Sc(6), versionLine.bottom}, smallFont,
-        ColText, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-    std::wstring ready = L"Ready to launch";
-    if (state != State::Idle) ready = L"Working...";
-    else if (!selected.available) ready = L"Waiting for support";
-    else if (!found) ready = L"Minecraft not found";
-    Txt(dc, ready, MR(820, 698, 316, 24), smallFont, ColMuted, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    // What is happening, under the clock.
+    const std::wstring id = Wide(selected.target.id);
+    std::wstring sub;
+    if (offerRunning) sub = offer == Offer::Launcher ? L"Updating the launcher" : L"Downloading the update";
+    else if (state == State::Fetching) sub = L"Getting the DLL for Minecraft " + id;
+    else if (state == State::Preparing || state == State::Installing) sub = L"Preparing Minecraft " + id;
+    else sub = L"Starting Minecraft " + id;
+    if (progressPercent >= 0) sub += L"   " + std::to_wstring(progressPercent) + L"%";
+    const int top = static_cast<int>(layout.cy + 205 * layout.s);
+    const double pulse = 0.7 + 0.3 * std::sin(t * 2.5);
+    const int word = static_cast<int>(150 + 105 * pulse);
+    SetTextCharacterExtra(dc, static_cast<int>(6 * layout.s));
+    Txt(dc, L"LOADING", RECT{0, top, width, top + static_cast<int>(24 * layout.s)}, loadingWordFont, RGB(word * 232 / 255, word * 242 / 255, word),
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SetTextCharacterExtra(dc, static_cast<int>(2 * layout.s));
+    Txt(dc, sub, RECT{0, top + static_cast<int>(26 * layout.s), width, top + static_cast<int>(46 * layout.s)}, smallFont, RGB(150, 168, 196),
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SetTextCharacterExtra(dc, 0);
+    // The latest message (errors in red) at the bottom, as on Home.
+    const std::wstring status = Text(StatusText);
+    if (statusError && !status.empty())
+        Txt(dc, status, RECT{Sc(120), height - Sc(70), width - Sc(120), height - Sc(20)}, smallFont, ColError,
+            DT_CENTER | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+    Txt(dc, L"OriginX", RECT{Sc(40), height - Sc(44), Sc(300), height - Sc(20)}, smallFont, RGB(170, 184, 206),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    if (!loadingTimerOn && SetTimer(window, LoadingTimer, 33, nullptr)) loadingTimerOn = true;
 }
 
 // ----------------------------- Settings: a second screen below Home -----------------------------
+// Versions (author, 2026-12-05: the cards were hard to read): one row per supported version, the chosen one first
+// and lit, the others newest first with what their button does; unsupported versions on one grey line.
+constexpr int kVersionRowsShown = 6;
+int versionListScroll = 0;
+RECT VersionRowRect(int slot) { return MR(328, 84 + slot * 62, 788, 54); }   // authored in the old tab place (shifted)
+RECT VersionRowButton(int slot)
+{
+    const RECT row = VersionRowRect(slot);
+    return RECT{row.right - Sc(14) - Sc(214), row.top + Sc(9), row.right - Sc(14), row.bottom - Sc(9)};
+}
+
+std::vector<VersionRow> VersionList(std::vector<std::string>* unsupported = nullptr)
+{
+    std::vector<VersionRow> list;
+    for (const auto& family : versionFamilies)
+        for (const auto& row : family.rows)
+        {
+            if (ClientVersionSelectable(row.id, row.supported)) list.push_back(row);
+            else if (unsupported) unsupported->push_back(row.id);
+        }
+    std::stable_sort(list.begin(), list.end(), [](const VersionRow& a, const VersionRow& b) {
+        // Newest first, always: the version in use stays where it belongs (the author asked, 2026-12-09)
+        return CompareVersionIds(a.id, b.id) > 0;
+    });
+    if (unsupported)
+        std::sort(unsupported->begin(), unsupported->end(), [](const std::string& a, const std::string& b) { return CompareVersionIds(a, b) > 0; });
+    return list;
+}
+
+void ClampVersionScroll(size_t count)
+{
+    versionListScroll = std::clamp(versionListScroll, 0, std::max(0, static_cast<int>(count) - kVersionRowsShown));
+}
+
+// What a row's button says; empty when the row has no button (the chosen version, or one being switched to).
+std::wstring VersionRowAction(const VersionRow& row)
+{
+    if (row.id == switchingId || row.id == selected.target.id) return {};
+    if (row.installed) return Lang::T(L"これを使う", L"Use this");
+    if (row.downloadable) return Lang::T(L"ダウンロードして使う", L"Download & use");
+    return Lang::T(L"配信リンクなし", L"No download link");
+}
+
+RECT SyncSwitchRect() { return MR(1032, 532, 72, 34); }
+
+void DrawSyncSwitch(HDC dc)
+{
+    const RECT track = SyncSwitchRect();
+    const int height = track.bottom - track.top, inset = Sc(4);
+    if (syncNormal) FancyBox(dc, track, height / 2, RGB(90, 162, 255), RGB(29, 99, 230), 1.0, RGB(156, 202, 255), 0.3);
+    else SmoothBox(dc, track, height / 2, ColSide, ColBorder, true);
+    const int knob = height - 2 * inset;
+    const int left = syncNormal ? track.right - inset - knob : track.left + inset;
+    SmoothBox(dc, RECT{left, track.top + inset, left + knob, track.top + inset + knob}, knob / 2, RGB(255, 255, 255), RGB(255, 255, 255), false);
+}
+
 void DrawVersions(HDC dc)
 {
-    Txt(dc, Lang::T(L"Minecraft のバージョン", L"Minecraft version"), MR(328, 48, 600, 30), boldFont, ColText);
-    Txt(dc, channelVersionsNote.empty() ? Lang::T(L"1.26 系列の26.45以降を表示。対応済みの版を選ぶと、通常起動の Minecraft も自動で切り替わります。", L"Shows 26.45 and later in the 1.26 series. Choosing a supported version also switches the normal-launch Minecraft.") : channelVersionsNote,
-        MR(328, 86, 788, 36), smallFont, ColMuted, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-    if (versionFamilies.empty()) Txt(dc, Lang::T(L"バージョン一覧を取得しています…", L"Fetching the version list…"), MR(348, 174, 700, 40), font, ColMuted);
-    for (int slot = 0; slot < VersionCardsShown; ++slot)
+    Txt(dc, channelVersionsNote.empty() ? Lang::T(L"選んだ版が Launch で起動します。", L"The version you choose is the one Launch starts.") : channelVersionsNote,
+        MR(328, 46, 788, 28), smallFont, ColMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    std::vector<std::string> unsupported;
+    const auto list = VersionList(&unsupported);
+    ClampVersionScroll(list.size());
+    if (list.empty()) Txt(dc, Lang::T(L"バージョン一覧を取得しています…", L"Fetching the version list…"), MR(332, 92, 700, 40), font, ColMuted);
+    std::string newest;
+    for (const auto& row : list) if (newest.empty() || CompareVersionIds(row.id, newest) > 0) newest = row.id;
+    const bool idle = state == State::Idle;
+    for (int slot = 0; slot < kVersionRowsShown; ++slot)
     {
-        const size_t index = static_cast<size_t>(slot);
-        if (index >= versionFamilies.size()) break;
-        const auto& family = versionFamilies[index];
-        if (family.rows.empty()) continue;
-        const auto& row = family.rows[VersionCardChoice(family)];
-        const int y = 136 + slot * 154;
-        Box(dc, VersionCardRect(slot), 14, ColSide, row.id == selected.target.id ? ColAccentHi : ColLine);
-        Txt(dc, Wide(family.label), MR(360, y + 18, 306, 76), versionLabelFont ? versionLabelFont : greetFont, ColText,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        Txt(dc, L"Minecraft Bedrock", MR(364, y + 100, 300, 22), smallFont, ColMuted);
-        Txt(dc, Lang::T(L"バージョンを選ぶ", L"Choose a version"), MR(700, y + 12, 370, 20), smallFont, ColText);
-        if (scrolling)
+        const size_t index = static_cast<size_t>(versionListScroll + slot);
+        if (index >= list.size()) break;
+        const VersionRow& row = list[index];
+        const RECT r = VersionRowRect(slot);
+        const bool chosen = row.id == selected.target.id;
+        if (chosen) FancyBox(dc, r, Sc(12), RGB(24, 52, 104), RGB(16, 30, 58), 1.0, RGB(90, 162, 255), 0.75);
+        else SmoothBox(dc, r, Sc(12), RGB(20, 25, 37), RGB(33, 41, 58), true);
+        const int mid = (r.top + r.bottom) / 2;
+        const std::wstring id = Wide(row.id);
+        SIZE size{};
+        HGDIOBJ previous = SelectObject(dc, heroFont);
+        GetTextExtentPoint32W(dc, id.c_str(), static_cast<int>(id.size()), &size);
+        SelectObject(dc, previous);
+        const int textLeft = r.left + Sc(22);
+        Txt(dc, id, RECT{textLeft, r.top, r.left + Sc(260), r.bottom}, heroFont, RGB(255, 255, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        int after = textLeft + size.cx + Sc(10);
+        if (row.id == newest && list.size() > 1)
         {
-            Box(dc, MR(700, y + 38, 392, 34), 6, ColPanel, ColLine);
-            Txt(dc, DisplayGameVersion(row.id) + L"  ▾", MR(712, y + 44, 370, 26), font, ColText);
+            const RECT tag{after, mid - Sc(11), after + Sc(46), mid + Sc(11)};
+            SmoothBox(dc, tag, Sc(11), RGB(20, 44, 92), RGB(54, 110, 210), true);
+            Txt(dc, L"NEW", tag, menuNoteFont, RGB(156, 202, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            after = tag.right + Sc(10);
         }
-        std::wstring status = row.supported ? Lang::T(L"OriginX 対応", L"Supported by OriginX") : Lang::T(L"OriginX 未対応・選択不可", L"Not supported by OriginX, cannot choose");
-        if (row.supported)
-            status += row.installed ? Lang::T(L" / インストール済み", L" / installed") : row.downloadable ? Lang::T(L" / 選ぶとダウンロード", L" / downloads when chosen") : Lang::T(L" / 配信リンクなし", L" / no download link");
-        Txt(dc, status, MR(700, y + 80, 400, 22), smallFont, row.supported ? ColGreen : ColMuted,
-            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        std::wstring current = row.id == normalVersionId ? Lang::T(L"通常起動に設定済み", L"Set as normal launch") : L"";
+        const int statusLeft = std::max(static_cast<int>(r.left) + Sc(170), after);
+        std::wstring place = row.installed ? Lang::T(L"この PC にあります", L"On this PC") : Lang::T(L"この PC にありません", L"Not on this PC");
+        if (row.id == normalVersionId) place += Lang::T(L"・通常起動", L" \u00B7 normal launch");
+        if (row.installed)
+        {
+            SmoothBox(dc, RECT{statusLeft, mid - Sc(5), statusLeft + Sc(10), mid + Sc(5)}, Sc(5), RGB(74, 222, 150), RGB(74, 222, 150), false);
+            Txt(dc, place, RECT{statusLeft + Sc(18), r.top, r.right - Sc(240), r.bottom}, smallFont, RGB(200, 210, 226), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        else Txt(dc, place, RECT{statusLeft, r.top, r.right - Sc(240), r.bottom}, smallFont, ColMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        const RECT button = VersionRowButton(slot);
         if (row.id == switchingId)
-            current = switchPhase.load() == 0 ? Lang::T(L"通常起動の版を確認中…", L"Checking the normal-launch version…") : switchPhase.load() == 1 ?
-                Lang::T(L"ダウンロード中 ", L"Downloading ") + std::to_wstring(std::max(progressPercent, 0)) + L"%" : Lang::T(L"Windows にインストール中…", L"Installing in Windows…");
-        Txt(dc, current, MR(700, y + 108, 400, 22), smallFont, ColAccentHi);
+        {
+            const std::wstring now = switchPhase.load() == 0 ? Lang::T(L"確認中…", L"Checking…") : switchPhase.load() == 1 ?
+                Lang::T(L"ダウンロード中 ", L"Downloading ") + std::to_wstring(std::max(progressPercent, 0)) + L"%" : Lang::T(L"インストール中…", L"Installing…");
+            Txt(dc, now, button, titleFont, ColAccentHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        else if (chosen) Txt(dc, Lang::T(L"\u2713 使用中", L"\u2713 Using now"), button, titleFont, RGB(156, 202, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        else
+        {
+            const bool usable = idle && (row.installed || row.downloadable);
+            SmoothBox(dc, button, Sc(10), usable ? RGB(34, 41, 58) : RGB(22, 26, 36), usable ? RGB(58, 68, 94) : RGB(34, 40, 54), true);
+            Txt(dc, VersionRowAction(row), button, titleFont, usable ? RGB(236, 240, 248) : ColDisabledText, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
     }
-    Txt(dc, Lang::T(L"暗い項目はOriginX未対応のため、インストール・切替できません。", L"Dimmed versions are not supported by OriginX and cannot be installed or switched to."),
-        MR(328, 302, 788, 30), smallFont, ColMuted);
-    Txt(dc, Lang::T(L"公開一覧: ", L"Published list: ") + versionDbNote, MR(328, 340, 788, 24), smallFont, ColMuted);
-    Txt(dc, Lang::T(L"別の版に切り替えるときは Minecraft を終了してください。通常起動が別の版なら本体を取得します（PC内に別コピーがあっても対象）。同じ版なら再取得しません。", L"Close Minecraft when switching to another version. If the normal launch is another version, the game is downloaded (even if another copy is on this PC). The same version is not downloaded again."),
-        MR(328, 390, 788, 90), smallFont, ColMuted, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+    const int shown = static_cast<int>(std::min<size_t>(list.size() - std::min<size_t>(list.size(), versionListScroll), kVersionRowsShown));
+    int y = 84 + std::max(1, shown) * 62;
+    if (list.size() > static_cast<size_t>(kVersionRowsShown))
+        Txt(dc, Lang::T(L"ホイールでほかの版も見られます（全 ", L"Scroll for more (") + std::to_wstring(list.size()) + Lang::T(L" 件）", L" in all)"),
+            MR(328, y - 6, 788, 20), menuNoteFont, ColMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (!unsupported.empty())
+    {
+        std::wstring ids;
+        for (const auto& id : unsupported) ids += (ids.empty() ? L"" : L" \u00B7 ") + Wide(id);
+        Txt(dc, Lang::T(L"OriginX 未対応: ", L"Not supported by OriginX yet: ") + ids, MR(332, y + 12, 780, 22), smallFont, RGB(110, 122, 146),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    Txt(dc, Lang::T(L"公開一覧: ", L"Published list: ") + versionDbNote, MR(332, y + 36, 780, 20), menuNoteFont, RGB(96, 106, 128),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    // The normal-launch switch (moved here from General).
+    const RECT box = MR(328, 516, 788, 68);
+    SmoothBox(dc, box, Sc(12), RGB(20, 25, 37), RGB(33, 41, 58), true);
+    Txt(dc, Lang::T(L"通常起動も切り替える", L"Switch the normal launch too"), MR(350, 524, 640, 26), titleFont, ColText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    Txt(dc, syncNormal ? Lang::T(L"Launch と版の選択で、Windows の通常起動の版も合わせます。", L"Launch and choosing a version also change Windows' normal-launch version.")
+                       : Lang::T(L"Windows の通常起動の版は変えません（この PC に無い版だけ、確認のあと入れます）。", L"Windows' normal-launch version is not changed (only a missing version is installed, after asking)."),
+        MR(350, 550, 660, 24), smallFont, ColMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawSyncSwitch(dc);
 }
 
 void Divider(HDC dc, int y)
@@ -3161,20 +4165,6 @@ void Divider(HDC dc, int y)
     HBRUSH brush = CreateSolidBrush(ColLine);
     FillRect(dc, &line, brush);
     DeleteObject(brush);
-}
-
-RECT SyncSwitchRect() { return MR(1040, 530, 76, 36); }
-
-void DrawSyncSwitch(HDC dc)
-{
-    const RECT track = SyncSwitchRect();
-    const int height = track.bottom - track.top, inset = Sc(4);
-    Box(dc, track, height / 2, syncNormal ? ColAccent : ColSide, syncNormal ? ColAccent : ColBorder);
-    const int knob = height - 2 * inset;
-    const int left = syncNormal ? track.right - inset - knob : track.left + inset;
-    Box(dc, RECT{left, track.top + inset, left + knob, track.top + inset + knob}, knob / 2, RGB(255, 255, 255), RGB(255, 255, 255), false);
-    Txt(dc, syncNormal ? L"ON" : L"OFF", RECT{track.left - Sc(60), track.top, track.left - Sc(10), track.bottom}, smallFont,
-        syncNormal ? ColAccentHi : ColMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
 // Settings > General, top right: 日本語 | English (user, 2026-11-17). The HUD reads the same choice (LangWin.h).
@@ -3208,6 +4198,12 @@ void DrawGeneral(HDC dc)
     const UINT wrap = DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX;
     Txt(dc, L"Game location", MR(328, 52, 500, 28), boldFont, ColText);
     DrawLanguageSwitch(dc);
+    if (LoggedIn())
+    {
+        const RECT r = LogoutRect();
+        Box(dc, r, Sc(8), ColSide, ColBorder);
+        Txt(dc, Lang::T(L"ログアウト", L"Log out"), r, smallFont, ColMuted, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
     Txt(dc, Lang::T(L"選択した版（", L"The Minecraft game for the chosen version (") + Wide(selected.target.id) + Lang::T(L"）のMinecraft本体。自動検出、または「選択…」で指定します。", L"). Auto-detect, or set it with \"Select…\"."),
         MR(328, 82, 790, 24), smallFont, ColMuted);
     Divider(dc, 178);
@@ -3219,24 +4215,12 @@ void DrawGeneral(HDC dc)
     Divider(dc, 394);
     Txt(dc, L"Help", MR(328, 414, 500, 28), boldFont, ColText);
     Txt(dc, Lang::T(L"使い方と、ゲームに必要なWindowsの部品。", L"How to use it, and the Windows components the game needs."), MR(328, 444, 540, 44), smallFont, ColMuted, wrap);
-    Divider(dc, 502);
-    Txt(dc, L"Normal launch", MR(328, 522, 500, 28), boldFont, ColText);
-    Txt(dc, syncNormal ? Lang::T(L"ON：Launch と版の選択で、Windows の通常起動（スタートメニューなど）の版も選んだ版に変えます。すでにその版ならダウンロードしません。", L"ON: Launch and choosing a version also change Windows' normal-launch version (Start menu etc.). Nothing is downloaded if it is already that version.")
-                       : Lang::T(L"OFF：Windows の通常起動の版は変えません。この PC に無い版だけ、確認のあとダウンロードして入れます（このとき通常起動の版も変わります）。", L"OFF: Windows' normal-launch version is not changed. Only versions missing on this PC are downloaded after asking (this also changes the normal-launch version)."),
-        MR(328, 552, 640, 44), smallFont, ColMuted, wrap);
-    DrawSyncSwitch(dc);
-    Divider(dc, 610);
-    Txt(dc, Lang::T(L"DLLは版ごとに保存し、公開された更新を起動時に確認します。通常起動の版は Home の Launch の下からも変えられます。ワールドの版ごとの分離は未対応です。"
-            L"対応待ちの版は起動できません。配布先が未公開・オフラインの場合は保存済み一覧を使います。", L"DLLs are kept per version, and published updates are checked at startup. The normal-launch version can also be changed under Launch on Home. Separating worlds per version is not supported. "
-            L"Versions waiting for support cannot be launched. If the source is unpublished or offline, the saved list is used."),
-        MR(328, 630, 788, 64), smallFont, ColMuted, wrap);
 }
 
 void DrawLogs(HDC dc)
 {
-    Txt(dc, L"Activity", MR(328, 48, 300, 30), boldFont, ColText);
     Txt(dc, L"Open log file", LogFileLink(), smallFont, ColAccentHi, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    const RECT inner = MR(324, 96, 792, 606);
+    const RECT inner = MR(324, 40, 792, 552);
     Box(dc, inner, 12, ColSide, ColLine);
     const int timeWidth = Sc(52), pad = Sc(14);
     std::vector<int> heights(history.size());
@@ -3265,44 +4249,46 @@ void DrawLogs(HDC dc)
     }
 }
 
-// A small rounded square with a symbol, in front of each tab and Return.
-void TabIcon(HDC dc, RECT row, const wchar_t* glyph, COLORREF fill)
+// News (2026-11 redesign): filled from the signed news list in a later change; until then, a quiet empty state.
+void DrawNews(HDC dc)
 {
-    const int size = Sc(36);
-    const RECT icon{row.left + Sc(10), (row.top + row.bottom - size) / 2, row.left + Sc(10) + size, (row.top + row.bottom + size) / 2};
-    Box(dc, icon, 10, fill, fill, false);
-    Txt(dc, glyph, icon, symFont, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    Txt(dc, Lang::T(L"更新のお知らせはまだありません。", L"No news yet."), MR(328, 52, 788, 30), font, ColMuted);
 }
+
+// Settings: one dark panel on the picture, "\u2190 Home", the title and text tabs (General, Versions, Logs, News).
+RECT SettingsPanelRect() { return MR(154, 72, 840, 664); }
+RECT SettingsBackRect() { return MR(180, 94, 104, 38); }
+RECT SettingsTabRect(int i) { return MR(590 + i * 94, 96, 92, 36); }   // i = settingsTab
 
 void DrawSettingsScene(HDC dc, int width, int height)
 {
-    RECT all{0, 0, width, height};
-    FillRect(dc, &all, background);
-    // Left panel: title, tabs, Return.
-    Box(dc, MR(24, 24, 260, 702), 22, ColPanel, ColLine);
-    if (logoIcon) DrawIconEx(dc, Sc(48), Sc(46), logoIcon, Sc(40), Sc(40), 0, nullptr, DI_NORMAL);
-    Txt(dc, L"Settings", MR(100, 44, 170, 44), heroFont, RGB(255, 255, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    const wchar_t* labels[3] = {L"General", L"Version", L"Logs"};
-    const wchar_t* glyphs[3] = {L"⚙", L"▦", L"▤"};
-    for (int i = 0; i < 3; i++)
+    (void)width;
+    (void)height;
+    // Opaque ColPanel: the General page's real controls paint that colour around themselves.
+    FancyBox(dc, SettingsPanelRect(), Sc(18), ColPanel, ColPanel, 1.0, RGB(255, 255, 255), 0.09, RGB(0, 0, 0), Sc(26), 0.55);
+    const RECT back = SettingsBackRect();
+    SmoothBox(dc, back, Sc(10), RGB(22, 27, 40), RGB(40, 48, 66), true);
+    Txt(dc, Lang::T(L"\u2190 ホーム", L"\u2190 Home"), back, smallFont, RGB(196, 204, 218), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    Txt(dc, L"Settings", MR(300, 86, 280, 52), heading, RGB(255, 255, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    const RECT first = SettingsTabRect(0), last = SettingsTabRect(3);
+    SmoothBox(dc, RECT{first.left - Sc(4), first.top - Sc(4), last.right + Sc(4), last.bottom + Sc(4)}, Sc(12), RGB(8, 11, 19), RGB(30, 37, 54), true);
+    const wchar_t* names[4] = {L"General", L"Versions", L"Logs", L"News"};
+    for (int i = 0; i < 4; i++)
     {
-        const RECT row = TabRect(i);
+        const RECT r = SettingsTabRect(i);
         const bool on = i == settingsTab;
-        if (on) Box(dc, row, 16, ColAccent, ColAccent);
-        TabIcon(dc, row, glyphs[i], on ? ColAccentDown : ColSecondary);
-        Txt(dc, labels[i], RECT{row.left + Sc(60), row.top, row.right, row.bottom}, on ? boldFont : font,
-            on ? RGB(255, 255, 255) : ColText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (on) FancyBox(dc, r, Sc(9), RGB(61, 141, 255), RGB(29, 99, 230), 1.0, RGB(156, 202, 255), 0.35, ColAccent, Sc(8), 0.25);
+        Txt(dc, names[i], r, tabFont, on ? RGB(255, 255, 255) : RGB(139, 147, 163), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
-    const RECT back = ReturnRect();
-    Box(dc, back, 16, ColSecondary, ColBorder);
-    TabIcon(dc, back, L"←", ColAccent);
-    Txt(dc, L"Return", RECT{back.left + Sc(60), back.top, back.right, back.bottom}, font, ColText,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    // Right panel: the chosen tab.
-    Box(dc, MR(300, 24, 840, 702), 22, ColPanel, ColLine);
+    // The tab content is authored at the old place and shifted here.
+    POINT origin{};
+    GetViewportOrgEx(dc, &origin);
+    SetViewportOrgEx(dc, origin.x + Sc(kTabDx), origin.y + Sc(kTabDy), nullptr);
     if (settingsTab == 1) DrawVersions(dc);
     else if (settingsTab == 2) DrawLogs(dc);
+    else if (settingsTab == 3) DrawNews(dc);
     else DrawGeneral(dc);
+    SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
 }
 
 // While the screens slide the real controls are hidden; draw pictures of them in their places.
@@ -3329,15 +4315,23 @@ void DrawControlFaces(HDC dc, const std::vector<int>& ids)
     }
 }
 
-// Home is on top, Settings right below it. `scroll` is 0 on Home, 1 on Settings, in between while sliding.
+// The picture stays; Home is on top and Settings right below it. `scroll` is 0 on Home, 1 on Settings, in between
+// while sliding. The top bar stays too.
 void DrawUi(HDC dc, int width, int height)
 {
+    if (LoadingScreenShown() && scroll == 0 && !scrolling)
+    {
+        DrawLoadingScreen(dc, width, height);
+        DrawTopBar(dc);
+        return;
+    }
+    loadingStart = 0;
+    DrawBackground(dc, width, height);
     const int offset = static_cast<int>(std::lround(scroll * height));
     if (offset < height)
     {
         SetViewportOrgEx(dc, 0, -offset, nullptr);
         DrawHome(dc, width, height);
-        if (scrolling) DrawControlFaces(dc, {Apply, HomeSettings});
     }
     if (offset > 0)
     {
@@ -3346,9 +4340,42 @@ void DrawUi(HDC dc, int width, int height)
         if (scrolling && settingsTab == 0) DrawControlFaces(dc, {Game, AutoDetect, PickGame, ImportGame, CheckUpdates, Guide});
     }
     SetViewportOrgEx(dc, 0, 0, nullptr);
+    DrawTopBar(dc);
 }
 
 bool InRect(const RECT& r, int x, int y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
+
+// Launch was pressed: once the update check has its answers, start - or stop when that check found an update.
+void LaunchIfChecked()
+{
+    if (!launchAfterCheck || state != State::Idle || updateCheck.Running(GetTickCount64())) return;
+    launchAfterCheck = false;
+    const bool held = launchHeldForCheck;
+    launchHeldForCheck = false;
+    LaunchTime("update check done");
+    UpdateLaunchGate();
+    if (offerRunning || (held && offer != Offer::None && !offerDone))
+    {
+        launchClickAt = 0;
+        Status(Lang::T(L"アップデートがあるため、起動を止めました。更新してから起動してください。", L"Launch stopped: an update is available. Update first, then launch."));
+        return;
+    }
+    if (!selected.available) throw std::runtime_error(selected.reason);
+    launchNote.clear();
+    // (user, 2026-11-09) Switch on: Windows' normal-launch version follows the chosen one (no download when
+    // Windows already has it). Off: OriginX's copy / the found install starts, Windows is not touched; a version
+    // not on this PC at all can only come from Windows, so that is asked first.
+    const std::string id = selected.target.id;
+    if (syncNormal) StartSwitch(id, true);
+    else if (installedGames.count(id) || !Text(Game).empty()) FetchAndApply();
+    else if (ConfirmDialog(window, Lang::T(L"Minecraft ", L"Minecraft ") + Wide(id) + Lang::T(L" をダウンロードしますか？", L" — download?"),
+                           L"Minecraft " + Wide(id) + Lang::T(L" はまだこの PC にありません。\r\n\r\nMicrosoft からダウンロード（数GB）して Windows に入れてから起動します。"
+                                  L"Windows の通常起動の版も ", L" is not on this PC yet.\r\n\r\nIt will be downloaded from Microsoft (several GB) and installed in Windows before launching. "
+                                  L"Windows' normal-launch version also changes to ") + Wide(id) + Lang::T(L" に変わります。", L"."),
+                           Lang::T(L"ダウンロード", L"Download"), Lang::T(L"やめる", L"Cancel")))
+        StartSwitch(id, true, true);
+    else Status(Lang::T(L"起動を取り消しました（Minecraft ", L"Launch cancelled (Minecraft ") + Wide(id) + Lang::T(L" はこの PC にありません）。", L" is not on this PC)."));
+}
 
 LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lParam)
 {
@@ -3357,7 +4384,35 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
         switch (message)
         {
         case WM_CREATE: window = handle; BuildUi(); return 0;
-        case CheckMessage: if (state == State::Idle) CheckForUpdates(); return 0;
+        case WM_NCHITTEST:
+        {
+            // v2: no Windows title bar; the top bar drags the window except where it has something to click.
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(handle, &point);
+            if (point.y >= 0 && point.y < Sc(kTitleBarHeight))
+            {
+                const RECT active[] = {MinimiseRect(), CloseRect(), VersionPillRect()};
+                for (const RECT& r : active) if (InRect(r, point.x, point.y)) return HTCLIENT;
+                if (channelMenuOpen) return HTCLIENT;
+                return HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+        case CheckMessage: CheckEverything(); return 0;
+        case LauncherFoundMessage:   // a newer stable launcher: its download goes on in the thread
+            launcherFound = static_cast<uint64_t>(wParam);
+            LauncherUpdateDiagnostic("Launcher build " + std::to_string(launcherFound) + " found; offered while it downloads");
+            UpdateLaunchGate();
+            UpdateAnswer(UpdateCheck::Launcher, true);
+            Refresh();
+            LaunchIfChecked();
+            return 0;
+        case AvatarMessage:
+            if (avatarThread.joinable()) avatarThread.join();
+            if (storedAccount.token.empty()) DeleteAccount(privateDirectory);   // logged out meanwhile: the icon file goes too
+            ReloadAvatar();
+            Refresh();
+            return 0;
         case LauncherUpdateMessage:
         {
             std::unique_ptr<LauncherUpdateResult> result(reinterpret_cast<LauncherUpdateResult*>(lParam));
@@ -3376,13 +4431,27 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
                                                                              : "could not get the stop information and none is saved; nothing stopped");
             }
             if (!result->error.empty()) Status(Lang::T(L"ランチャーの更新は確認できませんでした（このまま使えます）: ", L"Could not check for launcher updates (you can keep using it): ") + Wide(result->error));
+            if (!result->error.empty())
+            {
+                if (launcherFound) updateCheck.Fail(UpdateCheck::Launcher);   // found, but not downloaded: the bar says so, with Retry
+                ForgetFoundLauncher();
+                UpdateAnswer(UpdateCheck::Launcher, false);
+            }
             else if (!result->file.empty())
             {
                 readyLauncher = result->file;
-                readyLauncherBuild = result->build;
-                ApplyLauncherUpdate();   // now if idle, else when the current step ends (Busy)
+                readyLauncherBuild = launcherFound = result->build;
+                UpdateAnswer(UpdateCheck::Launcher, true);
+                if (offerRunning && offer == Offer::Launcher && state == State::Idle) { InstallReadyLauncher(); return 0; }   // Update was pressed already
             }
-            else CheckTestLauncherUpdate();   // nothing newer on stable: a test account may have a test build
+            else
+            {
+                CheckTestLauncherUpdate();   // nothing newer on stable: a test account may have a test build
+                UpdateAnswer(UpdateCheck::Launcher, true);
+            }
+            UpdateLaunchGate();
+            Refresh();
+            LaunchIfChecked();
             return 0;
         }
         case ApplyLauncherMessage: ApplyLauncherUpdate(); return 0;
@@ -3395,25 +4464,9 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             RefreshVersions(selected.target.id);
             Status(result->error.empty() ? Lang::T(L"更新一覧を確認しました。版を選んで起動してください。", L"Checked the update list. Choose a version and launch.") :
                 Lang::T(L"保存済み一覧を使用します。", L"Using the saved list.") + Wide(result->error));
-            if (launchAfterCheck)
-            {
-                launchAfterCheck = false;
-                if (!selected.available) throw std::runtime_error(selected.reason);
-                launchNote.clear();
-                // (user, 2026-11-09) Switch on: Windows' normal-launch version follows the chosen one (no download when
-                // Windows already has it). Off: OriginX's copy / the found install starts, Windows is not touched; a version
-                // not on this PC at all can only come from Windows, so that is asked first.
-                const std::string id = selected.target.id;
-                if (syncNormal) StartSwitch(id, true);
-                else if (installedGames.count(id) || !Text(Game).empty()) FetchAndApply();
-                else if (ConfirmDialog(window, Lang::T(L"Minecraft ", L"Minecraft ") + Wide(id) + Lang::T(L" をダウンロードしますか？", L" — download?"),
-                                       L"Minecraft " + Wide(id) + Lang::T(L" はまだこの PC にありません。\r\n\r\nMicrosoft からダウンロード（数GB）して Windows に入れてから起動します。"
-                                              L"Windows の通常起動の版も ", L" is not on this PC yet.\r\n\r\nIt will be downloaded from Microsoft (several GB) and installed in Windows before launching. "
-                                              L"Windows' normal-launch version also changes to ") + Wide(id) + Lang::T(L" に変わります。", L"."),
-                                       Lang::T(L"ダウンロード", L"Download"), Lang::T(L"やめる", L"Cancel")))
-                    StartSwitch(id, true);
-                else Status(Lang::T(L"起動を取り消しました（Minecraft ", L"Launch cancelled (Minecraft ") + Wide(id) + Lang::T(L" はこの PC にありません）。", L" is not on this PC)."));
-            }
+            UpdateAnswer(UpdateCheck::List, result->error.empty());
+            if (offerRunning && offer == Offer::Launcher && !readyLauncher.empty()) { InstallReadyLauncher(); return 0; }
+            LaunchIfChecked();
             return 0;
         }
         case VersionDbMessage:
@@ -3435,11 +4488,43 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             std::unique_ptr<SwitchResult> result(reinterpret_cast<SwitchResult*>(lParam));
             if (!result) throw std::runtime_error(Lang::T("Minecraftの版変更の結果を受け取れませんでした。", "Did not receive the result of changing the Minecraft version."));
             if (switchThread.joinable()) switchThread.join();
+            if (closeAfterSwitch)
+            {
+                CacheLog("switch stopped, closing; Windows was not changed");
+                DestroyWindow(handle);
+                return 0;
+            }
             Busy(State::Idle);
             EndProgress();
             switchingId.clear();
             ScanInstalled();
             QueryNormalVersion();   // what Windows starts normally now, whatever the result
+            if (result->need == 1)
+            {
+                // Design 2026-11-19 section 5-3: asked once; the answer is kept (user, 2026-11-19). No name of the
+                // other launcher (user, 2026-11-19).
+                if (ConfirmDialog(window, Lang::T(L"今の Minecraft の登録を外しますか？", L"Unregister the current Minecraft?"),
+                                  Lang::T(L"今の Minecraft は別のランチャーで入れたものです。選んだ版を入れるには、その登録を一度外します。\r\n\r\n"
+                                          L"外す前にワールドと設定を退避します。別のランチャーのフォルダーには触れません。"
+                                          L"入れられなかったときは元の登録に戻します。\r\n\r\n"
+                                          L"別のランチャーでまた使うときは、そちらで登録し直しが要る場合があります。この確認は今回だけです。",
+                                          L"The current Minecraft was installed by another launcher. To install the chosen version, its registration is removed once.\r\n\r\n"
+                                          L"Worlds and settings are backed up first. The other launcher's folder is not touched. "
+                                          L"If the install fails, the previous registration is put back.\r\n\r\n"
+                                          L"To use the other launcher again, it may need to register the game again. You are asked only this once."),
+                                  Lang::T(L"外して入れる", L"Unregister and install"), Lang::T(L"やめる", L"Cancel")))
+                {
+                    folderSwitchConsent = true;
+                    Save();
+                    StartSwitch(result->id, result->launchAfter);
+                    return 0;
+                }
+                result->error = Lang::T("登録を外すのをやめたため、通常起動の版は変更していません。", "Unregistering was cancelled, so the normal-launch version was not changed.");
+            }
+            else if (result->need == 2 &&
+                     ConfirmDialog(window, Lang::T(L"開発者モードを ON にしてください", L"Turn on Developer Mode"), Wide(result->error),
+                                   Lang::T(L"Windows の設定を開く", L"Open Windows Settings"), Lang::T(L"閉じる", L"Close")))
+                ShellExecuteW(window, L"open", L"ms-settings:developers", nullptr, nullptr, SW_SHOWNORMAL);
             if (!result->error.empty() && result->launchAfter)
             {
                 // Launch does not need Windows' registered version: OriginX starts its own copy of the chosen version.
@@ -3502,7 +4587,9 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             {
                 // the user logged out while this ran: drop it, and the icon file it may have written meanwhile
                 if (storedAccount.token.empty()) DeleteAccount(privateDirectory);
+                UpdateAnswer(UpdateCheck::Account, true);
                 Refresh();
+                LaunchIfChecked();
                 return 0;
             }
             if (result->status)
@@ -3511,6 +4598,7 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
                 MergeChannelVersions();
                 RefreshVersions(selected.target.id);
                 ReloadAvatar();
+                if (result->newAvatar) StartAvatar(result->status->avatarUrl, result->epoch);
                 CheckTestLauncherUpdate();
                 if (result->interactive) Status(Lang::T(L"Discord にログインしました: ", L"Logged in to Discord: ") + Wide(result->status->name));
             }
@@ -3518,15 +4606,20 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             else
             {
                 // the saved key could not be checked: the account stays as drawn, except when the key has expired
-                accountStatus.reset();
-                if (result->error.find(Lang::T("期限が切れました", "expired")) != std::string::npos) accountExpired = true;
+                // (a check later on that gets no answer keeps the last one: Launch asks again when it is old)
+                if (result->error.find(Lang::T("期限が切れました", "expired")) != std::string::npos) { accountStatus.reset(); accountExpired = true; }
             }
+            UpdateLaunchGate();
+            // The test/early list only matters while such a channel is chosen; an expired login shows its own button.
+            UpdateAnswer(UpdateCheck::Account, result->status || accountExpired || wantedChannel == Channel::Stable);
             Refresh();
+            LaunchIfChecked();
             return 0;
         }
         case PackageMessage:
         {
             std::unique_ptr<PackageResult> result(reinterpret_cast<PackageResult*>(lParam));
+            if (launchClickAt) LaunchTime("DLL package ready");
             if (preparation.joinable()) preparation.join();
             Busy(State::Idle);
             if (result->status && accountEpoch.Current(result->epoch)) NoteAccountStatus(*result->status);   // not after a logout
@@ -3541,6 +4634,22 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             {
                 const std::wstring note = Wide(SignatureStoppedNote());
                 launchNote += (launchNote.empty() ? std::wstring{} : std::wstring(L"\r\n")) + note;
+            }
+            if (prefetchOnly)
+            {
+                prefetchOnly = false;
+                offerRunning = false;
+                if (!result->error.empty()) { UpdateLaunchGate(); Refresh(); throw std::runtime_error(result->error); }
+                offerDone = true;   // saved: Launch uses this copy without downloading again
+                Status(Lang::T(L"アップデートしました。", L"Updated."));
+                UpdateLaunchGate();
+                if (const auto now = GetTickCount64(); LookAgainAfterClientUpdate(launcherFound != 0, updateCheck.Running(now)))
+                {
+                    updateCheck.Begin(now);
+                    AskForLauncher();
+                }
+                Refresh();
+                return 0;
             }
             if (!result->error.empty()) throw std::runtime_error(result->error);
             packageRoot = result->root;
@@ -3613,10 +4722,22 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             case AutoDetect: if (state == State::Idle && FindInstalledGame(false)) Save(); break;
             case ImportGame: if (state == State::Idle) ImportFolder(); break;
             case Apply:
-                if (state == State::Idle) { launchAfterCheck = true; CheckForUpdates(); }
+                if (offer != Offer::None && !offerDone) break;   // an update is offered: the banner first
+                if (offerDone) { offer = Offer::None; offerDone = false; }
+                if (updateCheck.Running(GetTickCount64()) && !launchAfterCheck)   // the check at start is still running: wait for it
+                {
+                    launchClickAt = GetTickCount64();
+                    LaunchTime("launch pressed during the update check");
+                    launchAfterCheck = launchHeldForCheck = true;
+                    Status(Lang::T(L"更新を確認してから起動します…", L"Checking for updates before launching…"));
+                    UpdateLaunchGate();
+                    Refresh();
+                }
+                else if (launchAfterCheck) break;
+                else if (state == State::Idle) { launchClickAt = GetTickCount64(); LaunchTime("launch pressed"); launchAfterCheck = true; CheckForUpdates(); }
                 else if (state == State::Checking) { launchAfterCheck = true; Status(Lang::T(L"更新を確認してから起動します…", L"Checking for updates before launching…")); }
                 break;
-            case CheckUpdates: if (state == State::Idle) CheckForUpdates(); break;
+            case CheckUpdates: CheckEverything(); break;
             case Guide:
                 ShellExecuteW(handle, L"open", fs::is_regular_file(bundle / "README-ja.md") ? (bundle / "README-ja.md").c_str()
                               : L"https://originx.originx-client.workers.dev/", nullptr, nullptr, SW_SHOWNORMAL);
@@ -3626,6 +4747,32 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             }
             return 0;
         case WM_TIMER:
+            if (wParam == CloseAfterSwitchTimer) { KillTimer(handle, CloseAfterSwitchTimer); DestroyWindow(handle); return 0; }
+            if (wParam == CloseAfterLaunchTimer) { KillTimer(handle, CloseAfterLaunchTimer); DestroyWindow(handle); return 0; }
+            if (wParam == WorkingTimer)
+            {
+                if (state == State::Switching && InstallBar::Working(std::clamp(switchSeenPhase, 0, 3), progressPercent))
+                {
+                    const RECT track = SwitchTrackArea();
+                    InvalidateRect(handle, &track, FALSE);
+                }
+                else KillTimer(handle, WorkingTimer);
+                return 0;
+            }
+            if (wParam == LoadingTimer)
+            {
+                if (!LoadingScreenShown()) { KillTimer(handle, LoadingTimer); loadingTimerOn = false; }
+                InvalidateRect(handle, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == CheckTimer)
+            {
+                const auto view = UpdateCheckView();
+                if (page != 0 || (view != UpdateCheck::View::Checking && view != UpdateCheck::View::UpToDate)) KillTimer(handle, CheckTimer);
+                const RECT bar = UpdateBannerRect();
+                InvalidateRect(handle, &bar, FALSE);
+                return 0;
+            }
             if (wParam == SlideTimer) AdvanceSlide();
             else Tick();
             return 0;
@@ -3651,37 +4798,58 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
         case WM_ERASEBKGND: return 1;   // everything is drawn from the back buffer
         case WM_LBUTTONDOWN:
         {
-            const int x = static_cast<short>(LOWORD(lParam)), y = static_cast<short>(HIWORD(lParam));
+            int x = static_cast<short>(LOWORD(lParam)), y = static_cast<short>(HIWORD(lParam));
             if (scrolling) return 0;
-            if (page == 0)
+            if (channelMenuOpen)
             {
-                if (channelMenuOpen)
-                {
-                    // a click inside the menu picks an entry, a click anywhere else only closes it
-                    const auto entries = ChannelMenu();
-                    const int count = static_cast<int>(entries.size());
-                    channelMenuOpen = false;
-                    for (int i = 0; i < count; i++)
-                        if (InRect(HomeChannelMenuRow(i, count), x, y))
-                        {
-                            if (entries[i].logout) Logout();
-                            else { wantedChannel = entries[i].channel; Save(); MergeChannelVersions(); RefreshVersions(selected.target.id); CheckTestLauncherUpdate(); }
-                            break;
-                        }
-                    Refresh();
-                    return 0;
-                }
-                if (InRect(HomeLogsLink(), x, y)) { settingsTab = 2; GoTo(1); }
-                else if (InRect(HomeVersionsLink(), x, y) || InRect(HomeVersionUnderLaunch(), x, y)) { settingsTab = 1; GoTo(1); }
-                else if (InRect(HomeNormalLine(), x, y) && NormalSwitchOffered()) StartSwitch(selected.target.id, false);
-                else if (!LoggedIn() && InRect(HomeLoginButton(), x, y)) StartAccount(true);
-                else if (LoggedIn() && InRect(HomeChannelButton(), x, y)) { channelMenuOpen = true; Refresh(); }
+                // a click inside the menu picks an entry, a click anywhere else only closes it
+                const auto entries = ChannelMenu();
+                const int count = static_cast<int>(entries.size());
+                channelMenuOpen = false;
+                for (int i = 0; i < count; i++)
+                    if (InRect(HomeChannelMenuRow(i, count), x, y))
+                    {
+                        { wantedChannel = entries[i].channel; Save(); MergeChannelVersions(); RefreshVersions(selected.target.id); CheckTestLauncherUpdate(); }
+                        break;
+                    }
+                Refresh();
                 return 0;
             }
-            if (InRect(ReturnRect(), x, y)) { GoTo(0); return 0; }
-            for (int i = 0; i < 3; i++)
-                if (InRect(TabRect(i), x, y)) { settingsTab = i; ShowPage(); return 0; }
+            if (InRect(MinimiseRect(), x, y)) { ShowWindow(window, SW_MINIMIZE); return 0; }
+            // Update pressed, the new launcher still downloading: nothing behind the loading screen is pressed.
+            if (offerRunning && offer == Offer::Launcher && !InRect(CloseRect(), x, y)) return 0;
+            if (page == 0 && UpdateBannerShown() && InRect(UpdateBannerButton(), x, y)) { StartOfferedUpdate(); return 0; }
+            if (page == 0 && UpdateCheckView() == UpdateCheck::View::Failed && InRect(UpdateBannerButton(), x, y)) { CheckEverything(); return 0; }
+            if (InRect(CloseRect(), x, y)) { PostMessageW(window, WM_CLOSE, 0, 0); return 0; }
+            // Top bar, on both screens: the version pill opens Settings > Versions, its chip the channel menu.
+            if (LoggedIn() && InRect(HomeChannelButton(), x, y)) { channelMenuOpen = true; Refresh(); return 0; }
+            if (InRect(VersionPillRect(), x, y))
+            {
+                settingsTab = 1;
+                if (page == 0) GoTo(1); else ShowPage();
+                return 0;
+            }
+            if (page == 0)
+            {
+                if (InRect(HomeLaunchRect(), x, y))
+                {
+                    if (IsWindowEnabled(GetDlgItem(window, Apply))) SendMessageW(window, WM_COMMAND, MAKEWPARAM(Apply, BN_CLICKED), 0);
+                    return 0;
+                }
+                if (state != State::Switching && InRect(HomeSettingsRect(), x, y)) { settingsTab = 0; GoTo(1); return 0; }
+                if (InRect(HomeNewsTab(), x, y)) { settingsTab = 3; GoTo(1); return 0; }
+                if (!LoggedIn() && InRect(HomeLoginButton(), x, y)) { StartAccount(true); return 0; }
+                if (InRect(HomeNormalLine(), x, y) && NormalSwitchOffered()) StartSwitch(selected.target.id, false);
+                return 0;
+            }
+            if (InRect(SettingsBackRect(), x, y)) { GoTo(0); return 0; }
+            for (int i = 0; i < 4; i++)
+                if (InRect(SettingsTabRect(i), x, y)) { settingsTab = i; ShowPage(); return 0; }
+            // The tab content is drawn shifted (kTabDx / kTabDy); its rects are authored at the old place.
+            x -= Sc(kTabDx);
+            y -= Sc(kTabDy);
             if (settingsTab == 2 && InRect(LogFileLink(), x, y)) OpenLogs();
+            if (settingsTab == 0 && LoggedIn() && InRect(LogoutRect(), x, y)) { Logout(); return 0; }
             for (int half = 0; settingsTab == 0 && half < 2; half++)
                 if (InRect(LanguageRect(half), x, y) && (half == 1) != Lang::English())
                 {
@@ -3692,7 +4860,28 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
                                    L"Switched the language to English. The HUD switches the next time it starts."));
                     return 0;
                 }
-            if (settingsTab == 0 && state == State::Idle && InRect(SyncSwitchRect(), x, y))
+            if (settingsTab == 1 && state == State::Idle)
+            {
+                const auto list = VersionList();
+                ClampVersionScroll(list.size());
+                for (int slot = 0; slot < kVersionRowsShown; ++slot)
+                {
+                    const size_t index = static_cast<size_t>(versionListScroll + slot);
+                    if (index >= list.size() || !InRect(VersionRowButton(slot), x, y)) continue;
+                    const VersionRow row = list[index];
+                    if (row.id == selected.target.id || row.id == switchingId) return 0;
+                    if (!ClientVersionSelectable(row.id, row.supported))
+                        Status(Lang::T(L"この版はOriginX未対応のため、インストール・切替できません。", L"OriginX does not support this version, so it cannot be installed or switched to."));
+                    else
+                    {
+                        try { SelectUserVersion(row.id); }
+                        catch (...) { SyncVersionCards(); throw; }
+                    }
+                    Refresh();
+                    return 0;
+                }
+            }
+            if (settingsTab == 1 && state == State::Idle && InRect(SyncSwitchRect(), x, y))
             {
                 syncNormal = !syncNormal;
                 Save();
@@ -3701,6 +4890,15 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             }
             return 0;
         }
+        case WM_MOUSEWHEEL:
+            if (page == 1 && !scrolling && settingsTab == 1)
+            {
+                versionListScroll += GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? -1 : 1;
+                ClampVersionScroll(VersionList().size());
+                Refresh();
+                return 0;
+            }
+            break;
         case WM_PAINT:
         {
             PAINTSTRUCT paint;
@@ -3719,6 +4917,10 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             EndPaint(handle, &paint);
             return 0;
         }
+        case WM_CTLCOLORBTN:
+            // Owner-drawn buttons erase with this brush before WM_DRAWITEM; the default is the light system button
+            // colour, which flashed white when Settings showed them. DrawButtonFace paints the whole rect itself.
+            return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORLISTBOX:
             SetTextColor(reinterpret_cast<HDC>(wParam), ColText);
@@ -3739,8 +4941,37 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             return reinterpret_cast<LRESULT>(background);
         }
         case WM_CLOSE:
-            if (state == State::Installing || state == State::Preparing || state == State::Checking || state == State::Fetching ||
-                state == State::Switching)
+            if (state == State::Switching && !closeAfterSwitch)
+            {
+                // Before Windows is changed: stop, delete the partial download and close; the game stays as it was.
+                for (int from : {0, 1})
+                    if (switchPhase.compare_exchange_strong(from, SwitchStopped))
+                    {
+                        switchCancel = true;
+                        closeAfterSwitch = true;
+                        CacheLog("the window was closed while switching to " + switchingId + "; stopping before Windows is changed");
+                        ShowWindow(handle, SW_HIDE);
+                        SetTimer(handle, CloseAfterSwitchTimer, 20000, nullptr);   // a stuck connection does not keep it open
+                        return 0;
+                    }
+                // While Windows installs: a warning, the window stays (user, 2026-11-22).
+                ConfirmDialog(handle, Lang::T(L"今は閉じられません", L"Cannot close right now"),
+                              Lang::T(L"今は Minecraft をインストール中なので閉じられません！\r\n\r\n途中で止めるとゲームが壊れることがあります。終わるまで（1〜2分）待ってから閉じてください。",
+                                      L"Minecraft is being installed right now, so the launcher cannot close!\r\n\r\nStopping halfway can break the game. Wait until it is done (1–2 minutes), then close it."),
+                              L"OK", L"");
+                return 0;
+            }
+            if (closeAfterSwitch) return 0;
+            if ((state == State::Waiting || state == State::Attaching) && !closeAfterLaunch)
+            {
+                closeAfterLaunch = true;
+                CacheLog("the window was closed while the game was starting; finishing the start hidden, then closing");
+                ShowWindow(handle, SW_HIDE);
+                SetTimer(handle, CloseAfterLaunchTimer, 180000, nullptr);
+                return 0;
+            }
+            if (closeAfterLaunch && state != State::Idle) return 0;
+            if (state == State::Installing || state == State::Preparing || state == State::Checking || state == State::Fetching)
             {
                 Status(Lang::T(L"ゲームとローダーの準備が終わるまで、この画面を開いたままにしてください。", L"Keep this window open until the game and loader are ready."));
                 return 0;
@@ -3750,9 +4981,11 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
         case WM_DESTROY:
             loginCancel = true;
             if (accountThread.joinable()) accountThread.detach();
+            if (avatarThread.joinable()) avatarThread.detach();
             if (avatarBitmap) DeleteObject(avatarBitmap);
             KillTimer(handle, 1);
             KillTimer(handle, SlideTimer);
+            KillTimer(handle, WorkingTimer);
             if (versionDbThread.joinable()) versionDbThread.detach();
             if (switchThread.joinable()) switchThread.detach();
             if (normalQueryThread.joinable()) normalQueryThread.detach();
@@ -3793,8 +5026,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
             }
         }
         privateDirectory = KnownFolder(FOLDERID_LocalAppData) / "MyClient";
+        HashCacheDirectory() = privateDirectory / "hash-cache";
         fs::create_directories(privateDirectory);
         TrimLauncherLog();
+        LauncherUpdateDiagnostic("Launcher build " + std::to_string(LauncherBuild));
         Lang::Load(launcherExe);   // the saved choice, else the site page it was downloaded from, else Windows
         versionDbNote = Lang::T(L"未取得", L"not fetched");
         HANDLE single = singleInstance = CreateMutexW(nullptr, TRUE, L"Local\\MyClient.Launcher");
@@ -3826,12 +5061,34 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI");
         titleFont = CreateFontW(-Px(15), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI");
+        launchFont = CreateFontW(-Sc(30), 0, 0, 0, FW_EXTRABOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        launchSubFont = CreateFontW(-Sc(13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        greetBigFont = CreateFontW(-Sc(50), 0, 0, 0, FW_EXTRABOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        homeButtonFont = CreateFontW(-Sc(25), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI");   // Japanese labels too ("更新が必要です")
+        settingsButtonFont = CreateFontW(-Sc(22), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI");   // Japanese labels too ("更新が必要です")
+        newsFont = CreateFontW(-Px(13), 0, 2700, 2700, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,   // runs downward
+                               OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
         greetFont = CreateFontW(-Px(34), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI");
         versionLabelFont = CreateFontW(-Px(48), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI");
+        menuNameFont = CreateFontW(-Px(14), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI");
+        menuNoteFont = CreateFontW(-Px(11), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI");
         symFont = CreateFontW(-Px(16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Symbol");
+        iconFont = CreateFontW(-Px(16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
+        eyebrowFont = CreateFontW(-Px(11), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        tabFont = CreateFontW(-Px(14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI");
         logoIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(2), IMAGE_ICON, Sc(44), Sc(44), LR_DEFAULTCOLOR));
         background = CreateSolidBrush(ColBg);
         panelBrush = CreateSolidBrush(ColPanel);
@@ -3842,13 +5099,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
         type.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
         type.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         type.hbrBackground = background;
+        type.style = CS_DROPSHADOW;
         RegisterClassW(&type);
-        RECT rect{0, 0, Sc(1164), Sc(750)};
-        constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        AdjustWindowRect(&rect, style, FALSE);
-        HWND handle = CreateWindowW(type.lpszClassName, Lang::T(L"OriginX Client — 適用・起動", L"OriginX Client — Apply & Launch"), style,
-            CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top,
+        // v2: the window draws its own frame (WS_POPUP), centred on the work area; minimise stays (WS_MINIMIZEBOX)
+        // so the taskbar button works. Windows 11 rounds its corners (DWMWA_WINDOW_CORNER_PREFERENCE).
+        const int windowW = Sc(1164), windowH = Sc(750);
+        RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        // Composited (author 2026-12-15: Settings' buttons still flashed white when the page came up): the window and
+        // its buttons are painted together off screen and shown at once, so no button is ever seen half-drawn.
+        constexpr DWORD style = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
+        HWND handle = CreateWindowExW(WS_EX_COMPOSITED, type.lpszClassName, Lang::T(L"OriginX Client — 適用・起動", L"OriginX Client — Apply & Launch"), style,
+            work.left + std::max(0, static_cast<int>(work.right - work.left - windowW) / 2),
+            work.top + std::max(0, static_cast<int>(work.bottom - work.top - windowH) / 2), windowW, windowH,
             nullptr, nullptr, instance, nullptr);
+        if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll"))
+        {
+            using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+            if (const auto set = reinterpret_cast<SetAttribute>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute"))))
+            {
+                const int round = 2;        // DWMWCP_ROUND
+                if (handle) set(handle, 33, &round, sizeof round);   // DWMWA_WINDOW_CORNER_PREFERENCE (Windows 11; ignored before)
+            }
+        }
         if (!handle) throw std::runtime_error(Lang::T("ランチャー画面を作成できません。", "Cannot create the launcher window."));
         ShowWindow(handle, show);
         MSG message{};
@@ -3862,10 +5135,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
         DeleteObject(boldFont);
         DeleteObject(heroFont);
         DeleteObject(greetFont);
+        if (launchFont) DeleteObject(launchFont);
+        if (launchSubFont) DeleteObject(launchSubFont);
         if (versionLabelFont) DeleteObject(versionLabelFont);
+        if (menuNameFont) DeleteObject(menuNameFont);
+        if (menuNoteFont) DeleteObject(menuNoteFont);
         DeleteObject(symFont);
         DeleteObject(titleFont);
+        if (backgroundBitmap) DeleteObject(backgroundBitmap);
+        for (HFONT f : {greetBigFont, homeButtonFont, settingsButtonFont, newsFont}) if (f) DeleteObject(f);
         if (logoIcon) DestroyIcon(logoIcon);
+        if (logoBitmap) DeleteObject(logoBitmap);
         if (singleInstance) CloseHandle(singleInstance);
     }
     catch (const std::exception& error)

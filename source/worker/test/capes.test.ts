@@ -11,6 +11,13 @@ describe("capesFor", () => {
     expect(capesFor({ verified: true, founder: false, supporterCape: false, creator: false, moderator: true })).toEqual([2, 5, 6]);
     expect(capesFor({ verified: false, founder: false, supporterCape: false, creator: false, moderator: true })).toEqual([]);
   });
+  it("gives Partner and Developer independently to members only", () => {
+    const member = { verified: true, founder: false, supporterCape: false, creator: false };
+    expect(capesFor({ ...member, partner: true })).toEqual([2, 7]);
+    expect(capesFor({ ...member, developer: true })).toEqual([2, 8]);
+    expect(capesFor({ ...member, partner: true, developer: true })).toEqual([2, 7, 8]);
+    expect(capesFor({ ...member, verified: false, partner: true, developer: true })).toEqual([]);
+  });
   it("lets creators who are members into early", () => {
     expect(channelAccess({ verified: true, moderator: false, creator: true, partner: false, developer: false }).early).toBe(true);
     expect(channelAccess({ verified: false, moderator: false, creator: true, partner: false, developer: false }).early).toBe(false);

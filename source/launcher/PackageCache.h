@@ -11,8 +11,9 @@
 namespace MyClientLauncher {
 namespace PackageCache {
 
-// Provisional limits (design §3, user to confirm): at most 3 versions and 20 GB.
-constexpr size_t DefaultMaxVersions = 3;
+// Limits (design §3): at most 6 versions and 20 GB. Was 3: with the four versions the client supports, a switch
+// deleted one that was needed again soon, so it was downloaded every time (2026-12-01 author).
+constexpr size_t DefaultMaxVersions = 6;
 constexpr uint64_t DefaultMaxBytes = 20ull * 1024 * 1024 * 1024;
 
 inline constexpr const char* Prefix = "Microsoft.MinecraftUWP_";

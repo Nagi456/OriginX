@@ -118,6 +118,28 @@ inline std::string Invite(std::string_view message, unsigned packetType, bool au
     }
     return {};
 }
+inline bool NoInviteReply(std::string_view message, unsigned packetType, bool authored) {
+    if (authored || (packetType != 0 && packetType != 6)) return false;
+    const auto text = Lower(Clean(message));
+    constexpr std::string_view replies[] = {
+        "招待は来ていません", "招待が来ていません",
+        "no invite", "not invited you", "don't have an invite", "do not have an invite", "no pending invite"
+    };
+    for (auto reply : replies)
+        if (text.find(reply) != text.npos) return true;
+    return false;
+}
+inline std::string AcceptAnyCommand() { return "/party accept"; }
+// The accept without a name waits RetryDelayMs after the named one: sent on the next tick, Hive answered "You're
+// issuing commands too quickly, try again later." (2026-11-28 author screenshot, invite from a non-leader). It is
+// given up when it could not go out within RetryGiveUpMs of the named one.
+constexpr uint64_t RetryDelayMs = 3000, RetryGiveUpMs = 8000;
+enum class Retry { Wait, Send, Expired };
+inline Retry RetryState(uint64_t namedAt, uint64_t now) {
+    if (!namedAt || now < namedAt) return Retry::Expired;
+    const uint64_t since = now - namedAt;
+    return since < RetryDelayMs ? Retry::Wait : since <= RetryGiveUpMs ? Retry::Send : Retry::Expired;
+}
 inline std::string AcceptCommand(std::string_view tag) {
     if (!ValidTag(tag)) return {};
     // Hive officially documents /party accept [player]. Quotes preserve spaces.

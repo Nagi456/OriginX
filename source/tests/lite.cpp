@@ -55,6 +55,20 @@ int main()
     assert(fs::exists(dir / "fogs/fog_default.json") && fs::exists(dir / "textures/environment/weather/rain.png"));
     const std::string png = LitePack::TransparentPng(16, 16);
     assert(png.compare(1, 3, "PNG") == 0);
+    // RGBA writer: colour type 6, row filter byte 0, then R G B A per pixel in one stored block.
+    {
+        const std::string rgba = LitePack::RgbaPng(2, 1, {0xFF112233u, 0x80445566u});
+        assert(rgba.compare(0, 8, std::string("\x89PNG\r\n\x1a\n", 8)) == 0);
+        assert(rgba.compare(12, 4, "IHDR") == 0);
+        auto be32 = [&](size_t at) { return (uint32_t(uint8_t(rgba[at])) << 24) | (uint32_t(uint8_t(rgba[at + 1])) << 16) |
+                                            (uint32_t(uint8_t(rgba[at + 2])) << 8) | uint32_t(uint8_t(rgba[at + 3])); };
+        assert(be32(16) == 2 && be32(20) == 1 && rgba[25] == 6);
+        const size_t idat = rgba.find("IDAT");
+        assert(idat != std::string::npos);
+        const std::string payload = rgba.substr(idat + 4 + 2 + 5, 9);
+        assert(payload == std::string("\x00\x11\x22\x33\xFF\x44\x55\x66\x80", 9));
+        assert(LitePack::RgbaPng(4, 4, std::vector<uint32_t>(16, 0)) == LitePack::TransparentPng(4, 4));
+    }
     // CRC check value
     assert(LitePack::Crc32(reinterpret_cast<const uint8_t*>("123456789"), 9) == 0xCBF43926u);
     o.clouds = false; o.fog = false;
@@ -72,6 +86,37 @@ int main()
     o.fastUi = false;
     assert(LitePack::Write(dir, o));
     assert(!fs::exists(dir / "ui/_global_variables.json"));
+    // Slot highlight (Shulker Preview / Item Counter): the game ties a hovered slot's highlight and its tooltip to one
+    // flag, which the DLL clears to hide the tooltip. ui_common.json takes that flag off the highlight and the border
+    // and puts the tooltip in its own panel bound to it. (test125, 26.62.1: a binding added on the nested hover_text
+    // itself did not hide the tooltip; a panel's #visible is the binding the game already honoured on the highlight.)
+    assert(!fs::exists(dir / "ui/ui_common.json"));
+    const int beforeHighlight = LitePack::ContentVersion(o);
+    o.slotHighlight = true;
+    assert(LitePack::ContentVersion(o) != beforeHighlight);
+    assert(LitePack::Write(dir, o));
+    assert(fs::exists(dir / "ui/ui_common.json"));
+    const std::string common = LitePack::SlotHighlightJson();
+    assert(common.find("\"namespace\": \"common\"") != std::string::npos);
+    assert(common.find("\"highlight_slot_panel/highlight\"") != std::string::npos);
+    assert(common.find("\"highlight_slot_panel/white_border\"") != std::string::npos);
+    assert(common.find("highlight_slot_panel/highlight/hover_text") == std::string::npos);   // no nested path
+    assert(common.find("\"control_name\": \"hover_text\"") != std::string::npos);          // the game's tooltip goes
+    assert(common.find("\"originx_hover_text_gate\"") != std::string::npos);                 // and comes back gated
+    assert(common.find("\"hover_text@common.hover_text\"") != std::string::npos);
+    assert(common.find("\"binding_collection_name\": \"$item_collection_name\"") != std::string::npos);
+    size_t flags = 0;
+    for (size_t at = common.find("#show_persistent_bundle_hover_text"); at != std::string::npos;
+         at = common.find("#show_persistent_bundle_hover_text", at + 1)) ++flags;
+    assert(flags == 3);   // removed from the highlight and the border, bound on the gate
+    {
+        size_t depth = 0, most = 0;   // balanced braces and brackets
+        for (char c : common) { if (c == '{' || c == '[') most = std::max(most, ++depth); if (c == '}' || c == ']') { assert(depth > 0); --depth; } }
+        assert(depth == 0 && most > 3);
+    }
+    o.slotHighlight = false;
+    assert(LitePack::Write(dir, o));
+    assert(!fs::exists(dir / "ui/ui_common.json"));
     // Left Hand: the mirrored first-person animations, valid JSON-ish and removed again when off.
     o.leftHand = true;
     assert(LitePack::Write(dir, o));

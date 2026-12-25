@@ -5,9 +5,9 @@ export interface R2Like {
   get(
     key: string,
     options?: { range?: { offset: number; length: number } },
-  ): Promise<{ body: ReadableStream; size: number; text(): Promise<string> } | null>;
+  ): Promise<{ body: ReadableStream; size: number; etag?: string; text(): Promise<string> } | null>;
   head?(key: string): Promise<{ size: number } | null>;
-  put(key: string, value: ArrayBuffer): Promise<unknown>;
+  put(key: string, value: ArrayBuffer, options?: { onlyIf?: Headers | { etagMatches?: string; etagDoesNotMatch?: string } }): Promise<unknown>;
 }
 
 export interface Env {

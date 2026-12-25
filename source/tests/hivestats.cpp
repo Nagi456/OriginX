@@ -1,3 +1,4 @@
+#include <vector>
 #include "../HiveStats.h"
 #include <cassert>
 #include <cstdio>
@@ -31,6 +32,65 @@ int main()
     assert(DetectGame("\xC2\xA7" "l\xC2\xA7" "eBED WARS") == 0);
     assert(DetectGame("Sky Wars") == 1 && DetectGame("THE BRIDGE") == 3);
     assert(DetectGame("The Hive Bedrock") == -1 && DetectGame("") == -1);
+    {
+        // Match detection from the sidebar's lines and the screen texts (author's Hive log 2026-12-11, test233).
+        // The lines come as the game sends them: a leading space, colour codes already removed.
+        using L = std::vector<std::string>;
+        MatchDetector d;
+        assert(!d.Sidebar(L{" Level 20/100"}) && d.game == -1);
+        assert(d.Sidebar(L{" Warmup 00:30", " "}) && d.game == 1 && DetectGame(d.Word()) == 1);                        // Sky Wars
+        assert(!d.Sidebar(L{" 09:30", " 0", " 02:00", " ", " Blue Team"}) && d.game == 1);   // stays
+        assert(d.Sidebar(L{" Level 26/100"}) && d.game == -1 && d.Word().empty());   // back in the hub
+        d.Sidebar(L{" 09:30", " 0", " 02:00", " ", " Red Team"});
+        assert(d.game == 1);                                                     // Sky Wars joined mid-match
+        d.Sidebar(L{" Level 26/100"});
+        d.Sidebar(L{" 25:00", " ", " Blue Team", " 0"});
+        assert(d.game == 0 && DetectGame(d.Word()) == 0);                        // Bed Wars
+        d.Sidebar(L{" Level 1/100"});
+        assert(d.ScreenText("Spawn protection (6)") && d.game == 0);
+        d.Sidebar(L{" Level 2/100", " 3", " 0", " 0"});
+        assert(d.game == -1);                                                    // a hub with more lines
+        d.Sidebar(L{" 05:00", " 15 Left", " 0/10", " 0", " 3", " Innocent"});
+        assert(d.game == 4 && DetectGame(d.Word()) == 4);                        // Murder Mystery
+        d.Sidebar(L{" Level 1/30"});
+        assert(d.Sidebar(L{" 05:00", " Mystery"}) && d.game == 10);              // Just Build: time and theme
+        d.Sidebar(L{" Level 1/30"});
+        assert(!d.Sidebar(L{" 05:00", " "}) && d.game == -1);                    // no theme: not yet
+        assert(d.ScreenText("Theme Voting \xE2\x96\x8C\xE2\x96\x8C 20") && d.game == 10 && DetectGame(d.Word()) == 10);
+        d.Sidebar(L{" Level 1/50"});
+        d.Sidebar(L{" 15:00", " 0/3", " 0/3", " 0", " 0", " Blue Team"});
+        assert(d.game == 6 && DetectGame(d.Word()) == 6);                        // Capture the Flag
+        d.Sidebar(L{" Level 1/50"});
+        assert(d.ScreenText("Team Capture! +50") && d.game == 6);
+        d.Sidebar(L{" Level 1/100"});
+        d.Sidebar(L{" 05:00", " 1", " 14", " 0"});
+        assert(d.game == -1);                                                    // Hide and Seek: not yet
+        assert(d.ScreenText("Hiding \xE2\x96\x8C\xE2\x96\x8C") && d.game == 8 && DetectGame(d.Word()) == 8);
+        d.Sidebar(L{" Level 1/100"});
+        d.Sidebar(L{" 04:40", " 1", " 14", " 0", " Taunt Ready"});
+        assert(d.game == 8);
+        d.Sidebar(L{" Level 1/100"});
+        assert(!d.ScreenText("Finding a new game in 15...") && d.game == -1);
+        assert(!d.ScreenText("Green Team has been ELIMINATED!") && d.game == -1);   // Sky Wars and Bed Wars both
+        d.Sidebar(L{" 0/12 Stolen Presents"});
+        assert(d.game == -1);                                                    // an event, not in the table
+        // Author's log 2026-12-11 (test234): Deathrun, Gravity, Block Party.
+        d.Sidebar(L{" Level 1/75"});
+        assert(d.Sidebar(L{" 05:00", " 0", " 0/8"}) && d.game == 7 && DetectGame(d.Word()) == 7);   // Deathrun: checkpoints
+        d.Sidebar(L{" Level 1/75"});
+        assert(d.ScreenText("Checkpoint! Caved In") && d.game == 7);
+        d.Sidebar(L{" Level 1/75"});
+        assert(d.ScreenText("Leap Recharging... 15") && d.game == 7);
+        d.Sidebar(L{" Level 1/75"});
+        assert(!d.Sidebar(L{" 00:57", " 9"}) && d.game == -1);                  // Deathrun after the finish: not Just Build
+        d.Sidebar(L{" Level 1/25"});
+        assert(d.Sidebar(L{" 05:00", " 1/5", " 0", " 236"}) && d.game == 12 && DetectGame(d.Word()) == 12);   // Gravity: stage n/5
+        d.Sidebar(L{" Level 1/25"});
+        assert(!d.ScreenText("Game Start \xC2\xBB \xE2\x96\x8C 5") && d.game == -1);
+        assert(d.ScreenText(" \xC2\xBB\xC2\xBB\xC2\xBB Black \xC2\xAB\xC2\xAB\xC2\xAB") && d.game == 11 && DetectGame(d.Word()) == 11);   // Block Party
+        d.Sidebar(L{" Level 1/25"});
+        assert(d.ScreenText("\xC2\xBB\xC2\xBB\xC2\xBB Light Gray \xC2\xAB\xC2\xAB\xC2\xAB") && d.game == 11);
+    }
     // /all/all: one object per game; hide and murder add their kill fields; sky-classic folds into Sky Wars.
     {
         Profile pr;

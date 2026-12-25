@@ -80,7 +80,7 @@ inline bool ParseLookup(std::string_view text, std::map<std::string, uint32_t>& 
             if (value >= 1 && value <= maximum) out[key] = static_cast<uint32_t>(value);
         }
     };
-    read(json["capes"], 6, capes);
+    read(json["capes"], 8, capes);
     if (json.contains("marks")) read(json["marks"], 15, marks);
     return true;
 }
@@ -104,9 +104,9 @@ inline bool ParseOwned(std::string_view statusJson, std::vector<uint32_t>& capes
     for (; at < statusJson.size() && statusJson[at] != ']'; ++at) {
         const char c = statusJson[at];
         if (c >= '0' && c <= '9') { id = id * 10 + uint32_t(c - '0'); digits = true; }
-        else if (c == ',') { if (digits && id >= 1 && id <= 6) capes.push_back(id); id = 0; digits = false; }
+        else if (c == ',') { if (digits && id >= 1 && id <= 8) capes.push_back(id); id = 0; digits = false; }
     }
-    if (digits && id >= 1 && id <= 6) capes.push_back(id);
+    if (digits && id >= 1 && id <= 8) capes.push_back(id);
     return at < statusJson.size();
 }
 

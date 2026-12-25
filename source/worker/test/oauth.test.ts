@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleCallback, handleLauncherLogin, handleLogin } from "../src/oauth";
 import { readToken } from "../src/token";
-import { NOW, fakeFetch, json, testEnv } from "./helpers";
+import { readFileSync } from "node:fs";
+import { NOW, fakeFetch, json, memoryBucket, testEnv } from "./helpers";
 
-const env = testEnv();
+const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
+const env = testEnv({ FILES: memoryBucket({
+  "stable/launcher.json": fixture("stable-launcher.json"),
+  "stable/launcher.json.sig": fixture("stable-launcher.json.sig"),
+}) });
 afterEach(() => vi.unstubAllGlobals());
 
 function cookieOf(res: Response): string {
@@ -82,7 +87,17 @@ describe("callback", () => {
     discordSays(json({ roles: ["200"], user: { id: "42", username: "u" } }));
     const res = await callback(`code=c&state=${state}`, cookie);
     expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toMatch(/^https:\/\/site\.example\/file\/launcher\/MyClientLauncher\.exe\?exp=\d+&sig=/);
+    expect(res.headers.get("location")).toMatch(/^https:\/\/site\.example\/file\/stable\/launcher\/42\/MyClientLauncher\.exe\?exp=\d+&sig=/);
+  });
+
+  it("hands out nothing when the launcher's list is not signed by the author", async () => {
+    const { state, cookie } = await startLogin("/login");
+    discordSays(json({ roles: ["200"], user: { id: "42", username: "u" } }));
+    const unsigned = testEnv({ FILES: memoryBucket({ "stable/launcher.json": fixture("stable-launcher.json") }) });
+    const res = await handleCallback(new Request(`https://site.example/callback?code=c&state=${state}`, { headers: { cookie } }), unsigned, NOW);
+    expect(res.status).toBe(503);
+    expect(res.headers.get("location")).toBeNull();
+    expect(await res.text()).toContain("少し待ってから");
   });
 
   it("marks the launcher link of an English visitor with lang=en, and only theirs", async () => {

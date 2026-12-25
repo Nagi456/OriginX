@@ -6,34 +6,21 @@
 //   * ll_mod_load / ll_mod_enable: DllMain starts one thread; it runs MyClientStart::Load at once (the game's own
 //     start-up has not run yet, so the swap chain's creation is hooked in time) and MyClientStart::Enable when
 //     the game's window is up (LeviLamina enabled its mods about 8 s after load, after the window);
-//   * game functions by name (ll::memory::SymbolView::resolve): only MyClient's own table (GameRva.cpp). A name
-//     that is not in the table for this game build is simply not found, as a missing symbol always was;
-//   * ll::memory::hook: MinHook (OwnHook.cpp), which is all MyClient uses once every address is the game's own;
-//   * the allocator behind operator new / delete: LeviLamina's client allocator is malloc / free /
-//     _aligned_malloc (its StdMemoryAllocator; it does not replace the game's allocator on the client), and this
-//     DLL is built /MD like LeviLamina.dll, so the same heap (ucrtbase) is used as before;
+//   * operator new / delete: MemoryOperators.cpp uses ucrt, or the game's MallocRedirect.dll when present;
 //   * versions: the start-up self check (GameSigs.cpp, from tools/sigs.json) decides; it refuses another build.
 #if MYCLIENT_STANDALONE
+#include "ReleaseTag.h"
 #include <windows.h>
 
 #include <atomic>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <limits>
-#include <new>
-#include <string>
+#include <cwchar>
 
-#include "mc/deps/core/memory/IMemoryAllocator.h"
 
-#include "ll/api/Versions.h"
-#include "ll/api/memory/Hook.h"
-#include "ll/api/memory/Memory.h"
-#include "ll/api/memory/Symbol.h"
-
-#include "GameRva.h"
 #include "Log.h"
-#include "OwnHook.h"
+#include "GameAllocator.h"
+#include "OptionsSync.h"
+#include <algorithm>
+#include <filesystem>
 
 #ifndef MYCLIENT_GAME_VERSION
 #error "MYCLIENT_GAME_VERSION is set by tools/build_client.py"
@@ -45,14 +32,6 @@ bool Enable();
 }
 
 namespace {
-// MYCLIENT_GAME_VERSION ("1.26.51") as numbers, for ll::getGameVersion below.
-unsigned Part(int index)
-{
-    unsigned parts[3] = {0, 0, 0};
-    std::sscanf(MYCLIENT_GAME_VERSION, "%u.%u.%u", &parts[0], &parts[1], &parts[2]);
-    return parts[index];
-}
-
 // A top-level visible window of this process: the game is past its start-up.
 bool GameWindowUp()
 {
@@ -69,19 +48,46 @@ bool GameWindowUp()
 
 std::atomic<bool> started{false};
 
+// Before the game reads its options (it is still suspended): the key lines of the newest options.txt go to the
+// other numbered user folders (OptionsSync.h).
+void SyncKeyOptions(MyClientLog::Logger& log)
+{
+    try {
+        const wchar_t* appData = _wgetenv(L"APPDATA");
+        if (!appData) return;
+        const auto r = MyClientOptionsSync::SyncFolders(std::filesystem::path(appData) / L"Minecraft Bedrock" / L"Users");
+        if (r.folders < 2) return;
+        log.info("Key settings: newest options.txt in user folder ...{} ({} key lines, {} folders); copied into {} file(s), {} line(s) changed.",
+                 r.newest.substr(r.newest.size() - std::min<size_t>(4, r.newest.size())), r.keys, r.folders, r.files, r.lines);
+    } catch (...) { log.warn("Key settings: could not sync options.txt"); }
+}
+
+void SignalLoadComplete()
+{
+    wchar_t name[64];
+    std::swprintf(name, 64, L"Local\\MyClientStandaloneLoaded-%lu", static_cast<unsigned long>(GetCurrentProcessId()));
+    if (HANDLE event = CreateEventW(nullptr, TRUE, FALSE, name)) SetEvent(event);   // kept open for the process' life
+}
+
+ULONGLONG attachedAt = 0;   // test318: when DllMain started the thread
+
 DWORD WINAPI Run(LPVOID)
 {
     auto& log = MyClientLog::Get();
     try
     {
-        log.info("OriginX (standalone, without LeviLamina) for Minecraft {}: loading.", MYCLIENT_GAME_VERSION);
+        log.info("OriginX {} (standalone, without LeviLamina) for Minecraft {}: loading.", MyClientRelease::Tag(), MYCLIENT_GAME_VERSION);
+        log.info("Start timing (test318): the start thread ran {} ms after the DLL was attached.", GetTickCount64() - attachedAt);
         // The version and signature check is the first thing Load does (logs/startup.log, logs/sigcheck.log).
+        // A late load (the launcher loaded the DLL into a running game, 2026-12-19): the game read its options already.
+        const bool late = GameWindowUp();
+        if (late) log.info("OriginX (standalone): loaded into a running game (late load); options.txt is left as it is.");
+        else SyncKeyOptions(log);
         const bool loadedOk = MyClientStart::Load();
         // Tell the launcher the load step is over, done or refused: it resumes the game's start-up only then
         // (launcher/StandaloneWin.h). A refused load hooked nothing, so the game simply runs without MyClient.
-        wchar_t name[64];
-        std::swprintf(name, 64, L"Local\\MyClientStandaloneLoaded-%lu", static_cast<unsigned long>(GetCurrentProcessId()));
-        if (HANDLE event = CreateEventW(nullptr, TRUE, FALSE, name)) SetEvent(event);   // kept open for the process' life
+        SignalLoadComplete();
+        log.info("Start timing (test318): load step done, launcher told ({} ms after the DLL was attached).", GetTickCount64() - attachedAt);
         if (!loadedOk) { log.error("OriginX (standalone): not started (see logs/startup.log)."); return 0; }
         // Enable when the window is up (and has been for a moment), or after two minutes whatever happened.
         const ULONGLONG begin = GetTickCount64();
@@ -93,24 +99,19 @@ DWORD WINAPI Run(LPVOID)
             if (!seen && GameWindowUp()) seen = now;
             if ((seen && now - seen >= 3000) || now - begin >= 120000) break;
         }
+        bool complete = false;
+        const bool redirected = MyClientGame::AllocatorRedirected(complete);
+        log.info("Audit: initial allocator={} extendedExportsComplete={}",
+                 redirected ? "MallocRedirect.dll" : "ucrt", redirected && complete);
+        log.info("OriginX (standalone): allocator {}", redirected ? (complete ? "the game's MallocRedirect.dll"
+            : "the game's MallocRedirect.dll (realloc / _msize from ucrt)") : "ucrt (the game has no MallocRedirect.dll)");
         log.info("OriginX (standalone): enabling ({} ms after load, window {}).", GetTickCount64() - begin, seen ? "up" : "not seen");
         if (!MyClientStart::Enable()) log.error("OriginX (standalone): the enable step failed.");
     }
-    catch (...) { log.error("OriginX (standalone): an exception stopped the start."); }
+    catch (...) { SignalLoadComplete(); log.error("OriginX (standalone): an exception stopped the start."); }
     return 0;
 }
 
-class StdMemoryAllocator : public ::Bedrock::Memory::IMemoryAllocator
-{
-public:
-    void* _allocate(uint64 size) override { return std::malloc(size ? size : 1); }
-    void _release(::gsl::not_null<void*> ptr) override { std::free(ptr); }
-    void* _alignedAllocate(uint64 size, uint64 alignment) override { return _aligned_malloc(size ? size : 1, alignment); }
-    void _alignedRelease(::gsl::not_null<void*> ptr) override { _aligned_free(ptr); }
-    uint64 _getUsableSize(::gsl::not_null<void*> ptr, bool) override { return _msize(ptr); }
-    void* _realloc(::gsl::not_null<void*> ptr, uint64 newSize) override { return std::realloc(ptr, newSize); }
-    void* _alignedRealloc(::gsl::not_null<void*> ptr, uint64 newSize, uint64 alignment) override { return _aligned_realloc(ptr, newSize, alignment); }
-};
 } // namespace
 
 namespace MyClientStandalone {
@@ -118,41 +119,10 @@ namespace MyClientStandalone {
 void Attach()
 {
     if (started.exchange(true)) return;
+    attachedAt = GetTickCount64();
     if (HANDLE thread = CreateThread(nullptr, 0, Run, nullptr, 0, nullptr)) CloseHandle(thread);
+    else SignalLoadComplete();
 }
 } // namespace MyClientStandalone
 
-// ---- LeviLamina's functions that the SDK headers and MyClient's code still name ----
-namespace ll {
-data::Version getGameVersion() { return data::Version{static_cast<std::uint16_t>(Part(0)), static_cast<std::uint16_t>(Part(1)), static_cast<std::uint16_t>(Part(2))}; }
-data::Version getLoaderVersion() { return data::Version{0, 0, 0}; }
-bool isClient() { return true; }
-
-namespace memory {
-void* SymbolView::resolve(bool) const
-{
-    const std::string name(sym);   // the view is not always zero-terminated
-    return reinterpret_cast<void*>(::MyClientGame::RvaFallback(name.c_str()));
-}
-
-int hook(FuncPtr target, FuncPtr detour, FuncPtr* originalFunc, HookPriority, bool)
-{
-    return ::MyClientHook::Install(target, detour, originalFunc);
-}
-
-bool unhook(FuncPtr, FuncPtr, bool) { return false; }   // MyClient's hooks are never taken out
-
-::Bedrock::Memory::IMemoryAllocator& getDefaultAllocator()
-{
-    static StdMemoryAllocator allocator;
-    return allocator;
-}
-
-[[noreturn]] void throwMemoryException(size_t size)
-{
-    if (size == std::numeric_limits<size_t>::max()) throw std::bad_array_new_length();
-    throw std::bad_alloc();
-}
-} // namespace memory
-} // namespace ll
 #endif

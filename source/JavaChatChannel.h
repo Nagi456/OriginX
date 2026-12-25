@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <cstddef>
+#include <type_traits>
 #include <string>
 #ifdef _WIN32
 #include <windows.h>
@@ -11,6 +13,9 @@ namespace MyClientJavaChat {
 constexpr uint32_t Magic = 0x4f584a43, Version = 1, MaxLines = 12, MaxBytes = 768;
 struct Snapshot { uint64_t at; uint32_t ready, count; char lines[MaxLines][MaxBytes]; };
 struct Shared { uint32_t magic, version, size, pid; uint64_t requestedAt; uint32_t wanted, reserved; Snapshot snapshot; };
+static_assert(sizeof(Snapshot) == 9232 && offsetof(Snapshot, lines) == 16);
+static_assert(sizeof(Shared) == 9264 && offsetof(Shared, snapshot) == 32);
+static_assert(std::is_trivially_copyable_v<Shared>);
 inline bool Fresh(uint64_t at, uint64_t now) { return at && now >= at && now - at < 500; }
 inline bool NativeChatName(const std::string& name) {
     return name == "chat_panel" || name == "chat_grid" || name == "chat_stack_panel" ||

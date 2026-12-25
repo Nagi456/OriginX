@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 #include <algorithm>
@@ -43,6 +44,16 @@ inline bool ClassicLayout(bool persona, const std::string& geometry, const std::
 
 inline bool Valid(const Shared& data, uint32_t pid) {
     return data.magic == Magic && data.version == Version && data.size == sizeof(Shared) && data.pid == pid;
+}
+inline bool ReadablePicture(const Shared& data, uint32_t pid) {
+    return Valid(data, pid) && data.width <= MaxSide && data.height <= MaxSide;
+}
+inline void CopyRequestName(char (&out)[64], std::string_view name) {
+    size_t n = std::min(name.size(), sizeof(out) - 1);
+    if (n < name.size())
+        while (n && (static_cast<unsigned char>(name[n]) & 0xC0) == 0x80) --n;
+    std::memset(out, 0, sizeof(out));
+    std::memcpy(out, name.data(), n);
 }
 
 // Skin bytes from the game (mce::ImageFormat: 3 = RGB8, 4 = RGBA8) -> RGBA. False when the picture is
@@ -91,6 +102,34 @@ inline bool MatchesSelection(const std::string& instance, const std::string& sel
     return instance.size() > prefix.size() && instance.compare(0, prefix.size(), prefix) == 0 &&
            std::all_of(instance.begin() + prefix.size(), instance.end(), [](char c) { return c >= '0' && c <= '9'; });
 }
+// The selection an instance id was made from ("<selection>_OX<digits>" -> "<selection>"; anything else unchanged).
+inline std::string SelectionOf(const std::string& instance) {
+    const size_t at = instance.rfind("_OX");
+    if (at == std::string::npos || at + 3 >= instance.size()) return instance;
+    for (size_t i = at + 3; i < instance.size(); ++i)
+        if (instance[i] < '0' || instance[i] > '9') return instance;
+    return instance.substr(0, at);
+}
+// The skin picture part of a Closet id: the instance number and a "_c<cape>" end taken off.
+inline std::string SkinPictureOf(const std::string& instance) {
+    std::string s = SelectionOf(instance);
+    const size_t at = s.rfind("_c");
+    if (at == std::string::npos || at + 2 >= s.size()) return s;
+    for (size_t i = at + 2; i < s.size(); ++i)
+        if (s[i] < '0' || s[i] > '9') return s;
+    return s.substr(0, at);
+}
+// Two skin objects made from one Closet skin picture. Every fill gets its own instance number, and the copy sent to
+// the server carries no OriginX cape (so no "_c<cape>"), while the local copy does: r58-test77 log, the server's
+// echo was never matched by the instance number alone.
+inline bool SameSkinPicture(const std::string& a, const std::string& b) {
+    return !a.empty() && SkinPictureOf(a) == SkinPictureOf(b);
+}
+// The server's copy of the Closet skin this player already wears, sent back to us (never with a cape: OriginX capes
+// are not sent). `incomingHasCape`: the copy carries a cape, so it is not that one.
+inline bool IsOwnEcho(const std::string& incoming, bool incomingHasCape, const std::string& worn) {
+    return !incomingHasCape && incoming.rfind("MyClient_", 0) == 0 && SameSkinPicture(incoming, worn);
+}
 
 // One budget per world/selected appearance, not per native notification. This is not shared-memory data.
 struct ReapplyBudget {
@@ -101,6 +140,41 @@ struct ReapplyBudget {
     }
     void Tried(uint64_t now) { last = now; ++attempts; }
     void Reset() { last = 0; attempts = 0; }
+};
+
+// test341: your player changes into a new skin or cape only once the game can draw it. The game makes a player's look in
+// the background and draws nothing until it is done. For other players it waits before the change, for your own it did
+// not, so you were gone for a moment at every change. Asked on every world tick (20 a second).
+struct LookWait {
+    static constexpr uint64_t GiveUpMs = 1000;   // not finished by then: change anyway, as before
+    uint64_t asked = 0;
+    unsigned readyLooks = 0;
+    void Start(uint64_t now) { asked = now; readyLooks = 0; }
+    // True = change now. Finished has to hold twice in a row, so the new pictures have had a frame to arrive.
+    bool Change(uint64_t now, bool ready) {
+        readyLooks = ready ? readyLooks + 1 : 0;
+        return Ready() || now - asked >= GiveUpMs;
+    }
+    bool Ready() const { return readyLooks >= 2; }
+};
+
+// The looks MyClient asked the game to make, by the game's name for them. The game counts who uses a look and throws it
+// away at none, so each one asked for is given back once: the one on your player when the next is on.
+class LookUses {
+    std::string worn_, coming_;
+    template <class Give> static void GiveBack(std::string& name, Give&& give) {
+        if (name.empty()) return;
+        const std::string gone = std::move(name);
+        name.clear();
+        give(gone);
+    }
+public:
+    const std::string& Coming() const { return coming_; }
+    void Ask(std::string name) { coming_ = std::move(name); }
+    // Your player changed into the coming look, or into one that was not asked for here (coming empty).
+    template <class Give> void Changed(Give&& give) { GiveBack(worn_, give); worn_ = std::move(coming_); coming_.clear(); }
+    template <class Give> void Dropped(Give&& give) { GiveBack(coming_, give); }
+    template <class Give> void Left(Give&& give) { GiveBack(coming_, give); GiveBack(worn_, give); }
 };
 
 // Bounded recovery for a menu texture load that never completes. Normal asynchronous loads keep their key.
@@ -195,19 +269,24 @@ inline const char* ResourcePatch(bool slim) {
 // HUD -> DLL: "wear this skin" (the Closet). Like Shared, the DLL owns the mapping; the HUD writes a
 // request (serial goes up). The DLL applies it on a world tick (Sent), or saves it from the title avatar
 // callback without a server/player (Saved), then answers in handled/result. Saved is not proof of rendering.
-constexpr uint32_t RequestMagic = 0x4d435352, RequestVersion = 3;   // "MCSR"; v2 adds independent capes; v3 HD capes
+constexpr uint32_t RequestMagic = 0x4d435352, RequestVersion = 4;   // "MCSR"; v2 adds independent capes; v3 HD capes; v4 1024x512 capes
 // v3 (r57-test14): capes are 512x256, eight times the classic 64x32. On 64x32 the back of a cape is only 10x16
 // pixels and the 2048x1024 artwork was squeezed into that. Whether the game draws a cape this size is being tried.
-constexpr uint32_t CapeWidth = 512, CapeHeight = 256, CapeBytes = CapeWidth * CapeHeight * 4;
+// v4 (r58-test77): 1024x512, sixteen times 64x32. r58-test76 showed the game draws a 512x256 cape once its 64x32-only
+// check is opened (client/CapeSizeGate.h); the author asked for one size more.
+constexpr uint32_t CapeWidth = 1024, CapeHeight = 512, CapeBytes = CapeWidth * CapeHeight * 4;
 constexpr uint32_t ClassicCapeWidth = 64, ClassicCapeHeight = 32, ClassicCapeBytes = ClassicCapeWidth * ClassicCapeHeight * 4;
-// A v2 (64x32) cape made 512x256 by repeating each pixel (a saved choice from before v3).
-inline void UpscaleClassicCape(const uint8_t* classic, uint8_t* out) {
-    const uint32_t f = CapeWidth / ClassicCapeWidth;
+constexpr uint32_t V3CapeWidth = 512, V3CapeHeight = 256, V3CapeBytes = V3CapeWidth * V3CapeHeight * 4;
+// A smaller saved cape (v2 64x32, v3 512x256; width a divisor of CapeWidth, half as tall) made CapeWidth wide by
+// repeating each pixel.
+inline void UpscaleCape(const uint8_t* small, uint32_t smallWidth, uint8_t* out) {
+    const uint32_t f = CapeWidth / smallWidth;
     for (uint32_t y = 0; y < CapeHeight; ++y)
         for (uint32_t x = 0; x < CapeWidth; ++x)
-            for (int c = 0; c < 4; ++c) out[(y * CapeWidth + x) * 4 + c] = classic[((y / f) * ClassicCapeWidth + x / f) * 4 + c];
+            for (int c = 0; c < 4; ++c) out[(y * CapeWidth + x) * 4 + c] = small[((y / f) * smallWidth + x / f) * 4 + c];
 }
-enum class Cape : uint32_t { Account = 0, Founding = 1, Supporter = 2 /* shown as Standard */, Silver = 3, Creator = 4, Moderator = 5, Nebula = 6 };
+inline void UpscaleClassicCape(const uint8_t* classic, uint8_t* out) { UpscaleCape(classic, ClassicCapeWidth, out); }
+enum class Cape : uint32_t { Account = 0, Founding = 1, Supporter = 2 /* shown as Standard */, Silver = 3, Creator = 4, Moderator = 5, Nebula = 6, Partner = 7, Developer = 8 };
 enum class Operation : uint32_t { Skin = 0, Cape = 1 };
 enum class Result : uint32_t { None = 0, Sent = 1, NoPlayer = 2, Failed = 3, Saved = 4, Unsupported = 5 };
 struct Request {
@@ -229,13 +308,13 @@ inline bool Valid(const Request& data, uint32_t pid) {
     return data.magic == RequestMagic && data.version == RequestVersion && data.size == sizeof(Request) && data.pid == pid;
 }
 
-// A cape id this build knows (0 = your own, 1..4 OriginX capes).
-inline bool KnownCape(uint32_t id) { return id <= static_cast<uint32_t>(Cape::Nebula); }
+// A cape id this build knows (0 = your own, 1..8 OriginX capes).
+inline bool KnownCape(uint32_t id) { return id <= static_cast<uint32_t>(Cape::Developer); }
 
 // The skin of a request, checked: the size must be a classic skin shape and the bytes must fit.
 inline bool UsableRequest(const Request& r) {
     return r.width >= 64 && r.width <= MaxSide && r.width % 64 == 0 && (r.height == r.width || r.height == r.width / 2) &&
-        r.capeId <= static_cast<uint32_t>(Cape::Nebula);
+        KnownCape(r.capeId);
 }
 // A cape-less native echo may retain the saved cape only when picture and arm model match exactly.
 inline bool MatchesCapeEcho(const Request& desired, uint32_t width, uint32_t height, bool slim,
@@ -247,6 +326,12 @@ inline bool MatchesCapeEcho(const Request& desired, uint32_t width, uint32_t hei
 
 
 #ifdef _WIN32
+struct MutexRelease {
+    HANDLE handle;
+    explicit MutexRelease(HANDLE h) : handle(h) {}
+    MutexRelease(const MutexRelease&) = delete;
+    ~MutexRelease() { ReleaseMutex(handle); }
+};
 class Channel {
     HANDLE mapping_ = nullptr, mutex_ = nullptr;
     Shared* data_ = nullptr;
@@ -292,6 +377,7 @@ public:
     // Producer side: a new picture (w == 0: none). The serial only moves when the pixels or flags changed.
     bool Publish(DWORD pid, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, uint64_t at, uint32_t flags = 0) {
         if (!data_ || !Lock()) return false;
+        MutexRelease release(mutex_);
         if (!Valid(*data_, pid)) Reset(pid);
         const size_t bytes = static_cast<size_t>(w) * h * 4;
         if (w > MaxSide || h > MaxSide || rgba.size() < bytes) { w = h = 0; }
@@ -302,20 +388,19 @@ public:
             data_->serial++;
         }
         data_->at = at;
-        Unlock();
         return true;
     }
     // Consumer side: copies the picture only when its serial differs from `serial` (updated). True = copied.
     bool TakeIfNew(DWORD pid, uint32_t& serial, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h, uint32_t& flags) {
         if (!data_ || !Lock()) return false;
+        MutexRelease release(mutex_);
         bool taken = false;
-        if (Valid(*data_, pid) && data_->serial != serial) {
-            serial = data_->serial;
+        if (ReadablePicture(*data_, pid) && data_->serial != serial) {
             w = data_->width; h = data_->height; flags = data_->flags;
             rgba.assign(data_->rgba, data_->rgba + static_cast<size_t>(w) * h * 4);
+            serial = data_->serial;
             taken = true;
         }
-        Unlock();
         return taken;
     }
 };
@@ -366,23 +451,23 @@ public:
     // HUD: a new request. Out: its serial (to match the DLL's answer). False = not written (try again).
     bool Send(DWORD pid, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, bool slim, const std::string& name, uint32_t& serial) {
         if (!data_ || w > MaxSide || h > MaxSide || rgba.size() < static_cast<size_t>(w) * h * 4 || !Lock(20)) return false;
+        MutexRelease release(mutex_);
         bool sent = false;
         if (Valid(*data_, pid) && data_->serial == data_->handled) {
             data_->width = w; data_->height = h; data_->slim = slim ? 1 : 0;
             data_->operation = static_cast<uint32_t>(Operation::Skin);
             data_->skinOverride = w && h ? 1 : 0;
             data_->capeId = 0;
-            std::memset(data_->name, 0, sizeof(data_->name));
-            std::memcpy(data_->name, name.data(), std::min(name.size(), sizeof(data_->name) - 1));
+            CopyRequestName(data_->name, name);
             if (w && h) std::memcpy(data_->rgba, rgba.data(), static_cast<size_t>(w) * h * 4);
             serial = ++data_->serial;
             sent = true;
         }
-        Unlock();
         return sent;
     }
     bool SendCape(DWORD pid, uint32_t cape, const std::vector<uint8_t>& rgba, uint32_t& serial) {
-        if (!data_ || cape > 6 || (cape && rgba.size() != CapeBytes) || !Lock(20)) return false;
+        if (!data_ || !KnownCape(cape) || (cape && rgba.size() != CapeBytes) || !Lock(20)) return false;
+        MutexRelease release(mutex_);
         bool sent = false;
         if (Valid(*data_, pid) && data_->serial == data_->handled) {
             data_->operation = static_cast<uint32_t>(Operation::Cape);
@@ -392,39 +477,38 @@ public:
             serial = ++data_->serial;
             sent = true;
         }
-        Unlock();
         return sent;
     }
     void PublishCapeChoice(DWORD pid, uint32_t cape) {
-        if (!data_ || cape > 6 || !Lock(20)) return;
+        if (!data_ || !KnownCape(cape) || !Lock(20)) return;
+        MutexRelease release(mutex_);
         if (Valid(*data_, pid)) data_->equippedCapeId = cape;
-        Unlock();
     }
     uint32_t CapeChoice(DWORD pid) {
         if (!data_ || !Lock()) return 0;
+        MutexRelease release(mutex_);
         const uint32_t choice = Valid(*data_, pid) ? data_->equippedCapeId : 0;
-        Unlock();
         return KnownCape(choice) ? choice : 0;
     }
     // HUD: the DLL's answer to `serial` (Result::None while it has not answered yet).
     Result Answer(DWORD pid, uint32_t serial) {
         if (!data_ || !Lock()) return Result::None;
+        MutexRelease release(mutex_);
         const Result r = Valid(*data_, pid) && data_->handled == serial ? static_cast<Result>(data_->result) : Result::None;
-        Unlock();
         return r;
     }
     // DLL: copies a request it has not answered yet. True = `out` holds one; answer it with Finish.
     bool TakePending(DWORD pid, Request& out) {
         if (!data_ || !Lock()) return false;
+        MutexRelease release(mutex_);
         const bool pending = Valid(*data_, pid) && data_->serial != data_->handled;
         if (pending) std::memcpy(&out, data_, sizeof(Request));
-        Unlock();
         return pending;
     }
     void Finish(DWORD pid, uint32_t serial, Result result) {
         if (!data_ || !Lock(20)) return;
+        MutexRelease release(mutex_);
         if (Valid(*data_, pid)) { data_->handled = serial; data_->result = static_cast<uint32_t>(result); }
-        Unlock();
     }
 };
 #endif

@@ -1,8 +1,15 @@
+#include "FpsDisplay.h"
+#include "MotionBlur.h"
+#include "PlayerTools.h"
+#include "HudSession.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include "CapeVisibility.h"
 #include "ConfigText.h"
+#include "ImeText.h"
+#include "HudRelease.h"
+#include "HudJapanese.h"
 #include <atomic>
 #include <condition_variable>
 #include <windows.h>
@@ -10,6 +17,7 @@
 #include "LogPrivacy.h"
 #include <tlhelp32.h>
 #include <windowsx.h>
+#include <imm.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <knownfolders.h>
@@ -34,6 +42,7 @@
 #include "CapeChannel.h"
 #include "SkinModel.h"
 #include "MinecraftDataProvider.h"
+#include "GameLanguage.h"
 #include "AutoRq.h"
 #include "ItemIcons.h"
 #include "SlotIcons.h"
@@ -42,12 +51,27 @@
 #include "ReplayPlayer.h"
 #include "ReplayCamera.h"
 #include "ReplayExport.h"
+#include "ReplayEdit.h"
 #include "OverlayAlpha.h"
+#include "DeferredSave.h"
+#include "MenuMotion.h"
+#include "MenuPlace.h"
+#include "SmoothScroll.h"
+#include "HomeArt.h"
+#include "HomeArtCache.h"
 #include "HudFrameChannel.h"
+#include "HitboxLook.h"
+#include "CursorSpriteChannel.h"
 #include "PingMonitor.h"
 #include "DebugScreen.h"
 #include "ClientTimer.h"
 #include "BlockDetails.h"
+#include "KeyCapture.h"
+#include "RepaintPolicy.h"
+#include "MenuPark.h"
+#include "OverlayCloak.h"
+#include "PresentPolicy.h"
+#include "ToastPaintStats.h"
 #include <mutex>
 #include <thread>
 #include <psapi.h>
@@ -56,7 +80,9 @@
 #include "LitePack.h"
 #include "HomeBrandPack.h"
 #include "JavaChatPack.h"
+#include "JavaChatDisplay.h"
 #include "MarksPack.h"
+#include "FloatPack.h"
 #include "HomeReplayInput.h"
 #include <cstdarg>
 #include "TextureReloadPolicy.h"
@@ -102,6 +128,7 @@
 // myclient_config.txt (next to MyClient.exe) and restored on every start.
 bool keystrokesEnabled = false;
 bool cpsEnabled = false;
+bool cpsLabel = true;      // CPS Counter: "[CPS: 1 - 0]"; off: "[1 - 0]" (2026-12-07 author)
 bool comboEnabled = false;
 bool comboHideZero = false;
 bool armorHudEnabled = false;
@@ -141,6 +168,10 @@ int hitboxFilter = 1;           // bits: 1 players, 2 items, 4 entities, 8 mobs
 int chunkBorderRadius = 2;      // chunks around you (1..3)
 // Hive Statistic (part of Hive Utils): stats of the players in this match
 bool hiveStatsEnabled = false;
+// 2026-12-11: Hive's stats API (api.playhive.com/v0) now answers 401 "A valid API key is required" to everyone.
+// Until a key is granted (asked for, see TODO) Hive Statistic is unavailable: it never shows, never asks the API,
+// and its switch stays off. The saved setting is kept, so turning this back on restores it.
+constexpr bool kHiveStatsAvailable = false;
 bool hiveStatsAuto = true;     // pick the game from the scoreboard title
 std::string hiveDetectedTitle;
 int hiveDetectedGame = -1;
@@ -148,6 +179,7 @@ int hiveStatsGame = HiveStats::kAllGames;   // index into HiveStats::kGames, kAl
 // Hive Utils groups Party Auto Accept and Auto RQ. hiveEnabled is the group's master switch;
 // the two sub-features keep their own flags (partyAutoAcceptEnabled / autoRqEnabled).
 bool hiveEnabled = true;
+bool HiveStatsShown() { return kHiveStatsAvailable && hiveStatsEnabled && hiveEnabled; }
 int hiveSection = 0;          // details page tab: 0 = Party Auto Accept, 1 = Auto RQ
 
 // Texture pack switching (Textures page)
@@ -158,6 +190,11 @@ bool liteEnabled = false;
 std::vector<Presets::Preset> presets;
 bool presetsLoaded = false;
 bool presetEditing = false;      // typing in the preset name box
+// Japanese input (ImeText.h): the text being converted, drawn in the box being typed in, and where the box's caret
+// is (window coordinates) so the IME's candidate list opens there and not at the screen's top-left.
+std::wstring imeComposing;
+POINT imeAnchor{-1, -1};
+std::wstring ImeTail(bool typingHere, bool caretOn = true) { return MyClientIme::Tail(imeComposing, typingHere, caretOn); }
 bool applyingPreset = false;     // ToggleFeature stays quiet (no toast / sound per module) while a preset is applied
 bool deferLiteApply = false;     // a shared config is being applied: ToggleFeature marks liteApplyPending instead of ApplyLite()
 bool liteApplyPending = false;   // ...and the apply calls ApplyLite() once at the end
@@ -166,15 +203,50 @@ std::wstring presetNameText;
 std::wstring presetStatus;
 // Fast Inventory: inventory / container screens open with a 0.1 s transition (same generated pack)
 bool fastInventoryEnabled = false;
+bool fastInventoryByPack = false;   // it works through the game's own setting (ScreenAnimations.h); the pack only where the DLL cannot
 // Left Hand: your first-person arm and item on the left (mirrored animations in the same pack)
 bool leftHandEnabled = false;
 bool minimapEnabled=false, minimapRotate=false, minimapCoordinates=true, minimapMobs=true, minimapBorder=true;
+bool waypointsOnScreen=false, deathPointEnabled=true, netherCoords=true;   // on screen: off at first (author 2026-12-02)
+// (stage 1 of the map features)   // map features stage 1 (2026-12-02)
 int minimapSize=1, minimapZoom=1, minimapBorderIndex=0;
 bool minimapWorldMobs=true;
+bool worldMapBiomes=false;   // the world map's Biomes view (map stage 3)
+bool worldMapChunks=false;   // the world map's chunk grid (2026-12-01 author request)
 const COLORREF kMinimapBorders[]={RGB(240,60,65),RGB(255,180,60),RGB(80,180,255),RGB(255,255,255)};
 bool hitEffectEnabled = false;      // Hit Effect: Java-style crit particles on every hit
 bool hitEffectCrit = true;          // ...white crit sparks on every hit
 bool hitEffectMagic = true;         // ...blue sparks with an enchanted weapon
+bool blockAnimationEnabled = false; // Block Animation: the break particles also when you place a block
+int blockAnimationAmount = 1;       // ...0 Low, 1 Normal, 2 High
+bool gameLanguageEnabled = false;   // Game Language: the Switch key works only while On (the list always does)
+std::string gameLanguagePrevious;   // ...the language before the current one ("ja_JP"), for the Switch key
+bool motionBlurEnabled = false;     // Motion Blur: the last shown picture fades into the next (before the HUD)
+int motionBlurStrength = 1;         // ...0 Low, 1 Normal, 2 High
+// The player's tools (test335; PlayerToolsUi.h, client/PlayerTools.cpp)
+bool autoJumpEnabled = false, autoSneakEnabled = false, autoSprintEnabled = false;
+bool autoSneakToggle = false;   // the sneak key switches sneaking on / off instead of sneaking all the time
+bool cameraTiltEnabled = false;     // the view leans into turns (MyClientTools::CameraTilt), most with an elytra
+int cameraTiltWalk = 40, cameraTiltElytra = 70;   // percent
+bool inventoryHudEnabled = false, inventoryHudLines = true;   // your 27 slots on the screen; lines between the cells
+bool schematicEnabled = false;      // a .mcstructure shown half see-through in the world (SchematicUi.h)
+bool schematicHideReady = false;   // the list of materials without what is ready
+int schematicMaterialsKey = 'L';   // opens / closes the list of materials while a schematic is shown (0 = none)
+bool schematicLayer = false, schematicShown = false;   // only the layer at your feet; one was shown when the client closed
+int schematicOpacity = 60;          // percent
+int autoSprintMode = 0;             // 0 Hold W, 1 Auto run (own worlds and Realms; Hold W on a server)
+bool deathCoordsEnabled = false;
+bool potionEffectsEnabled = false, potionEffectsName = true, potionEffectsTime = true, potionEffectsWarn = true;
+bool fovEnabled = false, fovSteady = false;
+int fovValue = 90;                  // degrees, MyClientTools::FovMin..FovMax
+bool paperDollEnabled = false, paperDollAlways = true;
+bool fogColorEnabled = false;
+int fogColorIndex = 7, fogDensity = 100;   // index into kHudInks (its count = your own colour); percent, 100..500
+bool customInventoryEnabled = false;   // the inventory screen in separate pieces (client pack, InventoryLook.h)
+bool freelookEnabled = false, freelookToggle = false;   // toggle: press for on / off instead of holding
+bool floatPanelsEnabled = false;    // Floating Panels: chests split into themed panels that slide in (own pack)
+int floatPanelsTheme = (int)FloatTheme::Id::Sakura;   // ...one of FloatTheme::Id
+bool floatPanelsLogo = true;        // ...the OriginX logo for a moment when a chest opens
 bool dayTimerEnabled = false;       // Day Timer: time left until night / morning in a world with a day cycle
 bool dayTimerBoth = false;          // ...show both lines (off: only the next one)
 bool blockDetailsEnabled = false;   // Block Details: the block under the crosshair (name, source, tool) at the top
@@ -243,10 +315,11 @@ std::string Utf8OfHex(const std::wstring& hex)
 bool debugMenuEnabled = true;       // Debug Menu: its key (F3) shows the Java-style debug screen in a world
 bool debugScreenShown = false;      // ...shown now (not saved, like Java's F3)
 int debugTextSize = 100;            // ...its text size in percent (100 = 24 px at GUI scale 1)
-// Frame Generation: the DLL shows made-up frames between the game's frames (x2 / x3)
+// Frame Generation: the DLL shows made-up frames between the game's frames
 bool frameGenEnabled = false;
-int frameGenMultiplier = 2;         // frames shown per game frame, x2..x10 (MyClientFeatures::FrameGenMaxMultiplier)
+int frameGenMultiplier = 2;         // kept from older configs; the DLL only reads it as on (2 or more), test344
 int frameGenMethod = 0;             // MyClientFeatures::FrameGenMethod: 0 motion, 1 blend, 2 copy (test)
+bool fpsReal = false;               // FPS HUD: the real FPS while Frame Generation is on (RealFpsShown)
 bool frameGenPacing = true;         // spread the extra frames over the game's frame time
 bool liteClouds = true, liteSky = true, liteFog = true, liteWeather = true;
 bool liteNoCrit = false, liteNoPotion = false;   // Optimization: No Critical Hit Effect / No Potion Effect
@@ -259,6 +332,7 @@ bool liteNoParticles = false, liteNoShadows = false, liteNoNameTags = false;
 // Optimization rows on the DLL's render hooks (2026-11-04): the sky itself, actors behind the camera, far block
 // entities (chests, signs...) and sub-chunk rows far above / below the camera.
 bool liteNoSkyFull = false, liteCullBehind = false, liteBlockEntityLimit = false, liteVerticalLimit = false;
+bool liteCullWalls = false, liteCullWallPlayers = false;   // skip actors behind walls (and players too)
 int liteBlockEntityDistance = 32;  // 8..128 blocks, steps of 8
 int liteVerticalRows = 4;          // sub-chunk rows (16 blocks) kept above and below the camera, 1..8
 // Optimization > System: done by the HUD on the game's process (Windows calls), undone when switched off.
@@ -360,11 +434,76 @@ bool OverlayClientFromPhysical(POINT physical, POINT& client, double* scale = nu
     if (scale) *scale = sy;
     return ScreenToClient(overlayWindow, &client) != FALSE;
 }
+// The cursor in overlay client pixels the way the overlay itself is laid out and drawn: GetCursorPos in this
+// DPI-unaware process gives the same logical pixels as the window rectangles it is handed (ClientToScreen,
+// ScreenToClient), so the button's drawn rectangle and the cursor need no conversion between them.
+// 2026-11-20 author report: with the physical->logical mapping below the button reacted above where it is drawn.
+bool OverlayCursorLogical(POINT& client)
+{
+    return GetCursorPos(&client) && overlayWindow && ScreenToClient(overlayWindow, &client);
+}
 bool OverlayCursorClient(POINT& client, double* scale = nullptr)
 {
     POINT physical{};
     if (GetPhysicalCursorPos(&physical) && OverlayClientFromPhysical(physical, client, scale)) return true;
     return GetCursorPos(&client) && overlayWindow && ScreenToClient(overlayWindow, &client);
+}
+// One line per call to %LOCALAPPDATA%\MyClient\logs\<name>, opened (and emptied) on the first line.
+void DiagLine(FILE*& file, bool& opened, const wchar_t* name, const std::string& line)
+{
+    if (!opened) {
+        opened = true;
+        wchar_t local[MAX_PATH]{};
+        const DWORD size = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+        if (size && size < MAX_PATH) {
+            const std::wstring folder = std::wstring(local) + L"\\MyClient\\logs";
+            CreateDirectoryW((std::wstring(local) + L"\\MyClient").c_str(), nullptr);
+            CreateDirectoryW(folder.c_str(), nullptr);
+            file = _wfopen((folder + L"\\" + name).c_str(), L"wb");
+        }
+    }
+    if (!file) return;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    std::fprintf(file, "%02u:%02u:%02u.%03u INFO [OriginX] %s\r\n", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, line.c_str());
+    std::fflush(file);
+}
+// 2026-12-09 diagnostics (the toast bar still stuttered on the Modules page with test222): one line per toast bar
+// shown with the menu open, to %LOCALAPPDATA%\MyClient\logs\hud-toast.log (ToastPaintStats.h).
+void ToastDiag(const std::string& line)
+{
+    static FILE* file = nullptr;
+    static bool opened = false;
+    DiagLine(file, opened, L"hud-toast.log", line);
+}
+// 2026-12-11 diagnostics (test228: clicking Minecraft brought the parked menu back but left the other app over the
+// game): one line per wake, to %LOCALAPPDATA%\MyClient\logs\hud-menu.log.
+void MenuDiag(const std::string& line)
+{
+    static FILE* file = nullptr;
+    static bool opened = false;
+    DiagLine(file, opened, L"hud-menu.log", line);
+}
+// test334 diagnostics: how long the menu's pictures and its clicks take on this PC (click = pressed until the new
+// picture is with the game). One line in hud-menu.log when the menu closes. To be removed once read.
+struct MenuSpeed { int frames = 0, clicks = 0, lines = 0; double sum = 0, worst = 0, clickSum = 0, clickWorst = 0, clickAt = 0; } menuSpeed;
+void NoteMenuFrame(double start, double end)
+{
+    MenuSpeed& m = menuSpeed;
+    m.frames++; m.sum += end - start; m.worst = std::max(m.worst, end - start);
+    if (m.clickAt > 0) { const double t = end - m.clickAt; m.clicks++; m.clickSum += t; m.clickWorst = std::max(m.clickWorst, t); m.clickAt = 0; }
+}
+void WriteMenuSpeed()
+{
+    MenuSpeed& m = menuSpeed;
+    if (m.frames && m.lines++ < 60)
+    {
+        char line[200];
+        std::snprintf(line, sizeof line, "Menu speed (test334): %d pictures, %.1f ms each (worst %.1f); %d clicks, %.1f ms until drawn (worst %.1f)",
+                      m.frames, m.sum / m.frames, m.worst, m.clicks, m.clicks ? m.clickSum / m.clicks : 0.0, m.clickWorst);
+        MenuDiag(line);
+    }
+    const int lines = m.lines; m = MenuSpeed{}; m.lines = lines;
 }
 // r57-test52 diagnostics (the home Replays button did nothing): what the hook saw, counted on the hook thread
 // and written once per press by the GUI loop to %LOCALAPPDATA%\MyClient\logs\hud-replay.log.
@@ -398,14 +537,14 @@ void HomeReplayDiag(const char* format, ...)
 }
 
 // Armor HUD icons (2026-11-19, test58 on an OderSo folder install: no picture at all although the DLL's copy of
-// the textures was there): which folder the HUD read and whether each picture loaded, once per item and folder,
-// to %LOCALAPPDATA%\MyClient\logs\hud-icons.log.
-void HudIconDiag(const std::wstring& gameDir, const std::string& item, bool found)
+// the textures was there), Resource Counter and Arrow Counter: which folder the HUD read and which pack each picture
+// came from, once per item and pack, to %LOCALAPPDATA%\MyClient\logs\hud-icons.log.
+void HudIconDiag(const std::wstring& gameDir, const std::string& item, const ItemIcons::Icon* found)
 {
     static FILE* file = nullptr;
     static bool opened = false;
     static std::set<std::wstring> seen;
-    if (!seen.insert(gameDir + L"|" + Utf8ToWide(item)).second || seen.size() > 200) return;
+    if (!seen.insert(gameDir + L"|" + Utf8ToWide(item) + L"|" + (found ? found->from.wstring() : L"")).second || seen.size() > 200) return;
     if (!opened) {
         opened = true;
         wchar_t local[MAX_PATH]{};
@@ -420,8 +559,9 @@ void HudIconDiag(const std::wstring& gameDir, const std::string& item, bool foun
     if (!file) return;
     SYSTEMTIME now{};
     GetLocalTime(&now);
-    std::fprintf(file, "%02u:%02u:%02u.%03u INFO [OriginX] icon '%s' from '%s': %s\r\n", now.wHour, now.wMinute,
-                 now.wSecond, now.wMilliseconds, item.c_str(), LogPrivacy::Redact(gameDir).c_str(), found ? "loaded" : "MISSING");
+    std::fprintf(file, "%02u:%02u:%02u.%03u INFO [OriginX] icon '%s' from '%s': %s%s\r\n", now.wHour, now.wMinute,
+                 now.wSecond, now.wMilliseconds, item.c_str(), LogPrivacy::Redact(gameDir).c_str(), found ? "loaded, pack " : "MISSING",
+                 found ? LogPrivacy::Redact(found->from.wstring()).c_str() : "");
     std::fflush(file);
 }
 
@@ -431,7 +571,7 @@ LRESULT CALLBACK ZoomWheelHook(int code, WPARAM wParam, LPARAM lParam)
         const auto* mouse = reinterpret_cast<MSLLHOOKSTRUCT*>(lParam);
         if (mouse) {
             POINT client{};
-            const bool inside = OverlayClientFromPhysical(mouse->pt, client) && PtInRect(&homeReplayScreenRect, client) != FALSE;
+            const bool inside = OverlayCursorLogical(client) && PtInRect(&homeReplayScreenRect, client) != FALSE;
             if (wParam == WM_LBUTTONDOWN) { ++homeReplayHookDowns; if (inside) ++homeReplayHookInside; }
             homeReplayInput.Event(wParam == WM_LBUTTONDOWN, inside);
         }
@@ -488,6 +628,8 @@ bool hudEditMode = false;
 ULONGLONG editorNoticeUntil = 0;   // shows "positions reset" in the HUD editor toolbar for a moment
 bool gameActive = true; // Minecraft (or this overlay) is the foreground window
 bool menuParked = false; // the menu stays open, hidden, while another app is in front (no pause screen)
+bool parkedWakeRelease = false; // the press that brought the put-away menu back still has its release to come
+bool overlayLowered = false; // another app is in front: the overlay sits right above the game, not on top of everything
 
 
 // ------------------------- Detail Feature -------------------
@@ -537,8 +679,26 @@ enum class DetailFeature
     PackDisplay,
     JavaChat,
     Minimap,
-    Combo   // keep new features last: presets store these values
+    Combo,
+    BlockAnimation,
+    GameLanguage,
+    FloatingPanels,
+    MotionBlur,
+    AutoJump,
+    AutoSneak,
+    AutoSprint,
+    DeathCoords,
+    PotionEffects,
+    FovChanger,
+    PaperDoll,
+    FogColor,
+    Freelook,
+    CustomInventory,
+    CameraTilt,
+    Schematic,
+    InventoryHud   // keep new features last: presets store these values
 };
+constexpr int kLastDetailFeature = (int)DetailFeature::InventoryHud;   // the last one above (pins of newer ones were lost on a restart)
 
 DetailFeature detailFeature =
     DetailFeature::None;
@@ -613,6 +773,13 @@ struct ShortcutSettings
     int itemCounter = 0;
     int packDisplay = 0;
     int combo = 0;
+    int blockAnimation = 0;
+    int gameLanguage = 0;
+    int floatPanels = 0;
+    int motionBlur = 0;
+    int autoJump = 0, autoSneak = 0, autoSprint = 0, deathCoords = 0, potionEffects = 0, fov = 0, paperDoll = 0, fogColor = 0;
+    int freelook = 'V';   // held (or pressed) to look around, not a module toggle
+    int customInventory = 0, cameraTilt = 0, schematic = 0, inventoryHud = 0;
 };
 
 ShortcutSettings shortcuts;
@@ -775,6 +942,9 @@ HudElement packDisplayHud{
     1.0f
 };
 HudElement minimapHud{-1, 20, 1.0f};
+HudElement potionEffectsHud{1660, 300, 1.0f};
+HudElement paperDollHud{40, 40, 1.0f};
+HudElement inventoryHudPlace{12, -1, 1.0f};   // y=-1: put at the window's bottom left when first drawn
 HudElement javaChatHud{12, -1, 1.0f}; // y=-1: initialize against the actual window's bottom edge.
 
 // Block Details: x / y is the top-left of a 300-wide area; the box is centred in it.
@@ -831,7 +1001,10 @@ enum class HudElementId
     PackDisplay,
     JavaChat,
     Minimap,
-    Combo
+    Combo,
+    PotionEffects,
+    PaperDoll,
+    InventoryHud   // keep new ones last (HUD_COLORS is saved by number) and kHudLookCount after the last
 };
 
 
@@ -859,8 +1032,11 @@ bool searchActive = false;
 // Mods page (glass panel): its tab, light or dark glass, and the pinned modules (Quick Access, in pin order).
 enum class ModsTab { Quick = 0, Visual = 1, Hud = 2, Input = 3, Misc = 4 };
 constexpr int kModsTabCount = 5;
-ModsTab modsTab = ModsTab::Visual;
-bool glassDark = false;
+ModsTab modsTab = ModsTab::Quick;   // Quick = "All" since 2026-12-16 (pinned modules come first in every tab)
+bool glassDark = true;   // the menu is navy only (2026-11-30: like the home screen); light glass was removed
+// Settings > HUD > Show in recordings (2026-11-27 author request, default on). Off: the HUD and the G menu stay in the
+// window again, so OBS's game capture does not see them; what the game DLL itself draws (block outline, ...) stays.
+bool showInRecordings = true;
 bool glassContent = false;   // drawing a Settings / Presets / module page inside the glass frame (glass colours)
 
 // The menu's colours. border / panel / side / fill / chip are glass (translucent, found by colour: OverlayAlpha),
@@ -877,21 +1053,39 @@ struct GlassColors
 // Look of the glass pages, chosen on the Settings page (saved as GLASS_LOOK): the accent colour, the tint of
 // the light and of the dark glass (index 0 = the original colours), the panel's drop shadow and how opaque
 // the glass is (percent).
-const COLORREF kGlassAccents[] = { RGB(34,124,255), RGB(124,77,214), RGB(206,72,150), RGB(206,64,64),
+const COLORREF kGlassAccents[] = { RGB(108,184,255), RGB(124,77,214), RGB(206,72,150), RGB(206,64,64),
                                    RGB(222,118,30), RGB(40,152,86), RGB(22,146,158) };
 const COLORREF kGlassLightTints[] = { RGB(233,237,245), RGB(236,227,220), RGB(236,222,230), RGB(218,229,240),
                                       RGB(221,236,227), RGB(229,224,240) };
-const COLORREF kGlassDarkTints[] = { RGB(15,19,29), RGB(24,28,72), RGB(9,9,11), RGB(10,34,38), RGB(32,20,48),
+const COLORREF kGlassDarkTints[] = { RGB(16,22,42), RGB(24,28,72), RGB(9,9,11), RGB(10,34,38), RGB(32,20,48),
                                      RGB(13,32,20), RGB(44,16,18) };
 constexpr int kGlassAccentCount = 7, kGlassLightCount = 6, kGlassDarkCount = 7;
 int glassAccentIndex = 0;
 int glassLightIndex = 0;
 int glassDarkIndex = 0;
+// The menu's text colour (2026-12-17 design): index into kGlassTexts, == count = your own (glassTextHsv).
+const COLORREF kGlassTexts[] = { RGB(232,236,248), RGB(255,255,255), RGB(214,226,255), RGB(255,240,214), RGB(214,255,236),
+                                 RGB(255,222,236), RGB(200,210,230), RGB(255,233,160), RGB(170,220,255), RGB(190,255,200),
+                                 RGB(255,190,200), RGB(220,200,255) };
+constexpr int kGlassTextCount = 12;
+int glassTextIndex = 0;
 int glassShadow = 50;     // 0..100
 int glassOpacity = 100;   // 20..100
+// How solid the G menu's surfaces are, percent (test335 author request: see the game through it; 100 = as before).
+constexpr int kMenuOpacityMin = 45, kMenuOpacityDefault = 71;
+int menuOpacity = kMenuOpacityDefault;
+bool MenuSeeThrough() { return glassDark && menuOpacity < 100; }
+RECT menuVeilRect{};      // the panel in the picture being drawn (empty = none)
+std::vector<OverlayAlpha::Kept> menuKept;   // pictures in it that stay solid (skins, swatches, previews)
+void KeepSolid(const RECT& r, int radius = 0)
+{
+    if (MenuSeeThrough()) menuKept.push_back({(int)r.left, (int)r.top, (int)r.right, (int)r.bottom, radius});
+}
 // The rainbow button before each palette: a colour of your own (index = the palette's count), picked as
 // hue 0..359 / saturation 0..100 / brightness 0..100. 0 accent, 1 light glass, 2 dark glass.
 struct GlassHsv { int h, s, v; };
+GlassHsv glassTextHsv{225, 6, 97};
+GlassHsv fogColorHsv{205, 60, 90};
 GlassHsv glassCustom[3] = { {219, 80, 87}, {219, 6, 93}, {229, 37, 11} };
 int glassPickerOpen = -1;   // whose picker is open under its palette (-1 = none)
 
@@ -937,15 +1131,31 @@ GlassColors GlassTheme()
     {
         const COLORREF p = glassDarkIndex == kGlassDarkCount ? HsvToRgb(glassCustom[2])
                                                              : kGlassDarkTints[std::clamp(glassDarkIndex, 0, kGlassDarkCount - 1)];
-        GlassColors c{AddRgb(p, 60, 66, 84), p, AddRgb(p, 15, 18, 25), RGB(238,242,250), RGB(140,150,172), RGB(196,204,222),
-                      RGB(62,70,92), 120, 200, 172, 0, 0, 0, 0, 0, 0, 0};
-        c.side = AddRgb(p, 34, 40, 56);   // switched-on tile: lighter
-        c.chip = AddRgb(p, 26, 30, 41);
-        c.line = AddRgb(p, 30, 35, 48);
-        c.sel = AddRgb(p, 44, 51, 68);
-        c.sideA = 236;
-        c.chipA = 200;
-        c.selA = 236;
+        // 2026-12-17 design (dawn sky): an opaque navy panel, OFF tiles a little lighter, ON tiles a light navy;
+        // text in the chosen menu text colour, the muted text made from it.
+        const COLORREF text = glassTextIndex >= kGlassTextCount ? HsvToRgb(glassTextHsv)
+                                                                 : kGlassTexts[std::clamp(glassTextIndex, 0, kGlassTextCount - 1)];
+        GlassColors c{};
+        c.panel = p;
+        c.fill = MixRgb(p, RGB(48,64,112), 25);
+        c.side = MixRgb(p, RGB(70,90,150), 48);
+        c.chip = MixRgb(p, RGB(0,0,0), 26);
+        c.line = MixRgb(p, RGB(255,255,255), 10);
+        c.border = AddRgb(c.line, 1, 0, 0);
+        c.sel = c.side == MixRgb(p, GlassAccent(), 30) ? AddRgb(c.side, 0, 1, 0) : MixRgb(p, GlassAccent(), 30);
+        c.track = MixRgb(p, RGB(150,175,225), 30);
+        c.text = text;
+        c.muted = MixRgb(text, p, 30);
+        c.icon = MixRgb(text, p, 18);
+        if (menuOpacity < 100)   // the game shows through: the softer inks come closer to white
+        {
+            const int up = (100 - menuOpacity) * 3 / 4;
+            c.muted = MixRgb(c.muted, RGB(240,244,255), up);
+            c.icon = MixRgb(c.icon, RGB(240,244,255), up);
+        }
+        c.borderA = c.panelA = c.fillA = c.sideA = c.chipA = c.selA = 255;
+        if (c.chip == c.fill) c.chip = AddRgb(c.chip, 0, 0, 1);
+        if (c.track == c.fill || c.track == c.side) c.track = AddRgb(c.track, 1, 0, 0);
         return c;
     }
     const COLORREF p = glassLightIndex == kGlassLightCount ? HsvToRgb(glassCustom[1])
@@ -985,14 +1195,17 @@ struct HudLook
     int box = -1;
     bool see = false;
 };
-constexpr int kHudLookCount = (int)HudElementId::Combo + 1;
+constexpr int kHudLookCount = (int)HudElementId::InventoryHud + 1;
 HudLook hudLooks[kHudLookCount];
+// The author's picture: dark cells the game shows through. (Set like this, not in a constexpr-able initializer: MinGW's GCC
+// then left this one's other members at 0 instead of their defaults.)
+const bool inventoryHudSeeThrough = hudLooks[(int)HudElementId::InventoryHud].see = true;
 
 bool HudBoxOn(HudElementId id)
 {
     if ((int)id <= 0 || (int)id >= kHudLookCount) return true;
     const int box = hudLooks[(int)id].box;
-    return box < 0 ? id != HudElementId::Armor : box != 0;
+    return box < 0 ? id != HudElementId::Armor && id != HudElementId::CPS && id != HudElementId::PotionEffects : box != 0;   // CPS: one line, no box (2026-12-07)
 }
 // The box the module really draws (the counters keep their own switch).
 bool HudBoxShown(HudElementId id)
@@ -1026,6 +1239,7 @@ COLORREF HudOwnBoxSwatch(HudElementId id)
 {
     return id == HudElementId::Keystrokes ? RGB(35,35,35)
            : id == HudElementId::Arrows || id == HudElementId::Resources || id == HudElementId::Armor ? RGB(14,14,18)
+           : id == HudElementId::InventoryHud ? RGB(29,30,31)
                                                                                                    : RGB(20,20,20);
 }
 
@@ -1088,24 +1302,41 @@ COLORREF HealthWarningColor()
                                                                                 : HsvToRgb(healthWarningHsv);
 }
 
-// Hitbox colours by kind (player, item, entity, mob): 0 the kind's own colour, then kHudInks, then the rainbow
-// button (index = palette size). Saved in HITBOX, sent to the DLL as Shared.hitboxRgb.
-const COLORREF kHitboxOwn[4] = {RGB(255, 70, 70), RGB(255, 210, 60), RGB(235, 235, 235), RGB(90, 220, 120)};
+// Hitbox colours by kind (player, item, entity, mob): 0 the rainbow that keeps changing (HitboxLook.h; author 2026-12-23),
+// then kHudInks, then your own colour (index = palette size). Saved in HITBOX, sent to the DLL as Shared.hitboxRgb.
 int hitboxColorIndex[4] = {};
 GlassHsv hitboxHsv[4] = {{0, 73, 100}, {44, 76, 100}, {0, 0, 92}, {135, 59, 86}};
-std::vector<COLORREF> HitboxPalette(int kind)
+int hitboxSpeed = MyClientHitboxLook::kDefaultSpeed;   // the rainbow's
+// The line at eye height and the line where a body looks: 0 = red / blue, then as above.
+struct HitboxLine
 {
-    std::vector<COLORREF> colors{kHitboxOwn[kind & 3]};
+    COLORREF own;
+    bool on;
+    int index;
+    GlassHsv hsv;
+};
+HitboxLine hitboxLines[2] = {{RGB(255, 0, 0), true, 0, {0, 100, 100}}, {RGB(0, 0, 255), true, 0, {240, 100, 100}}};
+std::vector<COLORREF> HitboxPalette(COLORREF first)
+{
+    std::vector<COLORREF> colors{first};
     colors.insert(colors.end(), kHudInks, kHudInks + kHudInkCount);
     return colors;
 }
-COLORREF HitboxColor(int kind)
+COLORREF HitboxRainbow()
 {
-    const int i = hitboxColorIndex[kind & 3];
-    if (i <= 0) return kHitboxOwn[kind & 3];
-    COLORREF c = i <= kHudInkCount ? kHudInks[i - 1] : HsvToRgb(hitboxHsv[kind & 3]);
+    const uint32_t rgb = MyClientHitboxLook::RainbowRgb(GetTickCount64(), MyClientHitboxLook::PeriodMs(hitboxSpeed));
+    return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+}
+COLORREF HitboxChosen(int index, const GlassHsv& hsv, COLORREF first)
+{
+    COLORREF c = index <= 0 ? first : index <= kHudInkCount ? kHudInks[index - 1] : HsvToRgb(hsv);
     if (c == RGB(255,0,255)) c = RGB(254,0,255);   // the overlay's colour key would hide it
     return c;
+}
+COLORREF HitboxColor(int kind) { return HitboxChosen(hitboxColorIndex[kind & 3], hitboxHsv[kind & 3], HitboxRainbow()); }
+uint32_t HitboxField(COLORREF c)
+{
+    return MyClientFeatures::HitboxCustom | (uint32_t)GetRValue(c) << 16 | (uint32_t)GetGValue(c) << 8 | GetBValue(c);
 }
 
 std::vector<DetailFeature> pinnedFeatures;
@@ -1308,6 +1539,23 @@ int* GetShortcutPtr(
         return &shortcuts.keystrokes;
 
     case DetailFeature::Combo: return &shortcuts.combo;
+    case DetailFeature::BlockAnimation: return &shortcuts.blockAnimation;
+    case DetailFeature::GameLanguage: return &shortcuts.gameLanguage;
+    case DetailFeature::FloatingPanels: return &shortcuts.floatPanels;
+    case DetailFeature::MotionBlur: return &shortcuts.motionBlur;
+    case DetailFeature::AutoJump: return &shortcuts.autoJump;
+    case DetailFeature::AutoSneak: return &shortcuts.autoSneak;
+    case DetailFeature::AutoSprint: return &shortcuts.autoSprint;
+    case DetailFeature::DeathCoords: return &shortcuts.deathCoords;
+    case DetailFeature::PotionEffects: return &shortcuts.potionEffects;
+    case DetailFeature::FovChanger: return &shortcuts.fov;
+    case DetailFeature::PaperDoll: return &shortcuts.paperDoll;
+    case DetailFeature::FogColor: return &shortcuts.fogColor;
+    case DetailFeature::Freelook: return &shortcuts.freelook;
+    case DetailFeature::CustomInventory: return &shortcuts.customInventory;
+    case DetailFeature::CameraTilt: return &shortcuts.cameraTilt;
+    case DetailFeature::Schematic: return &shortcuts.schematic;
+    case DetailFeature::InventoryHud: return &shortcuts.inventoryHud;
     case DetailFeature::CPS:
         return &shortcuts.cps;
 
@@ -1429,6 +1677,8 @@ int* KeyTargetOf(DetailFeature f, int slot)
         return &timerStartKey;
     if (f == DetailFeature::Timer && slot == 1)
         return &timerResetKey;
+    if (f == DetailFeature::Schematic && slot == 0)
+        return &schematicMaterialsKey;
     if (f == DetailFeature::Replay && slot == 0)
         return &replayPauseKey;
     if (f == DetailFeature::Replay && slot == 1)
@@ -1468,6 +1718,8 @@ void NotifyCapeSettings() {
 // and only then moved over it (2026-11-20): a stop mid-write or a full disk keeps the previous file.
 // The file is UTF-8, so a Nick in any language no longer stops the stream and loses the lines after it.
 // The same for any small file the HUD rewrites whole (presets, replay list): `bytes` as they are.
+void NotifySaveFailed(const std::wstring& path);
+
 bool ReplaceFileBytes(const std::wstring& path, const std::string& bytes)
 {
     const std::wstring temp = path + L".tmp";
@@ -1489,15 +1741,18 @@ bool ReplaceFileBytes(const std::wstring& path, const std::string& bytes)
     }
     return true;
 }
-bool ReplaceConfigFile(const std::wstring& path, const std::wstring& text)
+
+// The config goes to disk on its own thread (test334): what was clicked is drawn first. Everything that reads the file, and
+// the end of the program, waits for it (ConfigSaver().Flush()).
+DeferredSave& ConfigSaver()
 {
-    return ReplaceFileBytes(path, ConfigText::EncodeUtf8(text));
+    static DeferredSave saver([](const std::wstring& path, const std::string& bytes) { return ReplaceFileBytes(path, bytes); });
+    return saver;
 }
 
-void SaveConfig()
+// Every setting, one line each. A new line also needs its place in Presets.h (kDetailLines or kNotInPresets).
+void WriteConfig(std::wostream& file)
 {
-    std::wostringstream file;
-
     file << L"VERSION 4\n";
 
     file << L"FEATURES "
@@ -1554,7 +1809,20 @@ void SaveConfig()
          << shortcuts.timer << L' '
          << shortcuts.cpsLimiter << L' '
          << shortcuts.itemCounter << L' '
-         << shortcuts.packDisplay << L' ' << shortcuts.minimap << L' ' << shortcuts.combo
+         << shortcuts.packDisplay << L' ' << shortcuts.minimap << L' ' << shortcuts.combo << L' ' << shortcuts.blockAnimation << L' ' << shortcuts.gameLanguage << L' ' << shortcuts.floatPanels << L' ' << shortcuts.motionBlur
+         << L' ' << shortcuts.autoJump
+         << L' ' << shortcuts.autoSneak
+         << L' ' << shortcuts.autoSprint
+         << L' ' << shortcuts.deathCoords
+         << L' ' << shortcuts.potionEffects
+         << L' ' << shortcuts.fov
+         << L' ' << shortcuts.paperDoll
+         << L' ' << shortcuts.fogColor
+         << L' ' << shortcuts.freelook
+         << L' ' << shortcuts.customInventory
+         << L' ' << shortcuts.cameraTilt
+         << L' ' << shortcuts.schematic
+         << L' ' << shortcuts.inventoryHud
          << L"\n";
 
     file << L"REPLAY "
@@ -1572,8 +1840,31 @@ void SaveConfig()
 
     file << L"LEFTHAND " << leftHandEnabled << L"\n";
     file << L"COMBO " << comboEnabled << L' ' << comboHideZero << L' ' << comboHud.x << L' ' << comboHud.y << L' ' << comboHud.scale << L"\n";
-    file << L"MINIMAP " << minimapEnabled << L' ' << minimapSize << L' ' << minimapZoom << L' ' << minimapRotate << L' ' << minimapCoordinates << L' ' << minimapMobs << L' ' << minimapBorder << L' ' << minimapBorderIndex << L' ' << minimapHud.x << L' ' << minimapHud.y << L' ' << minimapHud.scale << L"\n";
+    file << L"MINIMAP " << minimapEnabled << L' ' << minimapSize << L' ' << minimapZoom << L' ' << minimapRotate << L' ' << minimapCoordinates << L' ' << minimapMobs << L' ' << minimapBorder << L' ' << minimapBorderIndex << L' ' << minimapHud.x << L' ' << minimapHud.y << L' ' << minimapHud.scale << L' ' << worldMapChunks << L' ' << worldMapBiomes << L"\n";
+    file << L"WAYPOINTS " << waypointsOnScreen << L' ' << deathPointEnabled << L' ' << netherCoords << L"\n";
     file << L"HITEFFECT " << hitEffectEnabled << L' ' << hitEffectMagic << L' ' << hitEffectCrit << L"\n";
+    file << L"BLOCKANIM " << blockAnimationEnabled << L' ' << blockAnimationAmount << L"\n";
+    file << L"GAMELANG " << gameLanguageEnabled << L' '
+         << (gameLanguagePrevious.empty() ? std::wstring(L"-") : std::wstring(gameLanguagePrevious.begin(), gameLanguagePrevious.end())) << L"\n";
+    file << L"MOTIONBLUR " << motionBlurEnabled << L' ' << motionBlurStrength << L"\n";
+    file << L"AUTOMOVE " << autoJumpEnabled << L' ' << autoSneakEnabled << L' ' << autoSprintEnabled << L' ' << autoSprintMode << L' ' << autoSneakToggle << L"\n";
+    file << L"DEATHCOORDS " << deathCoordsEnabled << L"\n";
+    file << L"INVENTORYHUD " << inventoryHudEnabled << L' ' << inventoryHudPlace.x << L' ' << inventoryHudPlace.y << L' ' << inventoryHudPlace.scale
+         << L' ' << inventoryHudLines << L"\n";
+    file << L"POTIONEFFECTS " << potionEffectsEnabled << L' ' << potionEffectsHud.x << L' ' << potionEffectsHud.y << L' ' << potionEffectsHud.scale
+         << L' ' << potionEffectsTime << L' ' << potionEffectsWarn << L' ' << potionEffectsName << L"\n";
+    file << L"FOVCHANGER " << fovEnabled << L' ' << fovValue << L' ' << fovSteady << L"\n";
+    file << L"PAPERDOLL " << paperDollEnabled << L' ' << paperDollHud.x << L' ' << paperDollHud.y << L' ' << paperDollHud.scale
+         << L' ' << paperDollAlways << L"\n";
+    file << L"FOGCOLOR " << fogColorEnabled << L' ' << fogColorIndex << L' ' << fogDensity << L' '
+         << fogColorHsv.h << L' ' << fogColorHsv.s << L' ' << fogColorHsv.v << L"\n";
+    file << L"MENUOPACITY " << menuOpacity << L"\n";
+    file << L"FREELOOK " << freelookEnabled << L' ' << freelookToggle << L"\n";
+    file << L"CUSTOMINVENTORY " << customInventoryEnabled << L"\n";
+    file << L"CAMERATILT " << cameraTiltEnabled << L' ' << cameraTiltWalk << L' ' << cameraTiltElytra << L"\n";
+    file << L"SCHEMATIC " << schematicEnabled << L' ' << schematicOpacity << L' ' << schematicLayer << L' ' << schematicShown << L' ' << schematicHideReady << L' ' << schematicMaterialsKey << L"\n";
+    file << L"FLOATPANELS " << floatPanelsEnabled << L' ' << floatPanelsTheme << L' ' << floatPanelsLogo << L"\n";
+    file << L"FPSREAL " << fpsReal << L"\n";
     file << L"FRAMEGEN " << frameGenEnabled << L' ' << frameGenMultiplier << L' ' << frameGenMethod << L' ' << frameGenPacing << L"\n";
 
     file << L"LITE " << liteEnabled << L' ' << liteClouds << L' ' << liteSky << L' ' << liteFog << L' ' << liteWeather
@@ -1583,7 +1874,7 @@ void SaveConfig()
          << L' ' << liteCullItems << L' ' << liteCullMisc << L' ' << litePlayerLimit << L' ' << litePlayerDistance
          << L' ' << liteHighPriority << L' ' << liteNoThrottle << L' ' << liteGpuPriority << L"\n";
     file << L"LITE3 " << liteNoSkyFull << L' ' << liteCullBehind << L' ' << liteBlockEntityLimit << L' ' << liteBlockEntityDistance
-         << L' ' << liteVerticalLimit << L' ' << liteVerticalRows << L"\n";
+         << L' ' << liteVerticalLimit << L' ' << liteVerticalRows << L' ' << liteCullWalls << L' ' << liteCullWallPlayers << L"\n";
     file << L"LITE4 " << liteFpsLimit << L' ' << liteFpsLimitCode << L"\n";
 
     const uint32_t visibility = capeVisibility.load();
@@ -1598,6 +1889,9 @@ void SaveConfig()
          << hitboxFilter;
     for (int k = 0; k < 4; k++)
         file << L' ' << hitboxColorIndex[k] << L' ' << hitboxHsv[k].h << L' ' << hitboxHsv[k].s << L' ' << hitboxHsv[k].v;
+    file << L' ' << hitboxSpeed;
+    for (const HitboxLine& line : hitboxLines)
+        file << L' ' << line.on << L' ' << line.index << L' ' << line.hsv.h << L' ' << line.hsv.s << L' ' << line.hsv.v;
     file << L"\n";
 
     file << L"CHUNKBORDER "
@@ -1692,6 +1986,7 @@ void SaveConfig()
     file << L"TIMER " << timerEnabled << L' ' << timerHud.x << L' ' << timerHud.y << L' ' << timerHud.scale << L' '
          << timerMode << L' ' << timerMinutes << L' ' << timerSeconds << L' ' << timerFlash << L' ' << timerSound << L' '
          << timerStartKey << L' ' << timerResetKey << L"\n";
+    file << L"CPSLABEL " << cpsLabel << L"\n";
     file << L"CPSLIMITER " << cpsLimiterEnabled << L' ' << cpsLimitLeft << L' ' << cpsLimitRight << L"\n";
     file << L"ITEMCOUNTER " << itemCounterEnabled << L' ' << itemCounterStacks << L"\n";
     file << L"PACKDISPLAY " << packDisplayEnabled << L' ' << packDisplayHud.x << L' ' << packDisplayHud.y << L' '
@@ -1747,11 +2042,13 @@ void SaveConfig()
          << L"\n";
 
     file << L"GLASS_DARK " << glassDark << L"\n";
+    file << L"SHOW_IN_RECORDINGS " << showInRecordings << L"\n";
     file << L"GLASS_LOOK " << glassAccentIndex << L' ' << glassLightIndex << L' ' << glassDarkIndex << L' '
          << glassShadow << L' ' << glassOpacity;
     for (const GlassHsv& c : glassCustom)
         file << L' ' << c.h << L' ' << c.s << L' ' << c.v;
     file << L"\n";
+    file << L"MENU_TEXT " << glassTextIndex << L' ' << glassTextHsv.h << L' ' << glassTextHsv.s << L' ' << glassTextHsv.v << L"\n";
     for (int id = 1; id < kHudLookCount; id++)
     {
         const HudLook& look = hudLooks[id];
@@ -1776,22 +2073,21 @@ void SaveConfig()
     }
 
     file << L"PARTY_END\n";
-    ReplaceConfigFile(ConfigPath(), file.str());
+}
+
+void SaveConfig()
+{
+    std::wostringstream file;
+    WriteConfig(file);
+    if (!file.good()) { NotifySaveFailed(ConfigPath()); return; }
+    ConfigSaver().Post(ConfigPath(), ConfigText::EncodeUtf8(file.str()));
 }
 
 
-void LoadConfig()
+// Takes over the settings on these lines (a whole config, or a preset's part of one); what they lack stays as it is.
+void ReadConfig(std::wistream& file)
 {
-    std::ifstream raw(std::filesystem::path{ConfigPath()}, std::ios::binary);
-    if (!raw.is_open())
-        return;
-    // UTF-8 (2026-11-20 on) or the older one-byte-per-character file.
-    std::wistringstream file(ConfigText::DecodeFile(std::string(std::istreambuf_iterator<char>(raw), {})));
-
-    capeVisibility.store(CapeVisibility::Default); // old configs have no CAPEVIS line
     std::wstring key;
-
-    partyPlayers.clear();
 
     bool readingParty = false;
 
@@ -1948,6 +2244,21 @@ void LoadConfig()
                 int mapKey=shortcuts.minimap; if(ss >> mapKey && mapKey>0 && mapKey<256 && mapKey!=VK_ESCAPE)shortcuts.minimap=mapKey;
                 int comboKey = shortcuts.combo;
                 if (ss >> comboKey) shortcuts.combo = comboKey;
+                int blockAnimationKey = shortcuts.blockAnimation;
+                if (ss >> blockAnimationKey)  // optional: absent in configs from before Block Animation
+                    shortcuts.blockAnimation = blockAnimationKey;
+                int gameLanguageKey = shortcuts.gameLanguage;
+                if (ss >> gameLanguageKey)    // optional: absent in configs from before Game Language
+                    shortcuts.gameLanguage = gameLanguageKey;
+                int floatPanelsKey = shortcuts.floatPanels;
+                if (ss >> floatPanelsKey)     // optional: absent in configs from before Floating Panels
+                    shortcuts.floatPanels = floatPanelsKey;
+                int motionBlurKey = shortcuts.motionBlur;
+                if (ss >> motionBlurKey)      // optional: absent in configs from before Motion Blur
+                    shortcuts.motionBlur = motionBlurKey;
+                // optional: absent in configs from before test335
+                for (int* tool : {&shortcuts.autoJump, &shortcuts.autoSneak, &shortcuts.autoSprint, &shortcuts.deathCoords, &shortcuts.potionEffects, &shortcuts.fov, &shortcuts.paperDoll, &shortcuts.fogColor, &shortcuts.freelook, &shortcuts.customInventory, &shortcuts.cameraTilt, &shortcuts.schematic, &shortcuts.inventoryHud})
+                    if (int vk = 0; ss >> vk) *tool = vk;
                 shortcuts.shulker = read.shulker;
                 shortcuts.hive = read.hive;
                 shortcuts.resources = read.resources;
@@ -2224,6 +2535,11 @@ void LoadConfig()
                 if (ss >> stacks) itemCounterStacks = stacks;
             }
         }
+        else if (key == L"CPSLABEL")
+        {
+            bool v = true;
+            if (ss >> v) cpsLabel = v;
+        }
         else if (key == L"CPSLIMITER")
         {
             bool enabled = cpsLimiterEnabled;
@@ -2324,6 +2640,12 @@ void LoadConfig()
             ss>>minimapRotate>>minimapCoordinates>>minimapMobs>>minimapBorder;
             if(ss>>n)minimapBorderIndex=std::clamp(n,0,3);
             ss>>minimapHud.x>>minimapHud.y;float scale;if(ss>>scale && std::isfinite(scale))minimapHud.scale=std::clamp(scale,0.5f,3.f);
+            bool chunks;if(ss>>chunks)worldMapChunks=chunks;bool biomes;if(ss>>biomes)worldMapBiomes=biomes;   // optional: absent before the world map's Chunks switch
+        }
+        else if (key == L"CAVEMODE") { /* cave mode was removed (2026-12-02); old files still have the line */ }
+        else if (key == L"WAYPOINTS") {
+            bool a, b, c;
+            if (ss >> a >> b >> c) { waypointsOnScreen = a; deathPointEnabled = b; netherCoords = c; }
         }
         else if (key == L"HITEFFECT")
         {
@@ -2331,6 +2653,128 @@ void LoadConfig()
             if (ss >> on >> magic) { hitEffectEnabled = on; hitEffectMagic = magic; }
             bool crit = true;
             if (ss >> crit) hitEffectCrit = crit;   // optional: absent before the split switches
+        }
+        else if (key == L"AUTOMOVE")
+        {
+            bool jump = false, sneak = false, sprint = false;
+            int mode = 0;
+            if (ss >> jump >> sneak >> sprint) { autoJumpEnabled = jump; autoSneakEnabled = sneak; autoSprintEnabled = sprint; }
+            if (ss >> mode) autoSprintMode = mode == 1 ? 1 : 0;
+            if (bool toggle = false; ss >> toggle) autoSneakToggle = toggle;   // optional: absent before test336
+        }
+        else if (key == L"DEATHCOORDS")
+        {
+            bool on = false;
+            if (ss >> on) deathCoordsEnabled = on;
+        }
+        else if (key == L"INVENTORYHUD")
+        {
+            bool on = false, lines = true;
+            HudElement e{};
+            if (!(ss >> on >> e.x >> e.y >> e.scale) || !std::isfinite(e.scale)) continue;
+            e.scale = std::clamp(e.scale, 0.5f, 2.5f);
+            inventoryHudEnabled = on;
+            inventoryHudPlace = e;
+            if (ss >> lines) inventoryHudLines = lines;
+        }
+        else if (key == L"POTIONEFFECTS" || key == L"PAPERDOLL")
+        {
+            bool on = false, a = true, b = true;
+            HudElement e{};
+            if (!(ss >> on >> e.x >> e.y >> e.scale) || !std::isfinite(e.scale)) continue;
+            e.scale = std::clamp(e.scale, 0.5f, 3.0f);
+            const bool hasA = static_cast<bool>(ss >> a), hasB = static_cast<bool>(ss >> b);
+            if (key == L"PAPERDOLL") { paperDollEnabled = on; paperDollHud = e; if (hasA) paperDollAlways = a; }
+            else { potionEffectsEnabled = on; potionEffectsHud = e; if (hasA) potionEffectsTime = a; if (hasB) potionEffectsWarn = b; if (ss >> a) potionEffectsName = a; }
+        }
+        else if (key == L"FOVCHANGER")
+        {
+            bool on = false, steady = false;
+            int fov = 90;
+            if (ss >> on) fovEnabled = on;
+            if (ss >> fov) fovValue = std::clamp(fov, (int)MyClientTools::FovMin, (int)MyClientTools::FovMax);
+            if (ss >> steady) fovSteady = steady;
+        }
+        else if (key == L"FOGCOLOR")
+        {
+            bool on = false;
+            int index = 0, density = 100;
+            GlassHsv own{};
+            if (ss >> on) fogColorEnabled = on;
+            if (ss >> index >> density) { fogColorIndex = std::clamp(index, 0, kHudInkCount); fogDensity = std::clamp(density, 100, 500); }
+            if (ss >> own.h >> own.s >> own.v) fogColorHsv = {std::clamp(own.h, 0, 359), std::clamp(own.s, 0, 100), std::clamp(own.v, 0, 100)};
+        }
+        else if (key == L"MENUOPACITY")
+        {
+            if (int v = 0; ss >> v) menuOpacity = std::clamp(v, kMenuOpacityMin, 100);
+        }
+        else if (key == L"CUSTOMINVENTORY")
+        {
+            if (bool on = false; ss >> on) customInventoryEnabled = on;
+        }
+        else if (key == L"CAMERATILT")
+        {
+            bool on = false;
+            int walk = 0, elytra = 0;
+            if (ss >> on) cameraTiltEnabled = on;
+            if (ss >> walk) cameraTiltWalk = std::clamp(walk, 0, 100);
+            if (ss >> elytra) cameraTiltElytra = std::clamp(elytra, 0, 100);
+        }
+        else if (key == L"SCHEMATIC")
+        {
+            bool on = false, layer = false, shown = false, hide = false;
+            int opacity = 0;
+            if (ss >> on) schematicEnabled = on;
+            if (ss >> opacity) schematicOpacity = std::clamp(opacity, 10, 100);
+            if (ss >> layer) schematicLayer = layer;
+            if (ss >> shown) schematicShown = shown;
+            if (ss >> hide) schematicHideReady = hide;
+            if (int vk = 0; ss >> vk && vk >= 0 && vk < 256 && vk != VK_ESCAPE) schematicMaterialsKey = vk;
+        }
+        else if (key == L"FREELOOK")
+        {
+            bool on = false, toggle = false;
+            if (ss >> on) freelookEnabled = on;
+            if (ss >> toggle) freelookToggle = toggle;
+        }
+        else if (key == L"MOTIONBLUR")
+        {
+            bool on = false;
+            int strength = 1;
+            if (ss >> on) motionBlurEnabled = on;
+            if (ss >> strength) motionBlurStrength = std::clamp(strength, 0, 2);   // optional
+        }
+        else if (key == L"BLOCKANIM")
+        {
+            bool on = false;
+            int amount = 1;
+            if (ss >> on) blockAnimationEnabled = on;
+            if (ss >> amount) blockAnimationAmount = std::clamp(amount, 0, 2);
+        }
+        else if (key == L"GAMELANG")
+        {
+            bool on = false;
+            std::wstring previous;
+            if (ss >> on) gameLanguageEnabled = on;
+            if (ss >> previous)
+            {
+                std::string code;
+                for (wchar_t ch : previous) code.push_back(ch < 128 ? (char)ch : '?');
+                gameLanguagePrevious = MyClientGameLanguage::ValidCode(code) ? code : std::string();
+            }
+        }
+        else if (key == L"FLOATPANELS")
+        {
+            bool on = false, logo = true;
+            int theme = (int)FloatTheme::Id::Sakura;
+            if (ss >> on) floatPanelsEnabled = on;
+            if (ss >> theme) floatPanelsTheme = (int)FloatTheme::Clamp(theme);   // optional values
+            if (ss >> logo) floatPanelsLogo = logo;
+        }
+        else if (key == L"FPSREAL")
+        {
+            bool on = false;
+            if (ss >> on) fpsReal = on;
         }
         else if (key == L"FRAMEGEN")
         {
@@ -2432,6 +2876,8 @@ void LoadConfig()
                 liteNoSkyFull = sky; liteCullBehind = behind; liteBlockEntityLimit = blocks; liteVerticalLimit = vertical;
                 liteBlockEntityDistance = std::clamp(blockDistance / 8 * 8, 8, 128);
                 liteVerticalRows = std::clamp(rows, 1, (int)MyClientFeatures::VerticalRowsMax);
+                bool walls = false, wallPlayers = false;   // added 2026-12-20: older files leave them off
+                if (ss >> walls >> wallPlayers) { liteCullWalls = walls; liteCullWallPlayers = wallPlayers; }
             }
         }
         else if (key == L"LITE4")
@@ -2491,6 +2937,18 @@ void LoadConfig()
                         break;
                     hitboxColorIndex[k] = std::clamp(index, 0, kHudInkCount + 1);
                     hitboxHsv[k] = {std::clamp(hsv.h, 0, 359), std::clamp(hsv.s, 0, 100), std::clamp(hsv.v, 0, 100)};
+                }
+                int speed = 0;   // optional: absent in configs from before the rainbow and the two lines
+                if (ss >> speed)
+                    hitboxSpeed = std::clamp(speed, MyClientHitboxLook::kSlowest, MyClientHitboxLook::kFastest);
+                for (HitboxLine& line : hitboxLines)
+                {
+                    HitboxLine read = line;
+                    if (!(ss >> read.on >> read.index >> read.hsv.h >> read.hsv.s >> read.hsv.v))
+                        break;
+                    line.on = read.on;
+                    line.index = std::clamp(read.index, 0, kHudInkCount + 1);
+                    line.hsv = {std::clamp(read.hsv.h, 0, 359), std::clamp(read.hsv.s, 0, 100), std::clamp(read.hsv.v, 0, 100)};
                 }
             }
         }
@@ -2568,7 +3026,12 @@ void LoadConfig()
         }
         else if (key == L"GLASS_DARK")
         {
-            ss >> glassDark;
+            bool ignored = true;
+            ss >> ignored;   // light glass was removed: always navy
+        }
+        else if (key == L"SHOW_IN_RECORDINGS")
+        {
+            ss >> showInRecordings;
         }
         else if (key == L"HUD_COLORS")
         {
@@ -2610,12 +3073,20 @@ void LoadConfig()
             glassShadow = std::clamp(glassShadow, 0, 100);
             glassOpacity = std::clamp(glassOpacity, 20, 100);
         }
+        else if (key == L"MENU_TEXT")
+        {
+            GlassHsv read = glassTextHsv;
+            ss >> glassTextIndex;
+            if (ss >> read.h >> read.s >> read.v)
+                glassTextHsv = {std::clamp(read.h, 0, 359), std::clamp(read.s, 0, 100), std::clamp(read.v, 0, 100)};
+            glassTextIndex = std::clamp(glassTextIndex, 0, kGlassTextCount);
+        }
         else if (key == L"PINNED")
         {
             pinnedFeatures.clear();
             int value = 0;
             while (ss >> value)
-                if (value > (int)DetailFeature::None && value <= (int)DetailFeature::Combo &&
+                if (value > (int)DetailFeature::None && value <= kLastDetailFeature &&
                     std::find(pinnedFeatures.begin(), pinnedFeatures.end(), (DetailFeature)value) == pinnedFeatures.end())
                     pinnedFeatures.push_back((DetailFeature)value);
         }
@@ -2628,6 +3099,20 @@ void LoadConfig()
             themeIndex = 0;   // old configs stored a theme number; the colour scheme is fixed now
         }
     }
+}
+
+void LoadConfig()
+{
+    ConfigSaver().Flush();
+    std::ifstream raw(std::filesystem::path{ConfigPath()}, std::ios::binary);
+    if (!raw.is_open())
+        return;
+    // UTF-8 (2026-11-20 on) or the older one-byte-per-character file.
+    std::wistringstream file(ConfigText::DecodeFile(std::string(std::istreambuf_iterator<char>(raw), {})));
+
+    capeVisibility.store(CapeVisibility::Default); // old configs have no CAPEVIS line
+    partyPlayers.clear();
+    ReadConfig(file);
 }
 
 
@@ -2701,6 +3186,9 @@ void ResetHudLayout()
     };
     javaChatHud = {12, -1, 1.0f};
     minimapHud = {-1,20,1.0f};
+    potionEffectsHud = {1660, 300, 1.0f};
+    paperDollHud = {40, 40, 1.0f};
+    inventoryHudPlace = {12, -1, 1.0f};
 
     blockDetailsHud = {
         810,
@@ -2784,7 +3272,9 @@ void UpdateOverlayClickThrough()
 {
     if (!overlayWindow) return;
     const LONG_PTR style = GetWindowLongPtrW(overlayWindow, GWL_EXSTYLE);
-    const bool through = !menuOpen && !replayBarMode && !WorldMapOpen();
+    // Lowered behind another app: a click on what still shows goes to the game, which brings it to the front;
+    // with the menu put away there, the overlay takes it and brings the menu back (MenuPark.h).
+    const bool through = MenuPark::OverlayClickThrough(overlayLowered, menuOpen, menuParked, replayBarMode, WorldMapOpen());
     if (((style & WS_EX_TRANSPARENT) != 0) == through) return;
     SetWindowLongPtrW(overlayWindow, GWL_EXSTYLE, through ? (style | WS_EX_TRANSPARENT) : (style & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT)));
 }
@@ -2859,8 +3349,23 @@ void CleanClicks(
 }
 
 
+// CPS Limiter: the game's own mouse input drops the presses over the limit (ClickLimit in the DLL: the game reads the mouse
+// past every Windows hook). The CPS counter leaves out the same presses.
+bool CpsLimiting()
+{
+    return cpsLimiterEnabled && MinecraftDataProvider::IsInWorld() && !MinecraftDataProvider::IsGameMenuOpen() &&
+           (MinecraftDataProvider::ToolsReady() & MyClientTools::ClicksLimited);
+}
+bool CountsAsClick(ClientTimer::ClickWindow& window, int limit)
+{
+    return !CpsLimiting() || limit <= 0 || window.Allow(GetTickCount64(), limit);
+}
+
+
 void AddLeftClick()
 {
+    static ClientTimer::ClickWindow window;
+    if (!CountsAsClick(window, cpsLimitLeft)) return;
     leftClicks.push_back(
         std::chrono::steady_clock::now()
     );
@@ -2869,6 +3374,8 @@ void AddLeftClick()
 
 void AddRightClick()
 {
+    static ClientTimer::ClickWindow window;
+    if (!CountsAsClick(window, cpsLimitRight)) return;
     rightClicks.push_back(
         std::chrono::steady_clock::now()
     );
@@ -3450,6 +3957,14 @@ void DrawLineSmooth(HDC hdc, float x0, float y0, float x1, float y1, float thick
     for (int y = top; y < bottom; y++)
         for (int x = left; x < right; x++)
         {
+            // Well inside or outside the stroke (a pixel's samples are at most 0.54 from its middle): no need to sample.
+            {
+                const float mx = x + 0.5f, my = y + 0.5f;
+                const float t = std::clamp(len2 > 0 ? ((mx - x0) * dx + (my - y0) * dy) / len2 : 0.0f, 0.0f, 1.0f);
+                const float ex = mx - (x0 + t * dx), ey = my - (y0 + t * dy), d2 = ex * ex + ey * ey;
+                if (d2 > (r + 0.75f) * (r + 0.75f)) continue;
+                if (r > 0.75f && d2 < (r - 0.75f) * (r - 0.75f)) { BlendPixel(px, width, height, x, y, color, 255); continue; }
+            }
             int inside = 0;
             for (int sy = 0; sy < kSub; sy++)
                 for (int sx = 0; sx < kSub; sx++)
@@ -3467,7 +3982,7 @@ void DrawLineSmooth(HDC hdc, float x0, float y0, float x1, float y1, float thick
 // Rounded box with smooth (anti-aliased) corners. The straight parts are plain GDI fills; each corner
 // pixel is blended by how much of it lies inside the arc. Over the transparent key colour (magenta)
 // there is nothing to blend with, so those pixels are either filled (half covered or more) or left.
-void GlassBox(HDC hdc, const RECT& r, int radius, COLORREF color, uint8_t alpha, uint8_t corners = OverlayAlpha::AllRound);   // with the glass pages
+void GlassBox(HDC hdc, const RECT& r, int radius, COLORREF color, uint8_t alpha, uint8_t corners = OverlayAlpha::AllRound, const RECT* hole = nullptr);   // with the glass pages
 
 void DrawRoundBox(
     HDC hdc,
@@ -3687,14 +4202,26 @@ void DrawTrashButton(HDC hdc, const RECT& r, bool armed)
 
 // A rounded box drawn hard-edged in `rgb` at device rect `r` (a pixel takes the colour when at least half
 // of it is inside), for OverlayAlpha to find by colour and smooth (see OverlayAlpha::Glass).
-void HardRoundBox(HDC hdc, uint32_t* px, int width, int height, const OverlayAlpha::Glass& glass, COLORREF color)
+void HardRoundBox(HDC hdc, uint32_t* px, int width, int height, const OverlayAlpha::Glass& glass, COLORREF color, const RECT* hole = nullptr)
 {
     HBRUSH brush = CreateSolidBrush(color);
     const int radius = glass.radius;
-    const RECT middle{glass.left + radius, glass.top, glass.right - radius, glass.bottom};
-    const RECT sides{glass.left, glass.top + radius, glass.right, glass.bottom - radius};
-    FillRect(hdc, &middle, brush);
-    FillRect(hdc, &sides, brush);
+    // Three boxes that do not overlap (it was two that did); what `hole` covers is left out.
+    const RECT boxes[3] = {{glass.left + radius, glass.top, glass.right - radius, glass.top + radius},
+                           {glass.left, glass.top + radius, glass.right, glass.bottom - radius},
+                           {glass.left + radius, glass.bottom - radius, glass.right - radius, glass.bottom}};
+    for (const RECT& box : boxes)
+    {
+        if (box.right <= box.left || box.bottom <= box.top) continue;
+        if (!hole) { FillRect(hdc, &box, brush); continue; }
+        OverlayAlpha::Translucent parts[4];
+        const int n = OverlayAlpha::AroundHole({(int)box.left, (int)box.top, (int)box.right, (int)box.bottom, 0, 0}, hole->left, hole->top, hole->right, hole->bottom, parts);
+        for (int k = 0; k < n; k++)
+        {
+            const RECT part{parts[k].left, parts[k].top, parts[k].right, parts[k].bottom};
+            FillRect(hdc, &part, brush);
+        }
+    }
     DeleteObject(brush);
     GdiFlush();
     for (int corner = 0; corner < 4 && radius > 0; corner++)
@@ -3715,9 +4242,43 @@ constexpr uint8_t kHudBoxAlpha = 150;
 constexpr COLORREF kHudClear = RGB(3,1,2);
 int HudRadius(float s) { return std::max(3, (int)std::lround(9 * s)); }
 
+// A module page's preview has a ground of its own (its sky and grass, or whatever is there): while a HUD draws on it, its
+// see-through boxes are mixed with that ground. As see-through glass they would show the real game through the menu.
+struct PreviewGround
+{
+    bool on = false;
+    RECT box{};                     // device pixels
+    std::vector<uint32_t> pixels;   // the box before the HUD was drawn
+    uint32_t At(int x, int y) const { return pixels[(size_t)(y - box.top) * (box.right - box.left) + (x - box.left)]; }
+} previewGround;
+
+void PreviewBox(uint32_t* px, int width, int height, const OverlayAlpha::Glass& glass, COLORREF color)
+{
+    const RECT& in = previewGround.box;
+    for (int y = std::max<int>(glass.top, in.top); y < std::min<int>(glass.bottom, in.bottom); y++)
+        for (int x = std::max<int>(glass.left, in.left); x < std::min<int>(glass.right, in.right); x++)
+        {
+            const uint32_t cover = OverlayAlpha::GlassCoverage(glass, x, y), ground = previewGround.At(x, y);
+            if (glass.alpha == 0) BlendPixel(px, width, height, x, y, RGB((ground >> 16) & 0xFF, (ground >> 8) & 0xFF, ground & 0xFF), cover);
+            else BlendPixel(px, width, height, x, y, color, cover * glass.alpha / 255);
+        }
+}
+
 void HudSmoothBox(HDC hdc, int x, int y, int w, int h, int radius, COLORREF color, uint8_t alpha)
 {
     if (w <= 0 || h <= 0) return;
+    if (previewGround.on)
+    {
+        int width = 0, height = 0;
+        if (uint32_t* px = DibPixels(hdc, width, height))
+        {
+            POINT o{x, y};
+            LPtoDP(hdc, &o, 1);
+            GdiFlush();
+            PreviewBox(px, width, height, {o.x, o.y, o.x + w, o.y + h, std::clamp(radius, 0, std::min(w, h) / 2), 0, alpha}, color);
+            return;
+        }
+    }
     if (overlayAlphaError)   // the colour key only: solid boxes, nothing for the clear ones
     {
         if (alpha > 0) DrawRoundBox(hdc, x, y, w - 1, h - 1, radius, color);
@@ -3768,13 +4329,16 @@ void DrawHudBox(HDC hdc, HudElementId id, int x, int y, int w, int h, int radius
     else HudSmoothBox(hdc, x, y, w, h, 0, kHudClear, 0);
 }
 
+// The text's soft edges are made see-through only over see-through glass.
+bool HudInk(HudElementId id) { return HudSeeThrough(id) && !previewGround.on; }
+
 // HUD text: with a 1 px shadow when there is no box behind it (straight over the game); on a translucent
 // box its anti-aliased edge is made see-through too (OverlayAlpha::SoftenInk).
 void DrawHudText(HDC hdc, HudElementId id, int x, int y, const std::wstring& text, COLORREF color, int size)
 {
     if (!HudBoxOn(id)) DrawTextSimple(hdc, x + 1, y + 1, text, RGB(25,25,25), size);
     const bool was = inkTracking;
-    inkTracking = was || HudSeeThrough(id);
+    inkTracking = was || HudInk(id);
     DrawTextSimple(hdc, x, y, text, color, size);
     inkTracking = was;
 }
@@ -3782,7 +4346,7 @@ void DrawHudTextCentered(HDC hdc, HudElementId id, int x, int y, int w, int h, c
 {
     if (!HudBoxOn(id)) DrawTextCentered(hdc, x + 1, y + 1, w, h, text, RGB(25,25,25), size);
     const bool was = inkTracking;
-    inkTracking = was || HudSeeThrough(id);
+    inkTracking = was || HudInk(id);
     DrawTextCentered(hdc, x, y, w, h, text, color, size);
     inkTracking = was;
 }
@@ -3911,75 +4475,52 @@ void DrawCombo(HDC hdc)
     if (hudEditMode && selectedHud == HudElementId::Combo) DrawOutline(hdc, x, y, w, h, RGB(80,180,255));
 }
 
+// CPS Counter (2026-12-07 author's picture): one line "[CPS: 1 - 0]", white with a dark shadow and no box. The text is
+// not smoothed: smoothed edges mix with the overlay's colour key (magenta) and look pink.
+std::wstring CpsText()
+{
+    const std::wstring counts = std::to_wstring(GetLeftCPS()) + L" - " + std::to_wstring(GetRightCPS());
+    return cpsLabel ? L"[CPS: " + counts + L"]" : L"[" + counts + L"]";
+}
+int CpsTextSize() { return std::max(10, (int)(20 * cpsHud.scale)); }
+HFONT CpsFont(int size)
+{
+    static std::map<int, HFONT> fonts;
+    HFONT& f = fonts[size];
+    if (!f) f = CreateFontW(size, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    return f;
+}
+int CpsPad() { return HudBoxOn(HudElementId::CPS) ? std::max(4, (int)(8 * cpsHud.scale)) : 0; }
+// The drawn size (window pixels), for the hit test and the edit outline.
+SIZE CpsHudSize(HDC dc)
+{
+    const int size = CpsTextSize(), shadow = std::max(1, size / 10), pad = CpsPad();
+    HFONT old = (HFONT)SelectObject(dc, CpsFont(size));
+    SIZE t{};
+    const std::wstring text = CpsText();
+    GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &t);
+    SelectObject(dc, old);
+    return {t.cx + shadow + pad * 2, t.cy + shadow + pad * 2};
+}
 void DrawCPS(HDC hdc)
 {
     if (!cpsEnabled)
         return;
-
-    float s =
-        cpsHud.scale;
-
-    int x =
-        cpsHud.x;
-
-    int y =
-        cpsHud.y;
-
-    int w =
-        std::max(
-            60,
-            (int)(165 * s)
-        );
-
-    int h =
-        std::max(
-            30,
-            (int)(65 * s)
-        );
-
-    DrawHudBox(hdc, HudElementId::CPS, x, y, w, h, HudRadius(s), RGB(20,20,20));
-
-    DrawHudText(hdc, HudElementId::CPS,
-        x + (int)(12 * s),
-        y + (int)(7 * s),
-        L"LMB: " +
-            std::to_wstring(
-                GetLeftCPS()
-            ),
-        HudColor(HudElementId::CPS, HudText, RGB(255,255,255)),
-        std::max(
-            10,
-            (int)(17 * s)
-        )
-    );
-
-    DrawHudText(hdc, HudElementId::CPS,
-        x + (int)(12 * s),
-        y + (int)(34 * s),
-        L"RMB: " +
-            std::to_wstring(
-                GetRightCPS()
-            ),
-        HudColor(HudElementId::CPS, HudText, RGB(255,255,255)),
-        std::max(
-            10,
-            (int)(17 * s)
-        )
-    );
-
-    if (hudEditMode &&
-        selectedHud ==
-            HudElementId::CPS)
-    {
-        DrawOutline(
-            hdc,
-            x,
-            y,
-            w,
-            h,
-            RGB(80,180,255)
-        );
-    }
+    const int x = cpsHud.x, y = cpsHud.y, size = CpsTextSize(), shadow = std::max(1, size / 10), pad = CpsPad();
+    const SIZE box = CpsHudSize(hdc);
+    if (HudBoxOn(HudElementId::CPS))
+        DrawHudBox(hdc, HudElementId::CPS, x, y, box.cx, box.cy, HudRadius(cpsHud.scale), RGB(20,20,20));
+    const std::wstring text = CpsText();
+    HFONT old = (HFONT)SelectObject(hdc, CpsFont(size));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(40,40,40));
+    TextOutW(hdc, x + pad + shadow, y + pad + shadow, text.c_str(), (int)text.size());
+    SetTextColor(hdc, HudColor(HudElementId::CPS, HudText, RGB(255,255,255)));
+    TextOutW(hdc, x + pad, y + pad, text.c_str(), (int)text.size());
+    SelectObject(hdc, old);
+    if (hudEditMode && selectedHud == HudElementId::CPS)
+        DrawOutline(hdc, x, y, box.cx, box.cy, RGB(80,180,255));
 }
 
 
@@ -3996,7 +4537,22 @@ std::wstring ArmorText(unsigned slot)
 
 // Game icons for the HUD (Armor HUD, Resource Counter): one cache, looked up in the player's active
 // resource packs (same list the Textures page shows) before the game's own textures.
-ItemIcons::Cache& HudIcons() { static ItemIcons::Cache icons; return icons; }
+template<class Cache>
+void RefreshGameTextureCache(Cache& cache, uint64_t& revision)
+{
+    const auto current = MinecraftDataProvider::GameTextureRevision();
+    if (revision == current) return;
+    cache.Clear();
+    revision = current;
+}
+
+ItemIcons::Cache& HudIcons()
+{
+    static ItemIcons::Cache icons;
+    static uint64_t revision = 0;
+    RefreshGameTextureCache(icons, revision);
+    return icons;
+}
 
 // The client's logo mark at `size` x `size`, decoded from the full-size PNG resource (RCDATA 3 in
 // myclient.rc) with a high-quality filter: the .ico only has fixed sizes, and stretching those looks rough.
@@ -4022,19 +4578,42 @@ bool DrawLogo(HDC hdc, int x, int y, int size)
 const std::vector<std::filesystem::path>& ActiveTexturePacks()
 {
     if (!texScanned) RefreshTextures();
-    static std::vector<std::string> builtFor;
+    static std::vector<std::string> builtFor;   // each entry's text: its subpack counts too
     static size_t builtForPacks = 0;
     static std::vector<std::filesystem::path> packs;
-    if (builtFor != texState.active || builtForPacks != texState.packs.size())
+    const auto& stack = texState.stack;
+    if (builtForPacks != texState.packs.size() ||
+        !std::equal(stack.begin(), stack.end(), builtFor.begin(), builtFor.end(), [](const TexturePacks::Entry& e, const std::string& text) { return e.json == text; }))
     {
-        builtFor = texState.active;
+        builtFor.clear();
+        for (const auto& entry : stack) builtFor.push_back(entry.json);
         builtForPacks = texState.packs.size();
-        packs.clear();
-        for (const auto& id : texState.active)
-            for (const auto& pack : texState.packs)
-                if (pack.uuid == id) { packs.push_back(pack.folder); break; }
+        packs = TexturePacks::PictureFolders(texState);
     }
     return packs;
+}
+
+SlotIcons::Cache& HudSlotIcons()
+{
+    static SlotIcons::Cache icons;
+    static uint64_t revision = 0;
+    RefreshGameTextureCache(icons, revision);
+    return icons;
+}
+// An item's picture as the game's inventory has it, the player's texture packs first (their own picture lists too).
+const ItemIcons::Icon* HudItemPicture(const std::string& item, int size)
+{
+    const std::wstring gameDir = MinecraftDataProvider::GameTextureDirectory();
+    const auto& packs = ActiveTexturePacks();
+    if (!SlotIcons::DrawnFlat(item))
+        if (const auto* found = HudSlotIcons().Get(gameDir, packs, item, size)) return found;
+    return HudIcons().Get(gameDir, packs, item);
+}
+// The same without waiting for files: one not read yet is made on another thread and `pending` is set (Shulker Preview).
+// `first`: needed on screen now.
+const ItemIcons::Icon* HudItemPictureLater(const std::string& item, int size, bool first, bool& pending)
+{
+    return HudSlotIcons().Later(MinecraftDataProvider::GameTextureDirectory(), ActiveTexturePacks(), item, size, first, pending);
 }
 
 // Armor HUD size before scaling, for drawing and for the HUD editor's hit test.
@@ -4111,9 +4690,7 @@ void DrawArmor(HDC hdc)
     const int gap = std::max(2, (int)(kArmorGap * s));
     const int textSize = std::max(9, (int)(13 * s));
 
-    auto& icons = HudIcons();
     const std::wstring gameDir = MinecraftDataProvider::GameTextureDirectory();
-    const auto& activePacks = ActiveTexturePacks();
 
     {
         int w = 0, h = 0;
@@ -4132,8 +4709,8 @@ void DrawArmor(HDC hdc)
         std::string item = MinecraftDataProvider::GetArmorItem(slot);
         if (item.empty()) item = emptySlots[slot];
         // No word ("HEAD", ...) when the picture is missing (r57-test12 request): the slot just stays empty.
-        const ItemIcons::Icon* found = icons.Get(gameDir, activePacks, item);
-        HudIconDiag(gameDir, item, found != nullptr);
+        const ItemIcons::Icon* found = HudItemPicture(item, icon);
+        HudIconDiag(gameDir, item, found);
         if (found)
             ItemIcons::Draw(hdc, *found, ix, iy, icon);
         (void)labels;
@@ -4144,9 +4721,18 @@ void DrawArmor(HDC hdc)
             DrawLowDurabilityMark(hdc, ix, iy, icon);
         if (armorHorizontal)
         {
+            // One digit per cell of the font's own digit width, so every number spaces like "555" (author
+            // 2026-12-15: "40" and "48" touched while the next digit stood apart).
             const std::wstring text = std::to_wstring(armor.remaining);
-            const int tx = ix + (icon - TextWidth(hdc, text, textSize)) / 2;
-            DrawShadowText(hdc, tx, iy + icon, text, HudColor(HudElementId::Armor, HudText, ArmorColor(armor)), textSize);
+            const int cell = std::max(1, TextWidth(hdc, L"0", textSize));
+            int tx = ix + (icon - cell * (int)text.size()) / 2;
+            for (const wchar_t digit : text)
+            {
+                const std::wstring one(1, digit);
+                DrawShadowText(hdc, tx + (cell - TextWidth(hdc, one, textSize)) / 2, iy + icon, one,
+                               HudColor(HudElementId::Armor, HudText, ArmorColor(armor)), textSize);
+                tx += cell;
+            }
         }
         else
         {
@@ -4243,7 +4829,7 @@ bool OverlayAlphaWanted()
     if (!hudEditMode && !MinecraftDataProvider::IsInWorld())
         return false;   // no HUD outside a world
     return comboEnabled || keystrokesEnabled || cpsEnabled || fpsEnabled || pingEnabled || armorHudEnabled || arrowCounterEnabled ||
-           resourceCounterEnabled || featureListEnabled || (tabListEnabled && tabListShown) || (hiveStatsEnabled && hiveEnabled) || dayTimerEnabled || blockDetailsEnabled || coordinatesEnabled || timerEnabled || packDisplayEnabled || javaChatEnabled ||
+           resourceCounterEnabled || featureListEnabled || (tabListEnabled && tabListShown) || HiveStatsShown() || dayTimerEnabled || blockDetailsEnabled || coordinatesEnabled || potionEffectsEnabled || inventoryHudEnabled || timerEnabled || packDisplayEnabled || javaChatEnabled ||
            (debugMenuEnabled && debugScreenShown) || healthWarningEnabled || GetTickCount64() < healthWarningPreviewUntil;
 }
 
@@ -4284,14 +4870,13 @@ void DrawResources(HDC hdc)
     const int icon = std::max(8, (int)(kResourceIcon * s));
     const int gap = std::max(1, (int)(kResourceGap * s));
     const int textSize = std::max(9, (int)(15 * s));
-    auto& icons = HudIcons();
     const std::wstring gameDir = MinecraftDataProvider::GameTextureDirectory();
-    const auto& activePacks = ActiveTexturePacks();
 
     for (int i = 0; i < 4; i++)
     {
         const int rowY = y + i * (icon + gap);
-        const ItemIcons::Icon* found = icons.Get(gameDir, activePacks, rows[i].item);
+        const ItemIcons::Icon* found = HudItemPicture(rows[i].item, icon);
+        HudIconDiag(gameDir, rows[i].item, found);
         int textX = found ? x + icon + (int)(8 * s) : x;
         const std::wstring label = std::wstring(rows[i].name) + L"  " +
             (known ? std::to_wstring(rows[i].value) : std::wstring(L"---"));
@@ -4362,8 +4947,8 @@ uint32_t ShulkerColor(const std::string& box)
 // `rgb` mixed into a vanilla GUI grey: amount 0 = grey, 1 = the dye colour.
 COLORREF ShulkerMix(uint32_t rgb, int grey, float amount)
 {
-    const auto mix = [&](int shift) { return (int)(grey + (((rgb >> shift) & 0xFF) - grey) * amount + 0.5f); };
-    return RGB(mix(16), mix(8), mix(0));
+    const uint32_t mixed = MyClientShulker::MixRgb(rgb, grey, amount);
+    return RGB((mixed >> 16) & 0xFF, (mixed >> 8) & 0xFF, mixed & 0xFF);
 }
 
 std::string WideToUtf8(const std::wstring& text);
@@ -4486,9 +5071,11 @@ void DrawItemCounterBox(HDC hdc, const MyClientItemCount::Shared& data, POINT cu
 
     text(x + pad, y + pad, title, RGB(255,255,255));
 
+    const std::wstring gameDir = MinecraftDataProvider::GameTextureDirectory();
     auto& icons = HudIcons();
     static SlotIcons::Cache slotIcons;
-    const std::wstring gameDir = MinecraftDataProvider::GameTextureDirectory();
+    static uint64_t revision = 0;
+    RefreshGameTextureCache(slotIcons, revision);
     const auto& activePacks = ActiveTexturePacks();
     int cx = x + pad;
     const int ly = y + pad + lineH;
@@ -4511,19 +5098,92 @@ void DrawItemCounterBox(HDC hdc, const MyClientItemCount::Shared& data, POINT cu
     }
 }
 
-void DrawShulkerHover(HDC hdc, int width, int height)
+// Shulker Preview's popup, 176 x 79 GUI pixels of p pixels each, with its top-left at (x, y).
+const ItemIcons::Image& JavaChatFont();
+int DrawJavaChatLine(HDC dc, std::wstring_view line, int x, int y, int right, int height, float scale, uint8_t alpha, bool draw = true, COLORREF base = RGB(255,255,255));
+
+// Width of a line in the game's pixel font (textures/font/default8.png) at `scale`, from the first lit pixel to the last.
+int PixelFontWidth(std::wstring_view line, float scale)
 {
-    if (!shulkerEnabled || menuOpen || hudEditMode || !overlayWindow)
-        return;
+    const auto& atlas = JavaChatFont();
+    const int cell = atlas.w / 16;
+    if (!cell) return 0;
+    int width = 0;
+    for (const wchar_t ch : line) {
+        if (ch < 33 || ch >= 127) { width += std::max(1, int(4 * scale)); continue; }
+        const int gx = (ch % 16) * cell, gy = (ch / 16) * cell;
+        int glyphWidth = 0;
+        for (int sy = 0; sy < 8; ++sy)
+            for (int sx = glyphWidth; sx < 8; ++sx)
+                if (atlas.bgra[size_t(gy + sy * cell / 8) * atlas.w + gx + sx * cell / 8] >> 24) glyphWidth = sx + 1;
+        width += std::max(1, int((glyphWidth + 1) * scale));
+    }
+    return std::max(0, width - std::max(1, int(scale)));
+}
 
-    MyClientShulker::HoverBox box{};
-    if (!MinecraftDataProvider::GetShulkerHover(box))
+// One stack in its slot as the game draws it, 16 x 16 game pixels at (x, y), `unit` screen pixels each: the item's picture
+// (enchanted: the moving purple glint, one sweep every 3 seconds) or the first letters of its id, and the count.
+// `pending`: do not wait for a picture that is not read yet; the slot stays empty and it is set.
+void DrawStack(HDC hdc, const char* name, int count, bool glint, int x, int y, float unit, COLORREF letters, COLORREF ink,
+               bool* pending = nullptr)
+{
+    const auto px = [unit](int n) { return (int)std::lround(n * unit); };
+    const auto text = [hdc](int tx, int ty, const std::wstring& str, COLORREF color, int size)
+    {
+        HFONT old = (HFONT)SelectObject(hdc, UiFont(size));
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, color);
+        TextOutW(hdc, tx, ty, str.c_str(), (int)str.size());
+        SelectObject(hdc, old);
+    };
+    const int size = px(16);
+    bool later = false;
+    const ItemIcons::Icon* picture = pending ? HudItemPictureLater(name, size, true, later) : HudItemPicture(name, size);
+    static size_t scanned = 0;
+    WriteIconScan(HudSlotIcons(), L"Shulker Preview, Inventory HUD", scanned);
+    if (later)
+    {
+        *pending = true;
         return;
-
-    POINT cursor{};
-    if (!GetCursorPos(&cursor) || !ScreenToClient(overlayWindow, &cursor))
+    }
+    if (picture && glint)
+        ItemIcons::DrawGlinted(hdc, *picture, x, y, size, (float)(GetTickCount64() % 3000) / 3000.0f);
+    else if (picture)
+        ItemIcons::Draw(hdc, *picture, x, y, size);
+    else
+    {
+        // No picture in the game's files: the first letters of the id.
+        std::wstring shortName;
+        for (const char* c = name; *c && shortName.size() < 3; ++c)
+            if (*c != '_') shortName += (wchar_t)std::toupper((unsigned char)*c);
+        text(x + px(1), y + px(4), shortName, letters, std::max(7, px(7)));
+    }
+    if (count <= 1) return;
+    // The game's stack count: with a dark shadow, in the slot's bottom-right corner, in the game's font for its language
+    // (user, 2026-12-12): its pixel font, or its smooth one in Japanese, Korean and Chinese.
+    const std::wstring number = std::to_wstring(count);
+    if (MyClientGameLanguage::PixelDigits(MinecraftDataProvider::GameLanguageCurrent()) && JavaChatFont().w)
+    {
+        // The digits end on the item's last column and row, their shadow on the slot's edge (measured on the game's own screen,
+        // 2026-12-23: one pixel further right and down they were cut off by the next slot).
+        const int tx = x + size - PixelFontWidth(number, unit);
+        DrawJavaChatLine(hdc, number, tx, y + size - px(7), tx + size * 2, px(9), unit, 255, true, ink);
         return;
+    }
+    const int font = std::max(8, px(8));
+    HFONT old = (HFONT)SelectObject(hdc, UiFont(font));
+    SIZE extent{};
+    GetTextExtentPoint32W(hdc, number.c_str(), (int)number.size(), &extent);
+    SelectObject(hdc, old);
+    const int tx = x + size + px(1) - (int)extent.cx, ty = y + size + px(2) - font;
+    text(tx + px(1), ty + px(1), number, RGB(63,63,63), font);
+    text(tx, ty, number, ink, font);
+}
 
+// True when pictures are still being read (their slots are empty until then).
+bool PaintShulkerPopup(HDC hdc, int x, int y, int p, const MyClientShulker::HoverBox& box)
+{
+    bool pending = false;
     // "light_blue_shulker_box" -> "Light Blue Shulker Box"
     std::wstring title;
     bool wordStart = true;
@@ -4535,19 +5195,6 @@ void DrawShulkerHover(HDC hdc, int width, int height)
         title += ch;
     }
     if (title == L"Undyed Shulker Box") title = L"Shulker Box";
-
-    // One GUI pixel of the game's container screen; the layout below is in those pixels (chest/shulker screen).
-    const int p = std::max(1, (int)std::lround(2 * shulkerHud.scale));
-    const int w = 176 * p;
-    const int h = 79 * p;
-
-    // Below-right of the cursor; flipped to the other side when it would leave the window.
-    int x = cursor.x + 18;
-    int y = cursor.y + 18;
-    if (x + w > width) x = cursor.x - 18 - w;
-    if (y + h > height) y = cursor.y - 18 - h;
-    x = std::max(0, std::min(x, width - w));
-    y = std::max(0, std::min(y, height - h));
 
     const auto fill = [&](int gx, int gy, int gw, int gh, COLORREF color)
     {
@@ -4564,15 +5211,6 @@ void DrawShulkerHover(HDC hdc, int width, int height)
         TextOutW(hdc, px, py, str.c_str(), (int)str.size());
         SelectObject(hdc, old);
     };
-    const auto textWidth = [&](const std::wstring& str, int size)
-    {
-        HFONT old = (HFONT)SelectObject(hdc, UiFont(size));
-        SIZE extent{};
-        GetTextExtentPoint32W(hdc, str.c_str(), (int)str.size(), &extent);
-        SelectObject(hdc, old);
-        return (int)extent.cx;
-    };
-
     // Panel: the game's bevelled window (black rim with cut corners, light top-left, dark bottom-right),
     // tinted with the box's colour.
     const uint32_t dye = ShulkerColor(box.name);
@@ -4598,12 +5236,6 @@ void DrawShulkerHover(HDC hdc, int width, int height)
 
     text(x + 8 * p, y + 5 * p, title, RGB(64,64,64), 9 * p);
 
-    auto& icons = HudIcons();
-    static SlotIcons::Cache slotIcons;
-    const std::wstring gameDir = MinecraftDataProvider::GameTextureDirectory();
-    const auto& activePacks = ActiveTexturePacks();
-    const int countSize = std::max(8, 8 * p);
-
     for (uint32_t i = 0; i < MyClientShulker::Slots; i++)
     {
         const int gx = 7 + (int)(i % 9) * 18;
@@ -4615,39 +5247,177 @@ void DrawShulkerHover(HDC hdc, int width, int height)
         fill(gx + 17, gy + 1, 1, 17, RGB(255,255,255));
         fill(gx + 17, gy, 1, 1, RGB(139,139,139));
         fill(gx, gy + 17, 1, 1, RGB(139,139,139));
-
+    }
+    for (uint32_t i = 0; i < MyClientShulker::Slots; i++)   // over all slots, like the game's own layers
+    {
+        const int gx = 7 + (int)(i % 9) * 18;
+        const int gy = 17 + (int)(i / 9) * 18;
         const auto& slot = box.slots[i];
         if (!slot.count)
             continue;
         char name[sizeof(slot.name) + 1] = {};
         std::memcpy(name, slot.name, sizeof(slot.name));
-        const int ix = x + (gx + 1) * p, iy = y + (gy + 1) * p, size = 16 * p;
-        const ItemIcons::Icon* found = slotIcons.Get(gameDir, activePacks, name, size);
-        static size_t scanned = 0;
-        WriteIconScan(slotIcons, L"Shulker Preview", scanned);
-        if (found)
-            ItemIcons::Draw(hdc, *found, ix, iy, size);
-        else if (const ItemIcons::Icon* armor = icons.Get(gameDir, activePacks, name))
-            ItemIcons::Draw(hdc, *armor, ix, iy, size);
-        else
-        {
-            // No picture in the game's files: the first letters of the id.
-            std::wstring shortName;
-            for (const char* c = name; *c && shortName.size() < 3; ++c)
-                if (*c != '_') shortName += (wchar_t)std::toupper((unsigned char)*c);
-            text(ix + p, iy + 4 * p, shortName, RGB(40,40,40), 7 * p);
-        }
-
-        if (slot.count > 1)
-        {
-            // The game's stack count: white with a dark shadow, in the slot's bottom-right corner.
-            const std::wstring count = std::to_wstring(slot.count);
-            const int tx = ix + size + p - textWidth(count, countSize);
-            const int ty = iy + size + 2 * p - countSize;
-            text(tx + p, ty + p, count, RGB(63,63,63), countSize);
-            text(tx, ty, count, RGB(255,255,255), countSize);
-        }
+        DrawStack(hdc, name, slot.count, MyClientShulker::Glints(box, (int)i), x + (gx + 1) * p, y + (gy + 1) * p, (float)p,
+                  RGB(40,40,40), RGB(255,255,255), &pending);
     }
+    return pending;
+}
+
+
+
+bool InGameDrawingUsable(int width, int height);
+
+// The DLL's cursor picture (CursorSpriteChannel.h) for the current game, nullptr when that DLL does not offer it.
+MyClientCursorSprite::Header* CursorSprite()
+{
+    static MyClientCursorSprite::Channel channel;
+    static DWORD openedFor = 0;
+    static ULONGLONG lastTry = 0;
+    const DWORD pid = MinecraftDataProvider::GamePid();
+    if (!pid) return nullptr;
+    if (!channel.Data() || openedFor != pid)
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (now - lastTry < 2000) return nullptr;
+        lastTry = now;
+        if (!channel.Open(pid, false)) return nullptr;
+        openedFor = pid;
+    }
+    return channel.Data();
+}
+
+// The hovered box and its size, when Shulker Preview should show one now.
+struct ShulkerHoverNow { MyClientShulker::HoverBox box{}; int p = 1, w = 0, h = 0; };
+int shulkerPixel = 0;                 // the last popup's p, 0 = none yet (PrepareShulkerPictures)
+uint64_t shulkerPicturesCame = 0;     // counts the passes that brought pictures made on the other thread
+bool CurrentShulkerHover(ShulkerHoverNow& now)
+{
+    if (!shulkerEnabled || menuOpen || hudEditMode || !overlayWindow) return false;
+    uint32_t gameGuiScale100 = 0;
+    if (!MinecraftDataProvider::GetShulkerHover(now.box, &gameGuiScale100)) return false;
+    // One GUI pixel of the game's container screen; the layout below is in those pixels (chest/shulker screen).
+    // The game's own GUI scale when the DLL sends it, so the slots are as big as the game's.
+    // The game's scale is in physical pixels; this DPI-unaware HUD is stretched by the display scale (125% -> 1.25).
+    double displayScale = 1.0;
+    if (POINT unused{}; !OverlayClientFromPhysical(POINT{0, 0}, unused, &displayScale)) displayScale = 1.0;
+    now.p = MyClientShulker::GuiPixel(gameGuiScale100, shulkerHud.scale, static_cast<float>(displayScale));
+    now.w = 176 * now.p;
+    now.h = 79 * now.p;
+    shulkerPixel = now.p;
+    return true;
+}
+
+// In-game drawing: the popup goes to the DLL as its own picture, which the DLL puts at the cursor on every game
+// frame (2026-12-12 author report: drawn into the HUD picture it trailed the mouse at the HUD's ~60 pictures a
+// second; Odersō's follows smoothly). Drawn again when the box or the size changes, for the moving glint, when a picture it
+// waits for has been read, and every 250 ms (a texture pack switched). False when the DLL cannot show it (the HUD draws it).
+bool UpdateShulkerSprite(const ShulkerHoverNow& hover, int width, int height)
+{
+    MyClientCursorSprite::Header* sprite = CursorSprite();
+    if (!sprite || !InGameDrawingUsable(width, height) || (uint32_t)hover.w > MyClientCursorSprite::MaxWidth ||
+        (uint32_t)hover.h > MyClientCursorSprite::MaxHeight)
+        return false;
+    static uint64_t drawnKey = 0;
+    static int drawnP = 0;
+    static ULONGLONG drawnAt = 0;
+    static bool drawnPending = false;
+    static uint64_t drawnCame = 0;
+    const ULONGLONG now = GetTickCount64();
+    const uint64_t key = MyClientCursorSprite::Key(&hover.box, sizeof(hover.box));
+    if (key == drawnKey && hover.p == drawnP && !(drawnPending && drawnCame != shulkerPicturesCame) && now - drawnAt < (hover.box.glint ? 16u : 250u) && sprite->hudAt != 0)
+    {
+        MyClientCursorSprite::Touch(sprite, now);
+        return true;
+    }
+    const int w = hover.w, h = hover.h;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bitmap = dc ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    const bool ok = dc && bitmap && bits;
+    if (ok)
+    {
+        HGDIOBJ old = SelectObject(dc, bitmap);
+        const RECT all{0, 0, w, h};
+        HBRUSH transparent = CreateSolidBrush(RGB(255,0,255));
+        FillRect(dc, &all, transparent);
+        DeleteObject(transparent);
+        drawnPending = PaintShulkerPopup(dc, 0, 0, hover.p, hover.box);
+        drawnCame = shulkerPicturesCame;
+        GdiFlush();
+        auto* px = static_cast<uint32_t*>(bits);
+        OverlayAlpha::Convert(px, w, h, {});
+        MyClientCursorSprite::Write(sprite, px, (uint32_t)w, (uint32_t)h, (uint32_t)hover.p, key, now);
+        SelectObject(dc, old);
+        drawnKey = key; drawnP = hover.p; drawnAt = now;
+    }
+    if (bitmap) DeleteObject(bitmap);
+    if (dc) DeleteDC(dc);
+    return ok;
+}
+
+// Every pass of the main loop, right after the game's data is read: a newly hovered box gets its picture at once (the
+// DLL wakes the loop for it), not after the next full repaint of the HUD. The repaint below does the rest (hiding it).
+void PrepareShulkerPictures();
+void TickShulkerSprite()
+{
+    if (shulkerEnabled && HudSlotIcons().Collect()) ++shulkerPicturesCame;
+    PrepareShulkerPictures();
+    if (hideAllUi || !overlayWindow) return;
+    ShulkerHoverNow hover;
+    if (!CurrentShulkerHover(hover)) return;
+    RECT client{};
+    if (!GetClientRect(overlayWindow, &client)) return;
+    UpdateShulkerSprite(hover, client.right, client.bottom);
+}
+
+// While you play: the pictures of what is in the shulker boxes you carry are made before one is hovered (2026-12-24 author
+// report: only the first popup came late). The DLL lists up to 12 kinds of item for each of 6 boxes; the rest, and boxes
+// in a chest, are read when hovered, with the packs' lists already there.
+void PrepareShulkerPictures()
+{
+    static ULONGLONG checkedAt = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (!shulkerEnabled || !MinecraftDataProvider::IsInWorld() || now - checkedAt < 250) return;
+    checkedAt = now;
+    JavaChatFont();
+    const int size = 16 * (shulkerPixel ? shulkerPixel : MyClientShulker::GuiPixel(0, shulkerHud.scale));
+    bool pending = false;
+    for (const char* any : {"stone", "apple"}) HudItemPictureLater(any, size, false, pending);
+    MyClientShulker::Shared carried;
+    if (!MinecraftDataProvider::GetShulkers(carried)) return;
+    for (uint32_t b = 0; b < carried.boxCount && b < MyClientShulker::MaxBoxes; ++b)
+        for (uint32_t i = 0; i < carried.boxes[b].typeCount && i < MyClientShulker::MaxTypes; ++i)
+        {
+            const char* name = carried.boxes[b].items[i].name;
+            constexpr size_t room = sizeof(carried.boxes[b].items[i].name);
+            const size_t length = strnlen(name, room);
+            if (length && length + 1 < room) HudItemPictureLater(std::string(name, length), size, false, pending);   // longer names are cut
+        }
+}
+
+void DrawShulkerHover(HDC hdc, int width, int height)
+{
+    ShulkerHoverNow hover;
+    if (!CurrentShulkerHover(hover))
+    {
+        MyClientCursorSprite::Hide(CursorSprite());
+        return;
+    }
+    if (UpdateShulkerSprite(hover, width, height)) return;
+    MyClientCursorSprite::Hide(CursorSprite());
+
+    POINT cursor{};
+    if (!GetCursorPos(&cursor) || !ScreenToClient(overlayWindow, &cursor))
+        return;
+    // Where the game's tooltip goes (it is hidden for a shulker box): right of the cursor, or left when it won't fit.
+    const auto origin = MyClientShulker::PopupOrigin(cursor.x, cursor.y, hover.w, hover.h, hover.p, width, height);
+    PaintShulkerPopup(hdc, origin.x, origin.y, hover.p, hover.box);
 }
 
 
@@ -4919,7 +5689,7 @@ void DrawPrestigeCoin(HDC hdc, int left, int top, float cell, uint32_t prestige)
 
 void DrawHiveStats(HDC hdc)
 {
-    if (!hiveStatsEnabled || !hiveEnabled)
+    if (!HiveStatsShown())
         return;
 
     bool haveData = false, onHive = false;
@@ -5348,20 +6118,26 @@ struct BlockDetailsNames
     std::map<std::string, std::string> addons, lang;
     std::atomic<bool> busy{false};
     ULONGLONG scannedAt = 0;
+    std::wstring scannedRoot; // only accessed by the HUD thread
+    uint64_t scannedRevision = 0;
 };
 BlockDetailsNames& BlockNames()
 {
     static BlockDetailsNames names;
     return names;
 }
-void ScanBlockNames(bool unknownNamespace)
+void ScanBlockNames(const std::wstring& gameDir, bool unknownNamespace)
 {
     BlockDetailsNames& names = BlockNames();
     const ULONGLONG now = GetTickCount64();
-    if (names.busy.load() || (names.scannedAt && !(unknownNamespace && now - names.scannedAt > 60000))) return;
+    if (names.busy.load()) return;
+    const auto revision = MinecraftDataProvider::GameTextureRevision();
+    if (names.scannedRoot == gameDir && names.scannedRevision == revision && names.scannedAt &&
+        !(unknownNamespace && now - names.scannedAt > 60000)) return;
     names.scannedAt = now;
+    names.scannedRoot = gameDir;
+    names.scannedRevision = revision;
     names.busy.store(true);
-    const std::wstring gameDir = MinecraftDataProvider::GameTextureDirectory();
     std::thread([gameDir]()
     {
         const auto roots = SkinLibrary::MojangRoots();
@@ -5409,7 +6185,7 @@ bool CurrentBlockDetails(BlockDetailsInfo& info)
         info.name = Utf8ToWide(BlockDetails::DisplayName(lookKnown ? look.name : "", info.id, names.lang));
         info.source = Utf8ToWide(BlockDetails::SourceName(info.id, names.addons));
     }
-    ScanBlockNames(unknown);
+    ScanBlockNames(MinecraftDataProvider::GameTextureDirectory(), unknown);
     if (lookKnown)
     {
         info.held = look.held;
@@ -5450,7 +6226,9 @@ void DrawBlockDetails(HDC hdc)
     DrawHudBox(hdc, HudElementId::BlockDetails, x, y, w, h, HudRadius(s), RGB(20,20,24));
 
     static SlotIcons::Cache icons;
+    static uint64_t revision = 0;
     const std::wstring gameDir = MinecraftDataProvider::GameTextureDirectory();
+    RefreshGameTextureCache(icons, revision);
     const auto& packs = ActiveTexturePacks();
     const int iconY = y + (h - icon) / 2;
     const ItemIcons::Icon* found = icons.Get(gameDir, packs, BlockDetails::PathOf(info.id), icon);
@@ -5561,7 +6339,9 @@ void DrawArrows(HDC hdc)
     const int y = arrowHud.y;
     const int icon = std::max(8, (int)(kResourceIcon * s));
     const int textSize = std::max(9, (int)(15 * s));
-    const ItemIcons::Icon* found = HudIcons().Get(MinecraftDataProvider::GameTextureDirectory(), ActiveTexturePacks(), "arrow");
+    const auto gameDir = MinecraftDataProvider::GameTextureDirectory();
+    const ItemIcons::Icon* found = HudItemPicture("arrow", icon);
+    HudIconDiag(gameDir, "arrow", found);
     const int textX = found ? x + icon + (int)(8 * s) : x;
     DrawCounterRowBackground(hdc, HudElementId::Arrows, x, y, textX - x + TextWidth(hdc, label, textSize), icon, s,
                                  arrowBackground, arrowTranslucent);
@@ -5574,6 +6354,10 @@ void DrawArrows(HDC hdc)
 }
 
 
+namespace CapeService { bool Owns(uint32_t cape); }
+// "Real FPS" on the FPS page: only for who has the Moderator cape (the Worker says so; worn or not).
+bool RealFpsShown() { return fpsReal && CapeService::Owns(5); }
+
 void DrawFPS(HDC hdc)
 {
     float gameFps = 0;
@@ -5584,13 +6368,13 @@ void DrawFPS(HDC hdc)
     // The HUD position editor still shows it.
     if (!hudEditMode && (menuOpen || MinecraftDataProvider::IsGameMenuOpen()))
         return;
-    // With Frame Generation running: only the frames shown (the game's own count is no longer added in brackets,
-    // user 2026-11-14).
-    float shownFps = 0; uint32_t frameGen = 0;
-    const bool generating = knownFps && MinecraftDataProvider::GetFrameGen(shownFps, frameGen) &&
-                            frameGen == MyClientFeatures::FrameGenRunning && shownFps > 0;
+    // test344 (author 2026-12-24): with FG on, the game's FPS plus what FG could add on this PC; "Real FPS" (moderators
+    // only) shows the real one instead (FpsDisplay.h).
+    float addedFps = 0; uint32_t frameGen = 0;
+    const bool fgKnown = knownFps && MinecraftDataProvider::GetFrameGen(addedFps, frameGen);
     const std::wstring fpsLabel = !knownFps ? L"FPS: ---"
-        : L"FPS: " + std::to_wstring(std::lround(generating ? shownFps : gameFps));
+        : L"FPS: " + std::to_wstring(MyClientFpsDisplay::Shown(gameFps, addedFps, MinecraftDataProvider::FrameGenRealFps(),
+                                                              frameGenEnabled && fgKnown, frameGen, RealFpsShown()));
 
     float s =
         fpsHud.scale;
@@ -5601,10 +6385,12 @@ void DrawFPS(HDC hdc)
     int y =
         fpsHud.y;
 
+    // The same width with Frame Generation on (2026-11-28 author report: it grew wider; the 180 was left from when
+    // the game's own count followed in brackets, removed 2026-11-14). The editor's hit box is 120 too.
     int w =
         std::max(
             70,
-            (int)((generating ? 180 : 120) * s)
+            (int)(120 * s)
         );
 
     int h =
@@ -5732,7 +6518,7 @@ void DrawDebugScreen(HDC hdc, int width, int)
     info.fps = fps;
     info.frameGen = info.fpsKnown && MinecraftDataProvider::GetFrameGen(shown, frameGen) &&
                     frameGen == MyClientFeatures::FrameGenRunning && shown > 0;
-    info.shownFps = shown;
+    info.shownFps = fps + shown;
     // The camera is only sent while nothing covers the world (chat, inventory): keep the last one a while.
     static MinecraftDataProvider::Camera lastCam{};
     static ULONGLONG lastCamAt = 0;
@@ -5776,8 +6562,9 @@ void DrawDebugScreen(HDC hdc, int width, int)
 }
 
 
-constexpr int JavaChatWidth = 420, JavaChatHeight = 200;
-void DrawJavaChat(HDC hdc)
+constexpr int JavaChatWidth = 320, JavaChatHeight = 108;
+std::array<uint8_t, MyClientJavaChat::MaxLines> javaChatLineAlpha{};
+void DrawLegacyJavaChat(HDC hdc)
 {
     MyClientJavaChat::Snapshot snapshot{};
     // The applied JSON profile can remain ON until title reload even after the requested toggle is OFF.
@@ -5786,9 +6573,9 @@ void DrawJavaChat(HDC hdc)
     if (javaChatHud.y < 0) {
         RECT client{};
         const int height = overlayWindow && GetClientRect(overlayWindow, &client) ? client.bottom : 1080;
-        javaChatHud.y = std::max(8, height - int(JavaChatHeight * scale) - 60);
+        javaChatHud.y = std::max(8, height - int(200 * scale) - 60);
     }
-    const int width = int(JavaChatWidth * scale), height = int(JavaChatHeight * scale);
+    const int width = int(420 * scale), height = int(200 * scale);
     const int fontSize = std::max(10, int(15 * scale)), lineHeight = std::max(14, int(20 * scale));
     const bool ready = connected && snapshot.ready && MyClientJavaChat::Fresh(snapshot.at, GetTickCount64());
     // No applied-profile acknowledgment: do not render the replacement. Actual JSON visibility is verified on the game.
@@ -5825,7 +6612,8 @@ void DrawJavaChat(HDC hdc)
         }
     }
     std::vector<std::wstring> lines = ready ? wrapped : std::vector<std::wstring>{};
-    if (hudEditMode && lines.empty()) lines = {Lang::T(L"JAVAチャット", L"JAVA CHAT"), Lang::T(L"HUD調整でこの欄をドラッグして移動できます。", L"Drag this box in HUD Edit to move it."), L"<Player> Hello, OriginX!"};
+    // When the module is OFF, HUD Edit shows no placeholder or frame: the box cannot be grabbed then (hit test needs javaChatEnabled).
+    if (hudEditMode && javaChatEnabled && lines.empty()) lines = {L"Java Chat", Lang::T(L"HUD調整でこの欄をドラッグして移動できます。", L"Drag this box in HUD Edit to move it."), L"<Player> Hello, OriginX!"};
     const size_t maxLines = std::max(1, (height - int(12 * scale)) / lineHeight);
     if (lines.size() > maxLines) lines.erase(lines.begin(), lines.end() - maxLines);
     if (!lines.empty()) {
@@ -5836,38 +6624,646 @@ void DrawJavaChat(HDC hdc)
             DrawHudText(hdc, HudElementId::JavaChat, javaChatHud.x + int(8 * scale), y + int(6 * scale) + int(i) * lineHeight,
                 lines[i], HudColor(HudElementId::JavaChat, HudText, RGB(255,255,255)), fontSize);
     }
-    if (hudEditMode) DrawOutline(hdc, javaChatHud.x, javaChatHud.y, width, height,
+    if (hudEditMode && javaChatEnabled) DrawOutline(hdc, javaChatHud.x, javaChatHud.y, width, height,
+        selectedHud == HudElementId::JavaChat ? RGB(80,180,255) : RGB(130,140,160));
+}
+
+const ItemIcons::Image& JavaChatFont()
+{
+    static uint64_t loadedRevision = 0;
+    static ItemIcons::Image atlas;
+    const auto root = MinecraftDataProvider::GameTextureDirectory();
+    const auto revision = MinecraftDataProvider::GameTextureRevision();
+    if (revision != loadedRevision) {
+        loadedRevision = revision;
+        atlas = {};
+        if (!root.empty()) {
+            for (const auto& base : {std::filesystem::path(root) / L"textures/font",
+                 std::filesystem::path(root) / L"data/resource_packs/vanilla/textures/font",
+                 std::filesystem::path(root) / L"data/resource_packs/vanilla/font"}) {
+                for (const auto* file : {L"default8.png", L"ascii.png"}) {
+                    ItemIcons::Image candidate;
+                    if (ItemIcons::DecodeWic((base / file).wstring(), candidate) &&
+                        candidate.w >= 16 && candidate.w == candidate.h && candidate.w % 16 == 0) {
+                        atlas = std::move(candidate);
+                        return atlas;
+                    }
+                }
+            }
+        }
+    }
+    return atlas;
+}
+
+// In the game's own letters, with its colour codes and shadow. Returns where the line ends; `draw` false only measures.
+int DrawJavaChatLine(HDC dc, std::wstring_view line, int x, int y, int right, int height, float scale, uint8_t alpha, bool draw, COLORREF base)
+{
+    const auto& atlas = JavaChatFont();
+    const int cell = atlas.w / 16;
+    const int font = std::max(1, int(9 * scale)), dot = std::max(1, int(scale));
+    constexpr COLORREF colours[] = {
+        RGB(0,0,0), RGB(0,0,170), RGB(0,170,0), RGB(0,170,170),
+        RGB(170,0,0), RGB(170,0,170), RGB(255,170,0), RGB(170,170,170),
+        RGB(85,85,85), RGB(85,85,255), RGB(85,255,85), RGB(85,255,255),
+        RGB(255,85,85), RGB(255,85,255), RGB(255,255,85), RGB(255,255,255)
+    };
+    COLORREF colour = base;
+    bool bold = false;
+    for (size_t i = 0; i < line.size() && x < right; ++i) {
+        const wchar_t ch = line[i];
+        if (ch == 0xa7 && i + 1 < line.size()) {
+            const wchar_t code = static_cast<wchar_t>(std::towlower(line[++i]));
+            const auto index = std::wstring_view(L"0123456789abcdef").find(code);
+            if (index != std::wstring_view::npos) { colour = colours[index]; bold = false; }
+            else if (code == L'l') bold = true;
+            else if (code == L'r') { colour = base; bold = false; }
+            continue;
+        }
+        if (ch < 32) continue;
+        const bool bitmap = cell && ch < 127;
+        std::wstring glyph;
+        int advance = std::max(1, int((ch == L' ' ? 4 : 8) * scale));
+        int glyphWidth = 8;
+        const int gx = (ch % 16) * cell, gy = (ch / 16) * cell;
+        const auto ink = [&](int sx, int sy) {
+            return atlas.bgra[size_t(gy + sy * cell / 8) * atlas.w + gx + sx * cell / 8] >> 24;
+        };
+        if (bitmap && ch != L' ') {
+            glyphWidth = 0;
+            for (int sy = 0; sy < 8; ++sy)
+                for (int sx = glyphWidth; sx < 8; ++sx) if (ink(sx, sy)) glyphWidth = sx + 1;
+            advance = std::max(1, int((glyphWidth + 1) * scale));
+        } else if (!bitmap) {
+            glyph.assign(1, ch);
+            if (ch >= 0xd800 && ch <= 0xdbff && i + 1 < line.size() &&
+                line[i + 1] >= 0xdc00 && line[i + 1] <= 0xdfff) glyph += line[++i];
+            advance = std::max(1, TextWidth(dc, glyph, font));
+        }
+        if (draw && ch != L' ') {
+            for (int shadow = 1; shadow >= 0; --shadow) {
+                const COLORREF tint = shadow ? RGB(GetRValue(colour)/4, GetGValue(colour)/4, GetBValue(colour)/4) : colour;
+                const int dx = x + shadow * dot, dy = y + shadow * dot;
+                if (bitmap) {
+                    SetDCBrushColor(dc, tint);
+                    for (int sy = 0; sy < 8; ++sy) for (int sx = 0; sx < glyphWidth; ++sx) {
+                        if (!ink(sx, sy)) continue;
+                        const RECT pixel{dx + int(sx * scale), dy + int(sy * scale),
+                            dx + int((sx + 1) * scale) + (bold ? dot : 0), dy + int((sy + 1) * scale)};
+                        FillRect(dc, &pixel, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                    }
+                } else {
+                    DrawTextSimple(dc, dx, dy, glyph, tint, font);
+                    if (bold) DrawTextSimple(dc, dx + dot, dy, glyph, tint, font);
+                }
+                if (alpha != 255 && tint != RGB(0,0,0)) {
+                    POINT origin{dx, dy};
+                    LPtoDP(dc, &origin, 1);
+                    const uint32_t rgb = (GetRValue(tint) << 16) | (GetGValue(tint) << 8) | GetBValue(tint);
+                    translucentRects.push_back({origin.x, origin.y, origin.x + advance + dot, origin.y + height, rgb, alpha});
+                }
+            }
+        }
+        x += advance + (bold ? dot : 0);
+    }
+    return x;
+}
+
+void DrawJavaChat(HDC dc)
+{
+    const int chatState = MinecraftDataProvider::GameChatState();
+    if (chatState < 0) { DrawLegacyJavaChat(dc); return; }
+    MyClientJavaChat::Snapshot snapshot{};
+    const auto now = GetTickCount64();
+    const bool connected = MinecraftDataProvider::JavaChatSnapshot(javaChatEnabled, snapshot);
+    const bool ready = connected && snapshot.ready && MyClientJavaChat::Fresh(snapshot.at, now);
+    static JavaChatDisplay::History history;
+    if (ready) history.Update(snapshot, now);
+    else if (!connected) history = {};
+    if (!ready && !(hudEditMode && javaChatEnabled)) return;
+    const float scale = javaChatHud.scale;
+    const int width = int(JavaChatWidth * scale), lineHeight = std::max(1, int(9 * scale));
+    const int height = lineHeight * MyClientJavaChat::MaxLines;
+    if (javaChatHud.y < 0) {
+        RECT client{};
+        if (overlayWindow) GetClientRect(overlayWindow, &client);
+        javaChatHud.y = std::max(8, int(client.bottom) - height - 60);
+    }
+    const int x = javaChatHud.x, padding = int(2 * scale);
+    int y = javaChatHud.y + height;
+    const int saved = SaveDC(dc);
+    if (!saved) return;
+    IntersectClipRect(dc, x, javaChatHud.y, x + width, y);
+    if (ready) for (unsigned i = std::min(snapshot.count, MyClientJavaChat::MaxLines); i-- > 0;) {
+        const auto alpha = static_cast<uint8_t>(255 * JavaChatDisplay::Opacity(now - history.born[i], chatState == 1));
+        if (!alpha) continue;
+        javaChatLineAlpha[i] = alpha;
+        y -= lineHeight;
+        HudSmoothBox(dc, x, y, width, lineHeight, 0, RGB(0,0,0), alpha / 2);
+        const char* begin = snapshot.lines[i];
+        DrawJavaChatLine(dc, Utf8ToWide(std::string(begin, std::find(begin, begin + MyClientJavaChat::MaxBytes, '\0'))),
+                         x + padding, y, x + width - padding, lineHeight, scale, alpha);
+    }
+    if (hudEditMode && javaChatEnabled && y == javaChatHud.y + height)
+        DrawJavaChatLine(dc, L"<Player> Hello, OriginX!", x + padding, y - lineHeight, x + width - padding, lineHeight, scale, 255);
+    RestoreDC(dc, saved);
+    if (hudEditMode && javaChatEnabled) DrawOutline(dc, x, javaChatHud.y, width, height,
         selectedHud == HudElementId::JavaChat ? RGB(80,180,255) : RGB(130,140,160));
 }
 
 #include "MapHud.h"
 bool WorldMapOpen() { return MinimapHud::open; }
+RECT WorldMapChunksButton(int w);
+// ------------------------- Waypoints (design 2026-12-02 map features §2) -------------------------
+// The list of the world the map is showing, its file maps\<world>\waypoints.txt, the death point, and drawing on the
+// minimap, the world map and the screen. Only in your own world and on Realms. Log: logs\hud-map.log.
+#include "Waypoints.h"
+void MapDiag(const char* format, ...)
+{
+    static FILE* file = nullptr;
+    static bool opened = false;
+    if (!opened) {
+        opened = true;
+        wchar_t local[MAX_PATH]{};
+        const DWORD size = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+        if (size && size < MAX_PATH) {
+            const std::wstring folder = std::wstring(local) + L"\\MyClient\\logs";
+            CreateDirectoryW((std::wstring(local) + L"\\MyClient").c_str(), nullptr);
+            CreateDirectoryW(folder.c_str(), nullptr);
+            file = _wfopen((folder + L"\\hud-map.log").c_str(), L"wb");
+        }
+    }
+    if (!file) return;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    std::fprintf(file, "%02u:%02u:%02u.%03u INFO [OriginX] ", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+    char text[2048];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    std::fprintf(file, "%s\r\n", text);
+    std::fflush(file);
+}
+namespace WaypointHud {
+using MyClientWaypoints::Waypoint;
+std::vector<Waypoint> list;
+std::filesystem::path folder;   // the world folder `list` belongs to
+MyClientWaypoints::DeathTracker death;
+int allowedLogged = -1;
+// World map: the right-click popup, the editor and the list panel.
+bool popup = false; POINT popupAt{}; int popupTarget = -1; int popupX = 0, popupZ = 0;
+int editing = -1;               // -1 closed, -2 a new one, else the index being edited
+std::wstring editName; int editColor = 0; Waypoint editAt{};
+bool listOpen = false; int listScroll = 0;
+
+const char* DimName(int d) { return d == 0 ? "overworld" : d == 1 ? "nether" : d == 2 ? "end" : "other"; }
+bool Allowed() { return MinimapHud::ready && MyClientMap::AutoMobs(MinimapHud::snapshot.locality, MinimapHud::snapshot.realm != 0); }
+int Dim() { return MinimapHud::snapshot.dimension; }
+COLORREF Color(int i) { const uint32_t c = MyClientWaypoints::kColorRgb[std::clamp(i, 0, MyClientWaypoints::kColors - 1)]; return RGB((c >> 16) & 255, (c >> 8) & 255, c & 255); }
+void Close() { popup = false; editing = -1; }
+
+void Save()
+{
+    if (folder.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const auto path = folder / L"waypoints.txt", temp = folder / L"waypoints.txt.tmp";
+    bool ok = false;
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        const std::string text = MyClientWaypoints::Serialize(list);
+        out << text;
+        ok = static_cast<bool>(out);
+    }
+    if (ok) {
+        if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) { MapDiag("Waypoints: save failed (rename error %lu)", GetLastError()); return; }
+        MapDiag("Waypoints: saved %zu", list.size());
+    } else MapDiag("Waypoints: save failed (write error %d)", errno);
+}
+
+void Load()
+{
+    list.clear();
+    std::ifstream in(folder / L"waypoints.txt", std::ios::binary);
+    if (!in) { MapDiag("Waypoints: none saved for this world yet"); return; }
+    std::stringstream text;
+    text << in.rdbuf();
+    int skipped = 0;
+    list = MyClientWaypoints::Parse(text.str(), &skipped);
+    MapDiag("Waypoints: loaded %zu from waypoints.txt", list.size());
+    if (skipped) MapDiag("Waypoints: skipped %d broken line(s)", skipped);
+}
+
+// Every GUI tick, after MinimapHud::Tick.
+void Tick()
+{
+    if (!MinimapHud::ready) return;
+    const auto& world = MinimapHud::Maps().WorldFolder();
+    if (world != folder) { Close(); folder = world; Load(); }
+    const bool allowed = Allowed();
+    if (int(allowed) != allowedLogged) {
+        allowedLogged = int(allowed);
+        MapDiag(allowed ? "Waypoints: shown here (own world or Realms)" : "Waypoints: hidden here (server)");
+        if (!allowed) Close();
+    }
+    if (!allowed) return;
+    const auto& at = MinimapHud::snapshot;
+    int health = 0;
+    const bool known = MinecraftDataProvider::GetPlayerHealth(health);
+    if (death.Update(known, health) && deathPointEnabled) {
+        list.erase(std::remove_if(list.begin(), list.end(), [](const Waypoint& w) { return w.death; }), list.end());
+        Waypoint w{"Death", 0, int(std::floor(at.x)), int(std::floor(at.y)), int(std::floor(at.z)), Dim()};
+        w.death = true;
+        if (MyClientWaypoints::Add(list, w)) {
+            MapDiag("Death point: health -> 0 at %d %d %d (%s)", w.x, w.y, w.z, DimName(w.dim));
+            Save();
+        } else MapDiag("Death point: not added (the list is full)");
+    }
+    for (size_t i = 0; i < list.size(); ++i) {
+        const auto& w = list[i];
+        if (w.death && w.dim == Dim() && MyClientWaypoints::Reached(w, at.x, at.y, at.z)) {
+            MapDiag("Death point: reached at %d %d %d, removed", w.x, w.y, w.z);
+            list.erase(list.begin() + i);
+            Save();
+            break;
+        }
+    }
+}
+
+void Diamond(HDC dc, float x, float y, float r, COLORREF color)
+{
+    const float ox[4] = {x, x + r + 1.5f, x, x - r - 1.5f}, oy[4] = {y - r - 1.5f, y, y + r + 1.5f, y};
+    FillPolygonSmooth(dc, ox, oy, 4, RGB(10, 10, 14));
+    const float xs[4] = {x, x + r, x, x - r}, ys[4] = {y - r, y, y + r, y};
+    FillPolygonSmooth(dc, xs, ys, 4, color);
+}
+
+// On the round minimap: inside, or held on the rim when farther away.
+void DrawOnMinimap(HDC dc, int x, int y, int size, const MyClientMap::View& view)
+{
+    if (!Allowed()) return;
+    const double cx = x + size / 2.0, cy = y + size / 2.0, rim = size / 2.0 - 9;
+    for (const auto& w : list) {
+        if (!w.shown || w.dim != Dim()) continue;
+        auto p = view.Project(w.x + 0.5, w.z + 0.5);
+        const double d = std::hypot(p.first, p.second);
+        if (d > rim) { p.first *= rim / d; p.second *= rim / d; }
+        Diamond(dc, float(cx + p.first), float(cy + p.second), 4.5f, Color(w.color));
+    }
+}
+
+// The world-map marker under (sx, sy), or -1.
+int HitOnWorld(int width, int height, int sx, int sy)
+{
+    for (int i = int(list.size()) - 1; i >= 0; --i) {
+        const auto& w = list[i];
+        if (w.dim != Dim()) continue;
+        const auto p = MinimapHud::worldView.Project(w.x + 0.5, w.z + 0.5);
+        if (std::abs(width / 2 + p.first - sx) <= 8 && std::abs(height / 2 + p.second - sy) <= 8) return i;
+    }
+    return -1;
+}
+
+void DrawOnWorld(HDC dc, int width, int height)
+{
+    if (!Allowed()) return;
+    for (const auto& w : list) {
+        if (w.dim != Dim()) continue;
+        const auto p = MinimapHud::worldView.Project(w.x + 0.5, w.z + 0.5);
+        const int px = width / 2 + int(p.first), py = height / 2 + int(p.second);
+        if (px < -20 || py < 30 || px > width + 20 || py > height - 30) continue;
+        Diamond(dc, float(px), float(py), 6.f, w.shown ? Color(w.color) : RGB(110, 110, 120));
+        const std::wstring name = Utf8ToWide(w.name);
+        const int tw = TextWidth(dc, name, 13);
+        DrawRoundBox(dc, px + 10, py - 10, tw + 10, 20, 5, RGB(14, 14, 18));
+        DrawTextSimple(dc, px + 15, py - 8, name, w.shown ? RGB(255, 255, 255) : RGB(150, 150, 160), 13);
+    }
+}
+
+void DrawOnScreenWith(HDC dc, int width, int height, const MyClientWaypoints::Camera& c);
+// Name and distance where the waypoint is in the world (Chunk Border's camera).
+void DrawOnScreen(HDC dc, int width, int height)
+{
+    if (!Allowed() || !waypointsOnScreen || list.empty()) return;
+    MinecraftDataProvider::Camera c{};
+    if (!MinecraftDataProvider::GetCamera(c)) return;
+    DrawOnScreenWith(dc, width, height, MyClientWaypoints::Camera{c.x, c.y, c.z, c.yaw, c.pitch, c.fov});
+}
+void DrawOnScreenWith(HDC dc, int width, int height, const MyClientWaypoints::Camera& c)
+{
+    const auto& cam = c;
+    for (const auto& w : list) {
+        if (!w.shown || w.dim != Dim()) continue;
+        double sx = 0, sy = 0;
+        if (!MyClientWaypoints::ToScreen(cam, w.x + 0.5, w.y + 1.0, w.z + 0.5, width, height, sx, sy)) continue;
+        const int meters = int(std::lround(std::sqrt((w.x + 0.5 - c.x) * (w.x + 0.5 - c.x) + (w.y + 1.0 - c.y) * (w.y + 1.0 - c.y) + (w.z + 0.5 - c.z) * (w.z + 0.5 - c.z))));
+        const std::wstring text = Utf8ToWide(w.name) + L"  " + std::to_wstring(meters) + L"m";
+        const int tw = TextWidth(dc, text, 13);
+        Diamond(dc, float(sx), float(sy), 5.f, Color(w.color));
+        DrawRoundBox(dc, int(sx) - tw / 2 - 6, int(sy) - 32, tw + 12, 20, 5, RGB(14, 14, 18));
+        DrawTextCentered(dc, int(sx) - tw / 2 - 6, int(sy) - 32, tw + 12, 20, text, RGB(255, 255, 255), 13);
+    }
+}
+
+// ---- world-map popup, editor and list ----
+RECT PopupItem(int i) { return RECT{popupAt.x, popupAt.y + i * 28, popupAt.x + 170, popupAt.y + (i + 1) * 28}; }
+std::vector<std::wstring> PopupItems()
+{
+    if (popupTarget >= 0) return {L"Edit", list[popupTarget].shown ? L"Hide" : L"Show", L"Delete"};
+    return {L"Add waypoint here"};
+}
+RECT EditorBox(int w, int h) { return RECT{w / 2 - 170, h / 2 - 105, w / 2 + 170, h / 2 + 105}; }
+RECT EditorSwatch(int w, int h, int i) { const RECT b = EditorBox(w, h); return RECT{b.left + 20 + i * 38, b.top + 104, b.left + 48 + i * 38, b.top + 132}; }
+RECT EditorButton(int w, int h, int i) { const RECT b = EditorBox(w, h); return RECT{b.right - 20 - (2 - i) * 100 + 10, b.bottom - 44, b.right - 20 - (1 - i) * 100, b.bottom - 14}; }
+RECT ListButton(int w) { const RECT c = WorldMapChunksButton(w); return RECT{c.left - 116, c.top, c.left - 10, c.bottom}; }
+RECT ListPanel(int w, int h) { return RECT{w - 380, 40, w - 90, h - 40}; }   // left of the close button
+RECT ListRow(int w, int h, int i) { const RECT p = ListPanel(w, h); return RECT{p.left + 8, p.top + 44 + i * 34, p.right - 8, p.top + 44 + i * 34 + 30}; }
+RECT ListHere(int w, int h) { const RECT p = ListPanel(w, h); return RECT{p.right - 98, p.top + 8, p.right - 8, p.top + 34}; }
+
+// The ground's Y where the live map has it, else your own Y (the saved map keeps no heights).
+int HeightAt(int x, int z)
+{
+    const auto& s = MinimapHud::snapshot;
+    const int ix = x - s.originX, iz = z - s.originZ, n = MyClientMap::Window;
+    if (ix >= 0 && iz >= 0 && ix < n && iz < n && (s.cells[iz * n + ix] & 0x80000000u)) return s.heights[iz * n + ix] + 1;
+    return int(std::floor(s.y));
+}
+
+void OpenEditor(int index, Waypoint at)
+{
+    popup = false;
+    editing = index;
+    editAt = at;
+    editName = index >= 0 ? Utf8ToWide(list[index].name) : L"";
+    editColor = index >= 0 ? list[index].color : int((list.size() + 2) % MyClientWaypoints::kColors);
+    if (index < 0 && editColor == 0) editColor = 1;   // red is the death point's
+}
+
+void SaveEditor()
+{
+    Waypoint w = editAt;
+    w.name = WideToUtf8(editName);
+    w.color = editColor;
+    if (editing >= 0 && editing < int(list.size())) {
+        w.shown = list[editing].shown;
+        w.death = list[editing].death;
+        w.name = MyClientWaypoints::CleanName(w.name);
+        if (w.name.empty()) return;
+        list[editing] = w;
+        MapDiag("Waypoints: edited \"%s\" at %d %d %d (%s)", w.name.c_str(), w.x, w.y, w.z, DimName(w.dim));
+    } else {
+        if (!MyClientWaypoints::Add(list, w)) { MapDiag("Waypoints: not added (empty name or %d already)", MyClientWaypoints::kMaxWaypoints); return; }
+        MapDiag("Waypoints: added \"%s\" at %d %d %d (%s)", list.back().name.c_str(), w.x, w.y, w.z, DimName(w.dim));
+    }
+    editing = -1;
+    Save();
+}
+
+void DrawEditor(HDC dc, int w, int h)
+{
+    const RECT b = EditorBox(w, h);
+    DrawRoundBox(dc, b.left, b.top, b.right - b.left, b.bottom - b.top, 10, RGB(22, 24, 34));
+    DrawTextSimple(dc, b.left + 20, b.top + 14, editing >= 0 ? L"Edit waypoint" : L"New waypoint", RGB(255, 255, 255), 15);
+    DrawTextSimple(dc, b.right - 150, b.top + 16, L"X " + std::to_wstring(editAt.x) + L"  Y " + std::to_wstring(editAt.y) + L"  Z " + std::to_wstring(editAt.z), RGB(170, 170, 185), 12);
+    DrawRoundBox(dc, b.left + 20, b.top + 48, b.right - b.left - 40, 36, 6, RGB(40, 42, 56));
+    const bool blink = (GetTickCount64() / 500) % 2 == 0;
+    const std::wstring typed = editName + imeComposing;   // with the Japanese text still being converted
+    DrawTextSimple(dc, b.left + 32, b.top + 56, typed.empty() ? std::wstring(L"Name") : typed + (blink ? L"|" : L""), typed.empty() ? RGB(120, 120, 135) : RGB(255, 255, 255), 14);
+    imeAnchor = {b.left + 32 + TextWidth(dc, typed, 14), b.top + 84};
+    for (int i = 0; i < MyClientWaypoints::kColors; ++i) {
+        const RECT s = EditorSwatch(w, h, i);
+        if (i == editColor) DrawRoundBox(dc, s.left - 3, s.top - 3, s.right - s.left + 6, s.bottom - s.top + 6, 8, RGB(255, 255, 255));
+        DrawRoundBox(dc, s.left, s.top, s.right - s.left, s.bottom - s.top, 6, Color(i));
+    }
+    const wchar_t* labels[2] = {L"Cancel", L"Save"};
+    for (int i = 0; i < 2; ++i) {
+        const RECT r = EditorButton(w, h, i);
+        DrawRoundBox(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, 6, i == 1 ? CurrentTheme().accent : RGB(44, 46, 60));
+        DrawTextCentered(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, labels[i], RGB(255, 255, 255), 13);
+    }
+}
+
+void DrawList(HDC dc, int w, int h)
+{
+    const RECT p = ListPanel(w, h);
+    DrawRoundBox(dc, p.left, p.top, p.right - p.left, p.bottom - p.top, 10, RGB(20, 22, 30));
+    DrawTextSimple(dc, p.left + 14, p.top + 12, L"Waypoints", RGB(255, 255, 255), 15);
+    const RECT here = ListHere(w, h);
+    DrawRoundBox(dc, here.left, here.top, here.right - here.left, here.bottom - here.top, 6, CurrentTheme().accent);
+    DrawTextCentered(dc, here.left, here.top, here.right - here.left, here.bottom - here.top, L"+ Here", RGB(255, 255, 255), 13);
+    const auto& at = MinimapHud::snapshot;
+    int row = 0;
+    for (const auto& wp : list) {
+        if (wp.dim != Dim()) continue;
+        const RECT r = ListRow(w, h, row++);
+        if (r.bottom > p.bottom - 8) break;
+        DrawRoundBox(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, 6, RGB(32, 34, 46));
+        Diamond(dc, float(r.left + 16), float(r.top + 15), 5.f, wp.shown ? Color(wp.color) : RGB(110, 110, 120));
+        DrawTextSimple(dc, r.left + 30, r.top + 7, Utf8ToWide(wp.name), wp.shown ? RGB(255, 255, 255) : RGB(150, 150, 160), 13);
+        const int meters = int(std::lround(std::hypot(wp.x + 0.5 - at.x, wp.z + 0.5 - at.z)));
+        const std::wstring dist = std::to_wstring(meters) + L"m";
+        DrawTextSimple(dc, r.right - 12 - TextWidth(dc, dist, 12), r.top + 8, dist, RGB(170, 170, 185), 12);
+    }
+    if (!row) DrawTextSimple(dc, p.left + 14, p.top + 52, L"Right-click the map to add one", RGB(150, 150, 165), 12);
+}
+
+void DrawWorldOverlays(HDC dc, int w, int h)
+{
+    if (!Allowed()) return;
+    {   const RECT b = ListButton(w);
+        DrawRoundBox(dc, b.left, b.top, b.right - b.left, b.bottom - b.top, 6, listOpen ? CurrentTheme().accent : RGB(40, 40, 52));
+        DrawTextCentered(dc, b.left, b.top, b.right - b.left, b.bottom - b.top, L"Waypoints", RGB(255, 255, 255), 13); }
+    if (listOpen) DrawList(dc, w, h);
+    if (popup) {
+        const auto items = PopupItems();
+        DrawRoundBox(dc, popupAt.x - 4, popupAt.y - 4, 178, int(items.size()) * 28 + 8, 8, RGB(22, 24, 34));
+        for (size_t i = 0; i < items.size(); ++i) {
+            const RECT r = PopupItem(int(i));
+            const bool hover = PtInRect(&r, MinimapHud::cursor);
+            if (hover) DrawRoundBox(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, 5, RGB(48, 50, 66));
+            DrawTextSimple(dc, r.left + 10, r.top + 6, items[i], items[i] == L"Delete" ? RGB(255, 110, 110) : RGB(255, 255, 255), 13);
+        }
+    }
+    if (editing != -1) DrawEditor(dc, w, h);
+}
+
+// A left press on the world map; true when it was ours (no drag starts).
+bool WorldClick(int w, int h, POINT p)
+{
+    if (!Allowed()) return false;
+    if (editing != -1) {
+        for (int i = 0; i < MyClientWaypoints::kColors; ++i) { const RECT s = EditorSwatch(w, h, i); if (PtInRect(&s, p)) { editColor = i; return true; } }
+        { const RECT r = EditorButton(w, h, 0); if (PtInRect(&r, p)) { editing = -1; return true; } }
+        { const RECT r = EditorButton(w, h, 1); if (PtInRect(&r, p)) { SaveEditor(); return true; } }
+        return true;   // the editor keeps the clicks
+    }
+    if (popup) {
+        const auto items = PopupItems();
+        for (size_t i = 0; i < items.size(); ++i) {
+            const RECT r = PopupItem(int(i));
+            if (!PtInRect(&r, p)) continue;
+            popup = false;
+            if (popupTarget < 0) OpenEditor(-2, Waypoint{"", 0, popupX, HeightAt(popupX, popupZ), popupZ, Dim()});
+            else if (items[i] == L"Edit") OpenEditor(popupTarget, list[popupTarget]);
+            else if (items[i] == L"Delete") { MapDiag("Waypoints: deleted \"%s\"", list[popupTarget].name.c_str()); list.erase(list.begin() + popupTarget); Save(); }
+            else { list[popupTarget].shown = !list[popupTarget].shown; MapDiag("Waypoints: \"%s\" %s", list[popupTarget].name.c_str(), list[popupTarget].shown ? "shown" : "hidden"); Save(); }
+            return true;
+        }
+        popup = false;
+        return true;
+    }
+    { const RECT b = ListButton(w); if (PtInRect(&b, p)) { listOpen = !listOpen; return true; } }
+    if (listOpen) {
+        const RECT panel = ListPanel(w, h);
+        if (!PtInRect(&panel, p)) return false;
+        const RECT here = ListHere(w, h);
+        if (PtInRect(&here, p)) {
+            const auto& at = MinimapHud::snapshot;
+            OpenEditor(-2, Waypoint{"", 0, int(std::floor(at.x)), int(std::floor(at.y)), int(std::floor(at.z)), Dim()});
+            return true;
+        }
+        int row = 0;
+        for (const auto& wp : list) {
+            if (wp.dim != Dim()) continue;
+            const RECT r = ListRow(w, h, row++);
+            if (PtInRect(&r, p)) { MinimapHud::worldView.x = wp.x + 0.5; MinimapHud::worldView.z = wp.z + 0.5; return true; }
+        }
+        return true;
+    }
+    return false;
+}
+
+void WorldRightClick(int w, int h, POINT p)
+{
+    if (!Allowed() || editing != -1) return;
+    popupTarget = HitOnWorld(w, h, p.x, p.y);
+    const auto at = MinimapHud::worldView.Unproject(p.x - w / 2.0, p.y - h / 2.0);
+    popupX = int(std::floor(at.first));
+    popupZ = int(std::floor(at.second));
+    popupAt = POINT{std::min<LONG>(p.x, w - 180), std::min<LONG>(p.y, h - 120)};
+    popup = true;
+}
+
+// Typing in the editor; true when the key was ours.
+bool Char(wchar_t c)
+{
+    if (editing == -1) return false;
+    if (c == L'\r') SaveEditor();
+    else if (c == 27) editing = -1;
+    else if (c == L'\b') { if (!editName.empty()) editName.pop_back(); }
+    else if (c >= 32 && c != 127 && editName.size() < MyClientWaypoints::kMaxName) editName.push_back(c);
+    return true;
+}
+bool Escape() { if (editing != -1) { editing = -1; return true; } if (popup) { popup = false; return true; } return false; }
+
+// The matching place in the other dimension, as a line of text ("" in the End or when off).
+std::wstring OtherDimension(double x, double z)
+{
+    if (!netherCoords || (Dim() != 0 && Dim() != 1)) return L"";
+    const auto c = MyClientWaypoints::Convert(int(std::floor(x)), int(std::floor(z)), Dim());
+    return std::wstring(Dim() == 0 ? L"Nether X " : L"Overworld X ") + std::to_wstring(c.first) + L" / Z " + std::to_wstring(c.second);
+}
+} // namespace WaypointHud
+
+// A waypoint's name is being typed on the world map (the keys are text, not the HUD's shortcuts).
+bool WaypointTyping() { return MinimapHud::open && WaypointHud::editing != -1; }
+
 int MinimapDiameter(){return int((128+64*minimapSize)*minimapHud.scale);}
+// Text on the bare overlay: smoothed edges mix with the colour key (magenta) and look pink, so this text is drawn
+// without smoothing, with a 1-pixel black outline around it (2026-12-07, minimap coordinates).
+void DrawTextOutlined(HDC dc,int x,int y,int w,int h,const std::wstring& text,COLORREF color,int size){
+ static std::map<std::pair<int,int>,HFONT> fonts;
+ HFONT& font=fonts[{size,uiFontWeight}];
+ if(!font)font=CreateFontW(size,0,0,0,uiFontWeight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,NONANTIALIASED_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Segoe UI");
+ HFONT old=(HFONT)SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);
+ auto put=[&](int dx,int dy,COLORREF c){SetTextColor(dc,c);RECT r{x+dx,y+dy,x+dx+w,y+dy+h};DrawTextW(dc,text.c_str(),-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);};
+ for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)if(dx||dy)put(dx,dy,RGB(0,0,0));
+ put(0,0,color);
+ SelectObject(dc,old);
+}
 void DrawMinimap(HDC dc){
  if(!minimapEnabled)return;
  RECT r{};GetClientRect(overlayWindow,&r);int size=MinimapDiameter();
  if(minimapHud.x<0)minimapHud.x=std::max(8,int(r.right)-size-20);
+ if(MinimapHud::hive)return;   // nothing at all on The Hive (its rules deny minimaps)
  if(!MinimapHud::ready){DrawTextSimple(dc,minimapHud.x,minimapHud.y,L"DLL update required / waiting for map",RGB(200,200,200),12);return;}
  MyClientMap::View view{MinimapHud::snapshot.x,MinimapHud::snapshot.z,double(1<<minimapZoom),minimapRotate?MinimapHud::snapshot.yaw*3.141592653589793/180+3.141592653589793:0};
  MinimapHud::Draw(dc,minimapHud.x,minimapHud.y,size,size,view,true,minimapMobs && minimapWorldMobs,minimapBorder,kMinimapBorders[minimapBorderIndex]);
- if(minimapCoordinates){auto const& d=MinimapHud::snapshot;std::wstring coords=L"X "+std::to_wstring(int(d.x))+L" / Y "+std::to_wstring(int(d.y))+L" / Z "+std::to_wstring(int(d.z));DrawTextCentered(dc,minimapHud.x,minimapHud.y+size+4,size,20,coords,RGB(255,255,255),12);}
+ WaypointHud::DrawOnMinimap(dc,minimapHud.x,minimapHud.y,size,view);
+ if(minimapCoordinates){auto const& d=MinimapHud::snapshot;std::wstring coords=L"X "+std::to_wstring(int(d.x))+L" / Y "+std::to_wstring(int(d.y))+L" / Z "+std::to_wstring(int(d.z));DrawTextOutlined(dc,minimapHud.x,minimapHud.y+size+4,size,20,coords,RGB(255,255,255),12);
+  const std::wstring other=WaypointHud::OtherDimension(d.x,d.z);if(!other.empty())DrawTextOutlined(dc,minimapHud.x,minimapHud.y+size+22,size,18,other,RGB(200,200,215),11);}
 }
+// Windows' own mouse pointer is on screen (the game hides it while it has the mouse; over the map it may show).
+bool SystemCursorVisible(){
+ CURSORINFO info{};info.cbSize=sizeof(info);
+ return GetCursorInfo(&info) && (info.flags&CURSOR_SHOWING) && info.hCursor;
+}
+// The world map's Chunks switch, in the top bar left of the cursor text.
+RECT WorldMapChunksButton(int w){const int r=std::max(16,w-380)-12;return RECT{r-86,5,r,29};}
+// Top-right close button (author 2026-12-01: "右上に❌、押して閉じれるように").
+RECT WorldMapCloseButton(int w){return RECT{w-76,46,w-20,102};}   // large, below the top bar, clear of the edge
+// Map stage 3: left of the Waypoints button; only where waypoints are (own world / Realms).
+RECT WorldMapBiomesButton(int w){const RECT l=WaypointHud::ListButton(w);return RECT{l.left-96,l.top,l.left-10,l.bottom};}
+bool WorldMapBiomesOn(){return worldMapBiomes && WaypointHud::Allowed();}
 void DrawWorldMap(HDC dc,int w,int h){
  if(!MinimapHud::open)return;
- MinimapHud::Draw(dc,0,0,w,h,MinimapHud::worldView,false,false,false,0);
+ MinimapHud::DrawWorld(dc,w,h,MinimapHud::worldView,worldMapChunks,WorldMapBiomesOn());
+ WaypointHud::DrawOnWorld(dc,w,h);
  const auto at=MinimapHud::worldView.Unproject(MinimapHud::cursor.x-w/2,MinimapHud::cursor.y-h/2);
  const auto name=MyClientMap::DimensionName(MinimapHud::snapshot.dimension);
  DrawRoundBox(dc,0,0,w,34,0,RGB(14,14,18));DrawRoundBox(dc,0,h-34,w,34,0,RGB(14,14,18));
  DrawTextSimple(dc,16,8,std::wstring(name.begin(),name.end())+L" — explored map",RGB(255,255,255),14);
- DrawTextSimple(dc,std::max(16,w-300),8,L"Cursor X "+std::to_wstring(int(at.first))+L" / Z "+std::to_wstring(int(at.second)),RGB(255,255,255),13);
- DrawTextSimple(dc,16,h-26,L"Drag: move   Wheel: zoom   Map key / Esc: close     You: X "+std::to_wstring(int(MinimapHud::snapshot.x))+L" / Z "+std::to_wstring(int(MinimapHud::snapshot.z)),RGB(255,255,255),13);
+ std::wstring cursorText=L"Cursor X "+std::to_wstring(int(at.first))+L" / Z "+std::to_wstring(int(at.second));
+ if(worldMapChunks)cursorText+=L"   Chunk "+std::to_wstring(MyClientMap::ChunkCoord(int(std::floor(at.first))))+L", "+std::to_wstring(MyClientMap::ChunkCoord(int(std::floor(at.second))));
+ DrawTextSimple(dc,std::max(16,w-380),8,cursorText,RGB(255,255,255),13);
+ {const RECT b=WorldMapChunksButton(w);const COLORREF accent=CurrentTheme().accent;
+  DrawRoundBox(dc,b.left,b.top,b.right-b.left,b.bottom-b.top,6,worldMapChunks?accent:RGB(40,40,52));
+  DrawTextCentered(dc,b.left,b.top,b.right-b.left,b.bottom-b.top,L"Chunks",RGB(255,255,255),13);}
+ {std::wstring bottom=L"Drag: move   Wheel: zoom   Right-click: waypoint   Map key / Esc: close     You: X "+std::to_wstring(int(MinimapHud::snapshot.x))+L" / Z "+std::to_wstring(int(MinimapHud::snapshot.z));
+  const std::wstring other=WaypointHud::OtherDimension(MinimapHud::snapshot.x,MinimapHud::snapshot.z);if(!other.empty())bottom+=L"   ("+other+L")";
+  DrawTextSimple(dc,16,h-26,bottom,RGB(255,255,255),13);
+  // Cursor and player lines in the middle (author 2026-12-01 reference: "x: 470, z: 275 Taiga" under the map,
+  // the player's "x, z, y Biome" under the top bar).
+  {const bool allowed=WaypointHud::Allowed();
+   auto label=[&](int x,int z)->std::wstring{std::wstring t=L"x: "+std::to_wstring(x)+L", z: "+std::to_wstring(z);
+    if(allowed){const uint8_t b=MinimapHud::BiomeAtBlock(x,z);
+     static bool loggedUnknown=false;if(b==MyClientMap::BiomeUnknown && !loggedUnknown){loggedUnknown=true;MapDiag("Biomes: an unknown biome on the map (name in the DLL log)");}
+     if(b)t+=L"  "+MyClientMap::BiomeName(b);}
+    return t;};
+   auto box=[&](const std::wstring& text,int y){const int tw=TextWidth(dc,text,28),bw=tw+40,bh=46;
+    DrawRoundBox(dc,(w-bw)/2,y,bw,bh,6,RGB(14,14,18));DrawTextCentered(dc,(w-bw)/2,y,bw,bh,text,RGB(255,255,255),28);};
+   const int px=int(std::floor(MinimapHud::snapshot.x)),pz=int(std::floor(MinimapHud::snapshot.z));
+   std::wstring you=label(px,pz);you.insert(you.find(L"  ")==std::wstring::npos?you.size():you.find(L"  "),L", y: "+std::to_wstring(int(std::floor(MinimapHud::snapshot.y))));
+   box(L"You  "+you,44);
+   box(label(int(std::floor(at.first)),int(std::floor(at.second))),h-34-46-10);}}
+ {const RECT c=WorldMapCloseButton(w);DrawRoundBox(dc,c.left,c.top,c.right-c.left,c.bottom-c.top,10,CurrentTheme().accent);
+  DrawLineSmooth(dc,float(c.left+16),float(c.top+16),float(c.right-16),float(c.bottom-16),5.f,RGB(255,255,255));
+  DrawLineSmooth(dc,float(c.right-16),float(c.top+16),float(c.left+16),float(c.bottom-16),5.f,RGB(255,255,255));}
+ if(WaypointHud::Allowed()){const RECT b=WorldMapBiomesButton(w);
+  DrawRoundBox(dc,b.left,b.top,b.right-b.left,b.bottom-b.top,6,worldMapBiomes?CurrentTheme().accent:RGB(40,40,52));
+  DrawTextCentered(dc,b.left,b.top,b.right-b.left,b.bottom-b.top,L"Biomes",RGB(255,255,255),13);}
+ WaypointHud::DrawWorldOverlays(dc,w,h);
+ // Ours only while Windows shows none (2026-11-29 author photo: both arrows at once when Windows' was up too).
+ if(!SystemCursorVisible())MinimapHud::Pointer(dc,MinimapHud::cursor.x,MinimapHud::cursor.y);
 }
+
+
+
+bool GameOwnsKeyboard(), OnHomeScreen();   // below
+#include "PlayerToolsUi.h"
+#include "SchematicFile.h"
+#include "SchematicList.h"
+#include "SchemMaterials.h"
 
 void DrawHud(HDC hdc)
 {
     // Show the HUD only inside a world/server. The position editor still shows it.
-    if (!hudEditMode && (menuOpen || MinecraftDataProvider::IsGameMenuOpen() || !MinecraftDataProvider::IsInWorld())) return;
+    if (!hudEditMode && (menuOpen || MinecraftDataProvider::IsGameMenuOpen() || !MinecraftDataProvider::IsInWorld())) {
+        if (!menuOpen && MinecraftDataProvider::GameChatState() == 1) DrawJavaChat(hdc);
+        return;
+    }
     if(MinimapHud::open)return;
+    if(!hudEditMode && minimapEnabled){RECT area{};GetClientRect(overlayWindow,&area);WaypointHud::DrawOnScreen(hdc,area.right,area.bottom);}
     DrawMinimap(hdc);
     DrawBlockOutline(hdc);
     DrawKeystrokes(hdc);
@@ -5880,6 +7276,9 @@ void DrawHud(HDC hdc)
     DrawPing(hdc);
     DrawDayTimer(hdc);
     DrawCoordinates(hdc);
+    DrawPotionEffects(hdc);
+    DrawInventoryHud(hdc);
+    DrawPaperDollBox(hdc);
     DrawTimer(hdc);
     DrawPackDisplay(hdc);
     DrawJavaChat(hdc);
@@ -5901,6 +7300,9 @@ HudElement* GetHudElement(
         return &keystrokesHud;
 
     case HudElementId::Combo: return &comboHud;
+    case HudElementId::PotionEffects: return &potionEffectsHud;
+    case HudElementId::PaperDoll: return &paperDollHud;
+    case HudElementId::InventoryHud: return &inventoryHudPlace;
     case HudElementId::CPS:
         return &cpsHud;
 
@@ -6038,13 +7440,10 @@ HudElementId GetHudAt(
 
     if (cpsEnabled)
     {
-        auto r =
-            hit(
-                HudElementId::CPS,
-                cpsHud,
-                165,
-                65
-            );
+        HDC dc = GetDC(overlayWindow);
+        const SIZE size = dc ? CpsHudSize(dc) : SIZE{(int)(140 * cpsHud.scale), (int)(24 * cpsHud.scale)};
+        if (dc) ReleaseDC(overlayWindow, dc);
+        auto r = hit(HudElementId::CPS, cpsHud, (int)std::ceil(size.cx / cpsHud.scale), (int)std::ceil(size.cy / cpsHud.scale));
 
         if (r !=
             HudElementId::None)
@@ -6121,7 +7520,7 @@ HudElementId GetHudAt(
         }
     }
 
-    if (hiveStatsEnabled && hiveEnabled)
+    if (HiveStatsShown())
     {
         auto r =
             hit(
@@ -6195,7 +7594,8 @@ HudElementId GetHudAt(
 
     if(minimapEnabled){auto r=hit(HudElementId::Minimap,minimapHud,128+64*minimapSize,156+64*minimapSize);if(r!=HudElementId::None)return r;}
     if (javaChatEnabled) {
-        const auto r = hit(HudElementId::JavaChat, javaChatHud, JavaChatWidth, JavaChatHeight);
+        const bool legacyChat = MinecraftDataProvider::GameChatState() < 0;
+        const auto r = hit(HudElementId::JavaChat, javaChatHud, legacyChat ? 420 : JavaChatWidth, legacyChat ? 200 : JavaChatHeight);
         if (r != HudElementId::None) return r;
     }
     if (packDisplayEnabled && packDisplayW > 0)
@@ -6204,6 +7604,12 @@ HudElementId GetHudAt(
         if (r != HudElementId::None)
             return r;
     }
+
+    if (potionEffectsEnabled)
+        if (const auto r = hit(HudElementId::PotionEffects, effectsHudShown, effectsHudW, effectsHudH); r != HudElementId::None) return r;
+
+    if (inventoryHudEnabled)
+        if (const auto r = hit(HudElementId::InventoryHud, inventoryHudPlace, kInventoryHudW, kInventoryHudH); r != HudElementId::None) return r;
 
     if (coordinatesEnabled)
     {
@@ -6229,6 +7635,8 @@ HudElementId GetHudAt(
         }
     }
 
+    // Last: the biggest box, usually with others over it.
+    if (paperDollEnabled) return hit(HudElementId::PaperDoll, paperDollHud, kDollW, kDollH);
     return HudElementId::None;
 }
 
@@ -6245,6 +7653,23 @@ std::wstring FeatureTitle(
         return L"Keystrokes";
 
     case DetailFeature::Combo: return L"Combo Counter";
+    case DetailFeature::BlockAnimation: return L"Block Animation";
+    case DetailFeature::GameLanguage: return L"Game Language";
+    case DetailFeature::FloatingPanels: return L"Floating Panels";
+    case DetailFeature::MotionBlur: return L"Motion Blur";
+    case DetailFeature::AutoJump: return L"Auto Jump";
+    case DetailFeature::AutoSneak: return L"Auto Sneak";
+    case DetailFeature::AutoSprint: return L"Auto Sprint";
+    case DetailFeature::DeathCoords: return L"Death Coordinates";
+    case DetailFeature::PotionEffects: return L"Potion Effects";
+    case DetailFeature::FovChanger: return L"FOV Changer";
+    case DetailFeature::PaperDoll: return L"Paper Doll";
+    case DetailFeature::FogColor: return L"Fog Color";
+    case DetailFeature::Freelook: return L"Freelook";
+    case DetailFeature::CustomInventory: return L"Custom Inventory";
+    case DetailFeature::CameraTilt: return L"Camera Tilt";
+    case DetailFeature::Schematic: return L"Schematic";
+    case DetailFeature::InventoryHud: return L"Inventory HUD";
     case DetailFeature::CPS:
         return L"CPS Counter";
 
@@ -6359,7 +7784,7 @@ std::wstring FeatureTitle(
     case DetailFeature::PackDisplay:
         return L"Pack Display";
     case DetailFeature::JavaChat:
-        return Lang::T(L"JAVAチャット", L"JAVA CHAT");
+        return L"Java Chat";
 
     case DetailFeature::HiveStats:
         return L"Hive Statistic";
@@ -6380,6 +7805,23 @@ bool FeatureEnabled(
         return keystrokesEnabled;
 
     case DetailFeature::Combo: return comboEnabled;
+    case DetailFeature::BlockAnimation: return blockAnimationEnabled;
+    case DetailFeature::GameLanguage: return gameLanguageEnabled;
+    case DetailFeature::FloatingPanels: return floatPanelsEnabled;
+    case DetailFeature::MotionBlur: return motionBlurEnabled;
+    case DetailFeature::AutoJump: return autoJumpEnabled;
+    case DetailFeature::AutoSneak: return autoSneakEnabled;
+    case DetailFeature::AutoSprint: return autoSprintEnabled;
+    case DetailFeature::DeathCoords: return deathCoordsEnabled;
+    case DetailFeature::PotionEffects: return potionEffectsEnabled;
+    case DetailFeature::FovChanger: return fovEnabled;
+    case DetailFeature::PaperDoll: return paperDollEnabled;
+    case DetailFeature::FogColor: return fogColorEnabled;
+    case DetailFeature::Freelook: return freelookEnabled;
+    case DetailFeature::CustomInventory: return customInventoryEnabled;
+    case DetailFeature::CameraTilt: return cameraTiltEnabled;
+    case DetailFeature::Schematic: return schematicEnabled;
+    case DetailFeature::InventoryHud: return inventoryHudEnabled;
     case DetailFeature::CPS:
         return cpsEnabled;
 
@@ -6483,7 +7925,7 @@ bool FeatureEnabled(
         return javaChatEnabled;
 
     case DetailFeature::HiveStats:
-        return hiveStatsEnabled;
+        return kHiveStatsAvailable && hiveStatsEnabled;
 
     case DetailFeature::HiveUtils:
         return hiveEnabled;
@@ -6500,10 +7942,25 @@ struct Toast
     std::wstring name;
     bool on;
     double at;   // ToastClockMs() when shown or last switched
+    std::wstring header;   // the top line; empty = "Module Enabled" / "Module Disabled" (no [√]/[x] mark, author 2026-12-11)
 };
 
 std::vector<Toast> toasts;
 constexpr double kToastMs = 2000;
+constexpr int kToastW = 320, kToastH = 64, kToastGap = 8, kToastMargin = 24, kToastMax = 4;
+
+// The rows the toasts can cover (all kToastMax of them), clipped to the picture.
+void ToastBand(int height, int& top, int& bottom)
+{
+    bottom = std::clamp(height - kToastMargin, 0, height);
+    top = std::clamp(height - kToastMargin - kToastH - (kToastMax - 1) * (kToastH + kToastGap), 0, bottom);
+}
+
+// Menu open and only a toast bar moving: the main loop asks for a toast-only frame (the menu's last picture is
+// kept and only the toasts' rows are drawn again). Any input, or a module switched, asks for a full one.
+bool toastOnlyPaint = false;
+bool fullPaintWanted = false;
+
 
 // Sub-millisecond clock for the toast bars: GetTickCount64 only moves in ~16 ms steps, which made the
 // bar advance unevenly.
@@ -6526,19 +7983,87 @@ void PlayToggleSound(bool on)
     if (toggleSoundMode == 2)
         return;   // "None": the module is on but stays silent
 
+    // Inside the game when it runs, so OBS records it with the game's audio; here only without a game.
+    if (MinecraftDataProvider::RequestToggleSound(toggleSoundMode == 1 ? MyClientFeatures::ToggleSoundCustom
+                                                  : (on ? MyClientFeatures::ToggleSoundOn : MyClientFeatures::ToggleSoundOff)))
+        return;
     const unsigned char* wav = toggleSoundMode == 1 ? kToggleWavCustom : (on ? kToggleWavOn : kToggleWavOff);
     PlaySoundW((LPCWSTR)wav, nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
 }
 
-void PushToast(const std::wstring& name, bool on)
+void PushToast(const std::wstring& name, bool on, const std::wstring& header = {})
 {
     PlayToggleSound(on);
 
     // Every switch gets its own toast on top of the ones shown, the same module included.
-    toasts.push_back({name, on, ToastClockMs()});
+    toasts.push_back({name, on, ToastClockMs(), header});
+    fullPaintWanted = true;   // a switch changed too: the next frame draws the menu
 
-    if (toasts.size() > 4)
+    if (toasts.size() > (size_t)kToastMax)
         toasts.erase(toasts.begin());
+}
+
+void NotifySaveFailed(const std::wstring& path)
+{
+    // Reuse the existing toast and save-error wording; the old file remains intact.
+    PushToast(path, false, L"Not saved:");
+}
+
+// Game Language (docs/superpowers/specs/2026-11-28-game-language-design.md): asks the DLL to switch the game's language.
+// The language left becomes the one the Switch key goes back to. The toast comes from the game's answer
+// (TickGameLanguagePress), not from the press: a refused or lost switch says so.
+MyClientGameLanguage::Press gameLanguagePress;
+void GameLanguageToast(const std::wstring& line, bool ok)
+{
+    PushToast(line, ok, ok ? L"Game Language" : L"[!] Game Language");
+}
+void SwitchGameLanguage(const std::string& code)
+{
+    using namespace MyClientGameLanguage;
+    const int state = MinecraftDataProvider::GameLanguageState();
+    if (!CanSwitch(state)) { GameLanguageToast(StateNote(state), false); return; }
+    if (code.empty()) { GameLanguageToast(L"Pick a language in the list first", false); return; }
+    const std::string current = MinecraftDataProvider::GameLanguageCurrent();
+    if (Find(code) < 0 || code == current) return;
+    gameLanguagePress = {code, gameLanguagePrevious, GetTickCount64(), MinecraftDataProvider::RequestGameLanguage(code.c_str())};
+    // At once, so a second quick press of the Switch key goes back (GameLanguageCurrent shows the code asked for).
+    if (ValidCode(current) && gameLanguagePress.seq) { gameLanguagePrevious = current; SaveConfig(); }
+}
+void GameLanguageQuickSwitch()
+{
+    SwitchGameLanguage(MyClientGameLanguage::QuickSwitchTarget(MinecraftDataProvider::GameLanguageCurrent(), gameLanguagePrevious));
+}
+// Every HUD loop: sends a press the channel's lock kept out (for up to 1 s), and toasts the game's answer.
+void TickGameLanguagePress()
+{
+    using namespace MyClientGameLanguage;
+    auto& p = gameLanguagePress;
+    uint32_t applied = 0, flags = 0;
+    MinecraftDataProvider::GameLanguageAnswer(applied, flags);
+    const int target = Find(p.code);
+    const std::wstring name = target >= 0 ? kLanguages[target].native : std::wstring();
+    switch (Step(p, applied, flags, GetTickCount64()))
+    {
+    case PressStep::Idle: case PressStep::Wait: return;
+    case PressStep::Send:
+    {
+        const std::string current = MinecraftDataProvider::GameLanguageCurrent();   // before: afterwards it shows p.code
+        if ((p.seq = MinecraftDataProvider::RequestGameLanguage(p.code.c_str())) != 0 && ValidCode(current) && current != p.code)
+        { gameLanguagePrevious = current; SaveConfig(); }
+        return;
+    }
+    case PressStep::Switched: GameLanguageToast(name, true); break;
+    case PressStep::Refused:
+        GameLanguageToast(L"The game refused " + name, false);
+        gameLanguagePrevious = p.previousBefore; SaveConfig();
+        break;
+    case PressStep::NoAnswer: GameLanguageToast(L"No answer from the game yet", false); break;
+    case PressStep::Busy:
+        GameLanguageToast(L"The game was busy, try again", false);
+        gameLanguagePrevious = p.previousBefore; SaveConfig();
+        break;
+    }
+    p = {};
 }
 
 void DrawToasts(HDC hdc, int width, int height)
@@ -6549,7 +8074,7 @@ void DrawToasts(HDC hdc, int width, int height)
                                 [now](const Toast& t) { return now - t.at >= kToastMs; }),
                  toasts.end());
 
-    const int w = 320, h = 64, gap = 8, margin = 24;
+    const int w = kToastW, h = kToastH, gap = kToastGap, margin = kToastMargin;
 
     for (size_t i = 0; i < toasts.size(); i++)
     {
@@ -6564,7 +8089,7 @@ void DrawToasts(HDC hdc, int width, int height)
         DrawRoundBox(hdc, x, y, w, h, 10, RGB(26,28,34));
 
         DrawTextSimple(hdc, x + 12, y + 8,
-                       t.on ? L"[√] Module Enabled" : L"[x] Module Disabled",
+                       !t.header.empty() ? t.header.c_str() : t.on ? L"Module Enabled" : L"Module Disabled",
                        accent, 15);
 
         wchar_t secs[16];
@@ -6693,15 +8218,26 @@ void DrawChunkBorders(HDC hdc, int width, int height)
 // ---- In-game drawing (HudFrameChannel.h, client/Compositor.cpp) ----
 MyClientHudFrame::Channel hudFrame;
 bool inGameDrawing = false;   // the picture currently goes to the game, the window is blank
-
-// True when the game DLL is ready to draw the HUD into the game's frame and the HUD should hand it over.
-// While playing, and on the home screen (r57-test12: the window showed nothing there, the Replays button and the
-// OriginX tag never appeared; the Replays button reads the mouse by polling, so it works either way). The menu and
-// the HUD editor stay in the window.
-bool OnHomeScreen();
-bool InGameDrawingUsable(int width, int height)
+bool overlayMenuInput = false; // the G menu is drawn into the game; the window holds it at alpha 1/255 for the mouse
+bool overlayFocus = false;     // ActivateOverlay: the window (or its catcher) has the mouse and the keys
+bool overlayCloaked = false;   // off the screen while it shows nothing (OverlayCloak.h)
+unsigned overlayPaints = 0;    // WM_PAINTs drawn
+void CloakOverlay(bool hide)
 {
-    if (menuOpen || hudEditMode || !(MinecraftDataProvider::IsInWorld() || OnHomeScreen())) return false;
+    static bool refused = false;
+    if (hide == overlayCloaked || !overlayWindow || (hide && refused)) return;
+    using SetFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    static const auto set = reinterpret_cast<SetFn>(reinterpret_cast<void*>(GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmSetWindowAttribute")));
+    const BOOL value = hide ? TRUE : FALSE;
+    constexpr DWORD kCloak = 13;   // DWMWA_CLOAK
+    if (set && SUCCEEDED(set(overlayWindow, kCloak, &value, sizeof value))) overlayCloaked = hide;
+    else if (hide) refused = true;
+}
+
+// True when the game DLL draws into the game's frame: the HUD picture when handed over, and always the 3D lines
+// (Hitbox, Block Outline) itself.
+bool GameFrameReady(int width, int height)
+{
     if (width <= 0 || height <= 0 || (uint32_t)width > MyClientHudFrame::MaxWidth || (uint32_t)height > MyClientHudFrame::MaxHeight)
         return false;
     const DWORD pid = MinecraftDataProvider::GamePid();
@@ -6717,8 +8253,20 @@ bool InGameDrawingUsable(int width, int height)
     }
     const auto* h = hudFrame.Data();
     if (h->dllState == MyClientHudFrame::Unsupported) return false;
-    if (!MyClientHudFrame::Fresh(h->dllAt, now, 500)) return false;
-    return true;
+    return MyClientHudFrame::DllThere(h->dllAt, now, inGameDrawing);
+}
+
+// True when the game DLL is ready to draw the HUD into the game's frame and the HUD should hand it over.
+// While playing, and on the home screen (r57-test12: the window showed nothing there, the Replays button and the
+// OriginX tag never appeared; the Replays button reads the mouse by polling, so it works either way). The G menu is
+// drawn into the game too (2026-11-27: so OBS's game capture shows it; the window only takes the mouse), also while
+// it is put away behind another app (2026-12-09: switching to the window there was a visible redraw). The HUD editor
+// stays in the window.
+bool OnHomeScreen();
+bool InGameDrawingUsable(int width, int height)
+{
+    if (!showInRecordings || hudEditMode || !(MinecraftDataProvider::IsInWorld() || OnHomeScreen())) return false;
+    return GameFrameReady(width, height);
 }
 
 // What Hitbox last saw while playing (the menu pauses it), shown on its detail page.
@@ -6735,8 +8283,10 @@ void DrawHitboxes(HDC hdc, int width, int height)
     hitboxSeenCamera = MinecraftDataProvider::GetCamera(cam);
     hitboxSeenList = MinecraftDataProvider::GetTabList(data);
     hitboxSeenBoxes = hitboxSeenList ? (int)data.boxCount : 0;
-    if (inGameDrawing || !hitboxSeenCamera || !hitboxSeenList || data.boxCount == 0)
-        return;   // in game drawing: the DLL draws the boxes in the game's own frame
+    // The DLL draws the boxes in the game's own frame whenever it can, also with Show in recordings off (the author
+    // wants them in recordings, like the block outline): only draw them here when it cannot.
+    if (inGameDrawing || GameFrameReady(width, height) || !hitboxSeenCamera || !hitboxSeenList || data.boxCount == 0)
+        return;
 
     const CamProjector proj(cam, width, height);
     HPEN pens[4];
@@ -6785,6 +8335,29 @@ void ToggleFeature(
         break;
 
     case DetailFeature::Combo: comboEnabled = !comboEnabled; break;
+    case DetailFeature::BlockAnimation: blockAnimationEnabled = !blockAnimationEnabled; break;
+    case DetailFeature::MotionBlur: motionBlurEnabled = !motionBlurEnabled; break;
+    case DetailFeature::AutoJump: autoJumpEnabled = !autoJumpEnabled; break;
+    case DetailFeature::AutoSneak: autoSneakEnabled = !autoSneakEnabled; break;
+    case DetailFeature::AutoSprint: autoSprintEnabled = !autoSprintEnabled; break;
+    case DetailFeature::DeathCoords: deathCoordsEnabled = !deathCoordsEnabled; break;
+    case DetailFeature::PotionEffects: potionEffectsEnabled = !potionEffectsEnabled; break;
+    case DetailFeature::FovChanger: fovEnabled = !fovEnabled; break;
+    case DetailFeature::PaperDoll: paperDollEnabled = !paperDollEnabled; break;
+    case DetailFeature::FogColor: fogColorEnabled = !fogColorEnabled; break;
+    case DetailFeature::Freelook: freelookEnabled = !freelookEnabled; break;
+    case DetailFeature::CameraTilt: cameraTiltEnabled = !cameraTiltEnabled; break;
+    case DetailFeature::Schematic: schematicEnabled = !schematicEnabled; break;
+    case DetailFeature::InventoryHud: inventoryHudEnabled = !inventoryHudEnabled; break;
+    case DetailFeature::CustomInventory:
+        customInventoryEnabled = !customInventoryEnabled;
+        if (deferLiteApply) liteApplyPending = true; else ApplyLite();
+        break;
+    case DetailFeature::GameLanguage: gameLanguageEnabled = !gameLanguageEnabled; break;
+    case DetailFeature::FloatingPanels:
+        floatPanelsEnabled = !floatPanelsEnabled;
+        if (deferLiteApply) liteApplyPending = true; else ApplyLite();   // its own pack on the stack
+        break;
     case DetailFeature::CPS:
         cpsEnabled =
             !cpsEnabled;
@@ -6869,6 +8442,7 @@ void ToggleFeature(
     case DetailFeature::ShulkerPreview:
         shulkerEnabled =
             !shulkerEnabled;
+        if (deferLiteApply) liteApplyPending = true; else ApplyLite();   // the pack keeps the slot highlight
         break;
 
     case DetailFeature::TabList:
@@ -6894,7 +8468,7 @@ void ToggleFeature(
 
     case DetailFeature::Replay:
         replayEnabled =
-            !replayEnabled;
+            HudRelease::kReplay && !replayEnabled;
         break;
 
     case DetailFeature::MenuSounds:
@@ -6912,7 +8486,7 @@ void ToggleFeature(
     case DetailFeature::FastInventory:
         fastInventoryEnabled =
             !fastInventoryEnabled;
-        if (deferLiteApply) liteApplyPending = true; else ApplyLite();   // same generated pack
+        if (fastInventoryByPack) { if (deferLiteApply) liteApplyPending = true; else ApplyLite(); }   // else at once, by the DLL
         break;
 
     case DetailFeature::HitEffect:
@@ -6950,6 +8524,7 @@ void ToggleFeature(
 
     case DetailFeature::ItemCounter:
         itemCounterEnabled = !itemCounterEnabled;
+        if (deferLiteApply) liteApplyPending = true; else ApplyLite();   // the pack keeps the slot highlight
         break;
 
     case DetailFeature::PackDisplay:
@@ -6976,8 +8551,8 @@ void ToggleFeature(
         break;
 
     case DetailFeature::HiveStats:
-        hiveStatsEnabled =
-            !hiveStatsEnabled;
+        if (kHiveStatsAvailable)
+            hiveStatsEnabled = !hiveStatsEnabled;
         break;
 
     case DetailFeature::HiveUtils:
@@ -6992,8 +8567,7 @@ void ToggleFeature(
     if (applyingPreset)
         return;   // the preset saves once and shows one toast for all of its modules
 
-    SaveConfig();
-    PushToast(FeatureTitle(f), FeatureEnabled(f));
+    SaveConfig();   // no toast and no sound on a switch, from the menu or a key (author, 2026-12-16)
 }
 
 
@@ -7045,7 +8619,8 @@ void CheckShortcut(
         !waitingForShortcut &&
         GameOwnsKeyboard())
     {
-        ToggleFeature(f);
+        if (f == DetailFeature::GameLanguage) { if (gameLanguageEnabled) GameLanguageQuickSwitch(); }
+        else ToggleFeature(f);
     }
 
     previousState = down;
@@ -7103,6 +8678,22 @@ void StopCommandHotkeyEditing()
 }
 
 
+namespace SchematicUi { bool HasMaterials(); void OpenMaterials(); }   // SchematicUi.h
+// Schematic: the key of its list of materials, while playing with a schematic shown (it closes the list in WM_KEYDOWN).
+bool MaterialsKeyTaken();   // with OpenMaterials
+bool materialsKeyDown = false;   // as last seen
+void PollMaterialsKey(bool gameActive)
+{
+    bool& previous = materialsKeyDown;
+    const int vk = schematicMaterialsKey;
+    const bool down = schematicEnabled && vk != 0 && vk != shortcuts.menuKey && vk != VK_ESCAPE && IsKeyDown(vk);
+    if (down && !previous && gameActive && !menuOpen && !waitingForShortcut && GameOwnsKeyboard() && SchematicUi::HasMaterials() &&
+        !MaterialsKeyTaken())
+        SchematicUi::OpenMaterials();
+    previous = down;
+}
+
+
 // Timer: its start / pause and reset keys, while playing (not in the chat or a menu).
 void PollTimerKeys(bool gameActive)
 {
@@ -7120,86 +8711,6 @@ void PollTimerKeys(bool gameActive)
         previous[i] = down;
     }
     TickTimer();
-}
-
-
-// CPS Limiter: a low-level mouse hook on a thread of its own (so a busy HUD loop never makes the mouse lag)
-// throws away a press, and its release, when the last second already let through the limit. The hook is in
-// only while you play (Minecraft in front, no menu, chat or inventory); everywhere else clicks are untouched.
-std::atomic<bool> cpsLimiterWanted{false};
-std::atomic<int> cpsLimitLeftNow{12}, cpsLimitRightNow{20};
-std::atomic<int> cpsHeldBackLeft{0}, cpsHeldBackRight{0};   // presses held back since the HUD started
-std::atomic<bool> cpsLimiterHooked{false};
-
-LRESULT CALLBACK CpsLimiterHook(int code, WPARAM wParam, LPARAM lParam)
-{
-    static ClientTimer::ClickWindow left, right;
-    static bool dropLeftUp = false, dropRightUp = false;
-    if (code == HC_ACTION && cpsLimiterWanted.load())
-    {
-        const uint64_t now = GetTickCount64();
-        switch (wParam)
-        {
-        case WM_LBUTTONDOWN:
-            if (!left.Allow(now, cpsLimitLeftNow.load())) { dropLeftUp = true; cpsHeldBackLeft++; return 1; }
-            dropLeftUp = false;   // this press goes through: so must its release (even after a hook gap)
-            break;
-        case WM_LBUTTONUP:
-            if (dropLeftUp) { dropLeftUp = false; return 1; }
-            break;
-        case WM_RBUTTONDOWN:
-            if (!right.Allow(now, cpsLimitRightNow.load())) { dropRightUp = true; cpsHeldBackRight++; return 1; }
-            dropRightUp = false;   // this press goes through: so must its release (even after a hook gap)
-            break;
-        case WM_RBUTTONUP:
-            if (dropRightUp) { dropRightUp = false; return 1; }
-            break;
-        default:
-            break;
-        }
-    }
-    return CallNextHookEx(nullptr, code, wParam, lParam);
-}
-
-void CpsLimiterThread()
-{
-    HHOOK hook = nullptr;
-    for (;;)
-    {
-        const bool wanted = cpsLimiterWanted.load();
-        if (wanted && !hook)
-            hook = SetWindowsHookExW(WH_MOUSE_LL, CpsLimiterHook, GetModuleHandleW(nullptr), 0);
-        else if (!wanted && hook)
-        {
-            UnhookWindowsHookEx(hook);
-            hook = nullptr;
-        }
-        cpsLimiterHooked = hook != nullptr;
-        // The hook is called from this thread's message wait: it must keep pumping.
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, hook ? 20 : 100, QS_ALLINPUT);
-        MSG msg;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
-        {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-}
-
-// Called every loop: says whether the hook should be in now, and starts its thread the first time.
-void UpdateCpsLimiter(bool minecraftActive)
-{
-    static bool started = false;
-    cpsLimitLeftNow = cpsLimitLeft;
-    cpsLimitRightNow = cpsLimitRight;
-    const bool wanted = cpsLimiterEnabled && (cpsLimitLeft > 0 || cpsLimitRight > 0) && minecraftActive && !menuOpen &&
-                        !waitingForShortcut && MinecraftDataProvider::IsInWorld() && GameOwnsKeyboard();
-    cpsLimiterWanted = wanted;
-    if (wanted && !started)
-    {
-        started = true;
-        std::thread(CpsLimiterThread).detach();
-    }
 }
 
 
@@ -7364,7 +8875,6 @@ const DetailFeature kFeatureList[] =
     DetailFeature::ChunkBorder,
     DetailFeature::Hitbox,
     DetailFeature::Nick,
-    DetailFeature::Replay,
     DetailFeature::MenuSounds,
     DetailFeature::Lite,
     DetailFeature::FastInventory,
@@ -7384,10 +8894,28 @@ const DetailFeature kFeatureList[] =
     DetailFeature::PackDisplay,
     DetailFeature::Minimap,
     DetailFeature::JavaChat,
-    DetailFeature::Combo
+    DetailFeature::Combo,
+    DetailFeature::BlockAnimation,
+    DetailFeature::GameLanguage,
+    DetailFeature::MotionBlur,
+    DetailFeature::AutoJump,
+    DetailFeature::AutoSneak,
+    DetailFeature::AutoSprint,
+    DetailFeature::DeathCoords,
+    DetailFeature::PotionEffects,
+    DetailFeature::FovChanger,
+    DetailFeature::PaperDoll,
+    DetailFeature::FogColor,
+    DetailFeature::Freelook,
+    DetailFeature::CustomInventory,
+    DetailFeature::CameraTilt,
+    DetailFeature::Schematic,
+    DetailFeature::InventoryHud,
+    // DetailFeature::FloatingPanels: hidden for now (author 2026-12-15, "一旦消して"); its code and saved settings stay.
+    DetailFeature::Replay   // stays last: the general release does not count it (HudRelease.h)
 };
 
-const int kFeatureCount = sizeof(kFeatureList) / sizeof(kFeatureList[0]);
+const int kFeatureCount = sizeof(kFeatureList) / sizeof(kFeatureList[0]) - (HudRelease::kReplay ? 0 : 1);
 
 // Modules that are only settings (no on / off): Menu Open. Their Mods row has no switch and opens the page.
 bool FeatureHasSwitch(DetailFeature f) { return f != DetailFeature::MenuOpen; }
@@ -7441,6 +8969,9 @@ bool FeatureIsHud(DetailFeature f)
     switch (f)
     {
     case DetailFeature::Combo:
+    case DetailFeature::PotionEffects:
+    case DetailFeature::InventoryHud:
+    case DetailFeature::PaperDoll:
     case DetailFeature::Keystrokes:
     case DetailFeature::CPS:
     case DetailFeature::Armor:
@@ -7543,6 +9074,22 @@ bool FeatureGridMode()
 // The card grid scrolls by whole rows (mouse wheel): the cards keep their size, however many
 // features there are. 4 rows fit inside the menu panel.
 int featureScrollRow = 0;
+// Smooth scrolling of the module list and the settings pages (2026-12-22, SmoothScroll.h): featureScrollRow /
+// glassRowScroll is the row the wheel asked for; what shows follows it by a spring. While it moves, the rows are
+// drawn once into a strip and only that is moved (DrawMenuScrollFrame). Anything else that sets the row jumps.
+enum class ScrollPage { None, List, Rows };
+struct MenuScroll
+{
+    ScrollPage page = ScrollPage::None;
+    SmoothScroll::Spring spring;
+    double at = 0;      // when the spring last moved (ToastClockMs)
+    double next = 0;    // when the next frame is due
+    double period = 16; // the monitor's frame time
+} menuScroll;
+SmoothScroll::Wheel menuWheel;
+bool scrollStripDrawing = false;   // rows are being drawn for the strip: switches at rest
+void StopMenuScroll();
+bool MenuScrolling() { return menuScroll.page != ScrollPage::None; }
 // Card geometry (content coordinates)
 const int kCardCols = 3;
 const int kCardW = 224;
@@ -7674,6 +9221,23 @@ const wchar_t* FeatureGlyph(DetailFeature f)
     case DetailFeature::Minimap: return L"◉";
     case DetailFeature::Keystrokes:      return L"\u2328";
     case DetailFeature::Combo:           return L"\u00D7";
+    case DetailFeature::BlockAnimation:  return L"\u25A6";
+    case DetailFeature::GameLanguage:    return L"\u6587";
+    case DetailFeature::FloatingPanels:  return L"\u25A4";
+    case DetailFeature::MotionBlur:      return L"\u224B";
+    case DetailFeature::AutoJump: return L"\u2191";
+    case DetailFeature::AutoSneak: return L"\u2193";
+    case DetailFeature::AutoSprint: return L"\u00BB";
+    case DetailFeature::DeathCoords: return L"\u2620";
+    case DetailFeature::PotionEffects: return L"\u2697";
+    case DetailFeature::FovChanger: return L"\u2220";
+    case DetailFeature::PaperDoll: return L"\u263A";
+    case DetailFeature::FogColor: return L"\u2601";
+    case DetailFeature::Freelook: return L"\u25C9";
+    case DetailFeature::CustomInventory: return L"\u25A4";
+    case DetailFeature::CameraTilt: return L"\u25EA";
+    case DetailFeature::Schematic: return L"\u25A7";
+    case DetailFeature::InventoryHud: return L"\u25A6";
     case DetailFeature::CPS:             return L"\u26A1";
     case DetailFeature::Armor:           return L"\u25C6";
     case DetailFeature::Arrows:          return L"\u27A4";
@@ -7726,6 +9290,23 @@ const wchar_t* FeatureDescription(DetailFeature f)
     case DetailFeature::Minimap: return L"Terrain and mob faces|M opens the explored map";
     case DetailFeature::Keystrokes:      return L"Shows WASD, jump and mouse|inputs on screen";
     case DetailFeature::Combo:           return L"Consecutive confirmed hits|Resets when you are hit";
+    case DetailFeature::BlockAnimation:  return L"Block pieces when you place|a block, like breaking it";
+    case DetailFeature::GameLanguage:    return L"Change Minecraft's language|without leaving the world";
+    case DetailFeature::MotionBlur:      return L"Smooth blur when you turn|the view (PvP)";
+    case DetailFeature::AutoJump: return L"Jumps up a block by itself|when you walk into it";
+    case DetailFeature::AutoSneak: return autoSneakToggle ? L"One press of the sneak key|sneaks until the next" : L"Sneaks by itself|until you turn it off";
+    case DetailFeature::AutoSprint: return L"Sprints without|pressing W twice";
+    case DetailFeature::DeathCoords: return L"Writes where you died|in your own chat";
+    case DetailFeature::PotionEffects: return L"Your effects, their level|and the time left";
+    case DetailFeature::FovChanger: return L"Your own field of view|Zoom still works";
+    case DetailFeature::PaperDoll: return L"Your character on the HUD|anywhere you like";
+    case DetailFeature::FogColor: return L"The fog in your colour|and thickness";
+    case DetailFeature::Freelook: return L"Look around|without turning";
+    case DetailFeature::CustomInventory: return L"The inventory in separate|pieces, with a crafting table";
+    case DetailFeature::CameraTilt: return L"The view leans into turns|best with an elytra";
+    case DetailFeature::Schematic: return L"A building from a file, see-through|in the world, to build along";
+    case DetailFeature::InventoryHud: return L"What is in your inventory|while you play";
+    case DetailFeature::FloatingPanels:  return L"Inventories split into floating|panels with themes";
     case DetailFeature::CPS:             return L"Displays your left and right|clicks per second";
     case DetailFeature::Armor:           return L"Your armor as icons, with|durability (optional)";
     case DetailFeature::Arrows:          return L"Arrows left in your|inventory";
@@ -7749,10 +9330,10 @@ const wchar_t* FeatureDescription(DetailFeature f)
     case DetailFeature::Replay:          return L"Records the game's packets|to a file (early test)";
     case DetailFeature::MenuSounds:      return L"Plays a sound when you|switch a module on or off";
     case DetailFeature::Lite:            return L"Removes fog, clouds, sky and|weather for more FPS";
-    case DetailFeature::FastInventory:   return L"Opens the inventory and chests|with a 0.1 s animation";
+    case DetailFeature::FastInventory:   return L"Opens the inventory and chests|at once, without the animation";
     case DetailFeature::LeftHand:        return L"Shows your arm and item|on the left (first person)";
     case DetailFeature::HitEffect:       return L"Java-style crit and|enchant hit particles";
-    case DetailFeature::FrameGen:        return L"Adds made-up frames between|the game's frames (x2 / x3)";
+    case DetailFeature::FrameGen:        return L"Adds made-up frames between|the game's frames";
     case DetailFeature::MenuOpen:        return L"The key that opens and|closes this menu";
     case DetailFeature::DayTimer:        return L"Time left until night|and until morning";
     case DetailFeature::DebugMenu:       return L"Java-style F3 screen:|position, FPS, memory";
@@ -7873,7 +9454,7 @@ void DrawFeatureCard(
         );
 
         // Description (two lines)
-        const std::wstring desc = FeatureDescription(f);
+        const std::wstring desc = HudJapanese::Note(FeatureDescription(f), !Lang::English());
         const size_t bar = desc.find(L'|');
         const std::wstring line1 = desc.substr(0, bar);
         const std::wstring line2 = bar == std::wstring::npos ? std::wstring() : desc.substr(bar + 1);
@@ -7996,7 +9577,7 @@ void DrawFeatureMenu(HDC hdc)
             DrawTextSimple(hdc, sx + 16, sy + 10, L"Search modules", t.muted, 15);
         else
             DrawTextSimple(hdc, sx + 16, sy + 10,
-                           searchQuery + (searchActive ? L"|" : L""), t.text, 15);
+                           searchQuery + ImeTail(searchActive), t.text, 15);
     }
 
     const std::vector<int> visible =
@@ -8112,7 +9693,7 @@ void DrawPartyDetails(
         const bool empty = partyInput.empty();
         DrawTextSimple(hdc, box.left + 10, box.top + 8,
                        (empty && !partyAddingPlayer ? std::wstring(L"GameTag") : partyInput) +
-                           (partyAddingPlayer && (GetTickCount64() / 500) % 2 ? L"|" : L""),
+                           ImeTail(partyAddingPlayer, (GetTickCount64() / 500) % 2),
                        empty && !partyAddingPlayer ? t.muted : t.text, 14);
         DrawRoundBox(hdc, add.left, add.top, add.right - add.left, add.bottom - add.top, 8, t.accent);
         DrawTextCentered(hdc, add.left, add.top, add.right - add.left, add.bottom - add.top, L"Add nametag", t.onAccent, 13);
@@ -8251,19 +9832,16 @@ RECT HeaderSwitchRect() { return RECT{kPaneX + 448, 117, kPaneX + 448 + 52, 117 
 
 bool HiveSectionEnabled(int section)
 {
-    return section == 0 ? partyAutoAcceptEnabled : (section == 1 ? autoRqEnabled : hiveStatsEnabled);
+    return section == 0 ? partyAutoAcceptEnabled : (section == 1 ? autoRqEnabled : kHiveStatsAvailable && hiveStatsEnabled);
 }
 
 void HiveToggleSection(int section)
 {
+    if (section == 2 && !kHiveStatsAvailable) return;   // Hive Statistic is unavailable for now
     bool& flag = section == 0 ? partyAutoAcceptEnabled : (section == 1 ? autoRqEnabled : hiveStatsEnabled);
     flag = !flag;
     if (flag) hiveEnabled = true;   // switching something on also resumes the group
     SaveConfig();
-    {
-        const wchar_t* names[3] = {L"Party Auto Accept", L"Auto RQ", L"Hive Statistic"};
-        PushToast(names[std::clamp(section, 0, 2)], flag);
-    }
 }
 
 
@@ -8602,6 +10180,7 @@ ReplayFile ReplayFileOf(const ReplayLibrary::Entry& e)
 
 void OpenReplays(bool fromHome)
 {
+    if (!HudRelease::kReplay) return;
     if (!menuOpen) OpenMenu();
     replaysOpen = true;
     replaysFromHome = fromHome;
@@ -8640,7 +10219,7 @@ void DrawReplaysPanel(HDC hdc)
         const RECT b = kReplaysSearchBox;
         DrawRoundBox(hdc, b.left, b.top, b.right - b.left, b.bottom - b.top, 9, t.button);
         const std::wstring shown = replaySearchText.empty() && !replaySearching ? L"Search..." : replaySearchText;
-        DrawTextSimple(hdc, b.left + 12, b.top + 9, shown + (replaySearching && (GetTickCount64() / 500) % 2 ? L"|" : L""),
+        DrawTextSimple(hdc, b.left + 12, b.top + 9, shown + ImeTail(replaySearching, (GetTickCount64() / 500) % 2),
                        replaySearchText.empty() ? t.muted : t.text, 14);
     }
     DrawReplayIconButton(hdc, kReplaysSearchButton, 7, t.accent, t.onAccent);
@@ -8677,7 +10256,7 @@ void DrawReplaysPanel(HDC hdc)
         if (replayRenaming == e.file)
         {
             DrawRoundBox(hdc, 92, top + 8, 460, 28, 7, t.button);
-            DrawTextSimple(hdc, 100, top + 13, replayRenameText + ((GetTickCount64() / 500) % 2 ? L"|" : L""), t.text, 15);
+            DrawTextSimple(hdc, 100, top + 13, replayRenameText + ImeTail(true, (GetTickCount64() / 500) % 2), t.text, 15);
         }
         else
             DrawTextSimple(hdc, 96, top + 12, Utf8ToWide(ReplayLibrary::Title(e)), t.text, 16);
@@ -8756,7 +10335,7 @@ void OpenReplayLinkInstead(bool inWorld)
 void StartReplayPlayback(const ReplayLibrary::Entry& e, const ReplayFile& f)
 {
     std::wstring error;
-    if (!ReplayPlayer::Start(f.path, error))
+    if (!ReplayPlayer::Start(f.path, error, MinecraftDataProvider::GamePid()))
     {
         ReplayStartFailed(L"Cannot play: " + error);
         return;
@@ -8777,7 +10356,14 @@ void StartReplayPlayback(const ReplayLibrary::Entry& e, const ReplayFile& f)
         if (!ReplayPlayer::Active()) return;
         break;
     }
-    SetReplayNotice((inWorld ? L"Leaving the world, then joining the replay: " : L"Joining the replay: ") + Utf8ToWide(ReplayLibrary::Title(e)));
+    std::wstring notice = (inWorld ? L"Leaving the world, then joining the replay: " : L"Joining the replay: ") + Utf8ToWide(ReplayLibrary::Title(e));
+    const std::wstring warning = ReplayPlayer::Get().warning;
+    if (!warning.empty()) {
+        notice += L" Warning: " + warning;
+        SetReplayBarMessage(L"Replay warning: " + warning);
+        HomeReplayDiag("Replay warning: %s", WideToUtf8(warning).c_str());
+    }
+    SetReplayNotice(notice);
     CloseReplays();
     if (menuOpen) CloseMenu();
 }
@@ -8801,9 +10387,18 @@ void PollReplayJoin()
         default: OpenReplayLinkInstead(MinecraftDataProvider::IsInWorld()); break;
         }
     }
+    // 2026-12-09 author report (test213): after the game's Terracotta error the game was back on its title screen,
+    // the bar stayed on "Joining..." and no "Replay ended" line came. Say how far it got at that moment.
+    static int lastTitle = -1;
+    const int title = MinecraftDataProvider::IsOnTitleScreen();
+    if (activeNow && wasActive && title == 1 && lastTitle == 0)
+        HomeReplayDiag("Replay: the game is back on its title screen: %s", ReplayPlayer::DiagnosticsNow().c_str());
+    lastTitle = title;
     if (wasActive && !ReplayPlayer::Active())
     {
-        const std::wstring error = ReplayPlayer::Get().error;
+        const ReplayPlayer::Status ended = ReplayPlayer::Get();
+        HomeReplayDiag("Replay ended: %s", ended.diagnostics.c_str());
+        const std::wstring error = ended.error;
         if (!error.empty()) ReplayStartFailed(L"Replay: " + error);
     }
     wasActive = ReplayPlayer::Active();
@@ -9091,79 +10686,125 @@ void DrawReplayMarkers(HDC hdc, int width, int height)
     DeleteObject(look);
 }
 
-// ---- Replay editor and video export (spec parts 3 and 5; plan docs/superpowers/plans/2026-11-12-replay-editor-and-export.md) ----
-// "Edit" on the replay bar opens it: the game picture shrunk into the preview box (in-game drawing; otherwise the box
-// is left clear and the game shows through), the selected point's values on the right, the timeline at the bottom.
-// The preview is only for looking. Export runs the recording one frame at a time and the DLL writes the .mp4.
+// ---- Replay editor and video export (2026-12-01 layout like YMM4: docs/superpowers/specs/2026-12-01-replay-editor-timeline-design.md) ----
+// "Edit" on the replay bar opens it: the preview top left (the game picture shrunk into the box by the DLL with in-game
+// drawing; otherwise the box is left clear and the game shows through), the chosen item's settings top right, the
+// layered timeline below. Layer 1 is the recording as clips (Split cuts at the red line, Delete removes a clip: the
+// video joins what is left), layer 2 the camera points. Export runs the kept clips one frame at a time; the DLL writes
+// the .mp4.
 bool replayEditorOpen = false;
 int editorPressX = 0;                    // where a point was pressed (a click without moving keeps its time)
 bool ExportRunning();
 bool ReplayEditorShown() { return replayEditorOpen && !menuOpen && !hideAllUi; }
-int editorSelected = -1;                 // index in replayPath
+enum class EditorPick { None, Clip, Point, Effect };
+EditorPick editorPick = EditorPick::None;
+int editorSelected = -1;                 // index in replayPath (EditorPick::Point)
+int editorClip = -1;                     // index in editTimeline.clips (EditorPick::Clip)
+int editorEffect = -1;                   // index in editTimeline.effects (EditorPick::Effect)
 bool editorDragging = false;
 uint64_t editorDragFrom = 0;             // the dragged point's time when the drag began
 bool editorHaveFreePose = false;         // where the free camera was when the editor opened
 MyClientReplayCamera::Pose editorFreePose{};
-enum class EditorPanel { Point, Export };
-EditorPanel editorPanel = EditorPanel::Point;
+bool editorExportPanel = false;          // the settings side shows Export video
 std::wstring editorNotice;
+double editorZoom = 0.0;                 // 0: the whole recording, 1: 10 seconds
+uint64_t editorViewFrom = 0;             // the timeline's left edge (recording ms)
+bool editorZoomDragging = false;
+
+MyClientReplayEdit::Timeline editTimeline;   // the recording's clips (layer 1)
+std::wstring editTimelineFor;                // the recording they belong to
 
 int exportResolution = 1;                // MyClientReplayExport::Resolution (1080p)
 int exportFps = 60;
 int exportQuality = 1;                   // MyClientReplayExport::Quality (medium)
-uint64_t exportStartMs = 0, exportEndMs = 0;
-bool exportRangeSet = false;
 
 struct ExportRun {
     enum class Phase { Off, Seeking, Capturing, Stepping, Finishing, Done, Failed } phase = Phase::Off;
     uint32_t id = 0;
-    bool sawRewind = false;           // the seek to the start reconnected (the world loads again)
+    bool sawRewind = false;           // the seek to the part's start reconnected (the world loads again)
     ULONGLONG settledSince = 0;       // when the playback was first seen at the start, settled
-    MyClientReplayExport::Plan plan;
-    uint32_t frame = 0, total = 0;
+    MyClientReplayEdit::JoinedPlan plan;
+    size_t part = 0;                  // the clip being written
+    uint32_t inPart = 0;              // the frame's number inside it
+    uint32_t frame = 0, total = 0;    // numbered on through all the clips
     ULONGLONG startedAt = 0, waitingSince = 0;
     std::wstring path, message;
+    const MyClientReplayExport::Plan& Part() const { return plan.parts[part]; }
 } exportRun;
 
+// The clips of the playing recording: from <recording>.edit.json, else the whole recording.
+void EnsureEditTimeline()
+{
+    const ReplayPlayer::Status st = ReplayPlayer::Get();
+    if (replayPathFile.empty()) { editTimeline = {}; editTimelineFor.clear(); return; }
+    if (editTimelineFor == replayPathFile && editTimeline.lengthMs == st.lengthMs) return;
+    editTimelineFor = replayPathFile;
+    editorClip = editorEffect = -1;
+    if (!MyClientReplayEdit::Load(std::filesystem::path(replayPathFile), st.lengthMs, editTimeline))
+        editTimeline = MyClientReplayEdit::Timeline::Whole(st.lengthMs);
+}
+void SaveEditTimeline()
+{
+    if (editTimelineFor.empty()) return;
+    if (!MyClientReplayEdit::Save(std::filesystem::path(editTimelineFor), editTimeline)) editorNotice = L"The cuts were not saved";
+}
+
 struct EditorLayout {
-    RECT toolbar, preview, panel, timeline, track;
-    RECT play, back15, back5, fwd5, fwd15, saveCopy, open, exportButton, close;
+    RECT preview, transport, panel, timeline;
+    RECT toStart, back5, play, fwd5, toEnd, exportButton, close;
+    RECT split, remove, addPoint, addEffect, zoom;
+    RECT ruler, layer1, layer2, layer3, lanes;   // lanes: where items are drawn (left of it: the layer names)
 };
 EditorLayout EditorRects(int w, int h)
 {
     EditorLayout l{};
-    l.toolbar = {16, 12, w - 16, 52};
-    int pw = (w - 48) * 2 / 3;
+    // the preview: 62% of the width, the game's shape, at most 55% of the height
+    int pw = w * 62 / 100;
     int ph = h > 0 ? pw * h / std::max(1, w) : 0;
-    const int maxH = std::max(120, h - 64 - 190);
+    const int maxH = std::max(120, h * 55 / 100);
     if (ph > maxH) { ph = maxH; pw = ph * w / std::max(1, h); }
-    l.preview = {16, 64, 16 + pw, 64 + ph};
-    l.panel = {l.preview.right + 16, 64, w - 16, l.preview.bottom};
-    l.timeline = {16, l.preview.bottom + 16, w - 16, h - 16};
-    l.track = {l.timeline.left + 16, l.timeline.top + 60, l.timeline.right - 16, l.timeline.top + 72};
-    int x = 24;
-    const auto next = [&](int width) { RECT r{x, 18, x + width, 46}; x += width + 6; return r; };
-    l.play = next(56); l.back15 = next(44); l.back5 = next(44); l.fwd5 = next(44); l.fwd15 = next(44);
-    x += 12;
-    l.saveCopy = next(96); l.open = next(110); l.exportButton = next(80);
-    l.close = {w - 24 - 70, 18, w - 24, 46};
+    l.preview = {12, 12, 12 + pw, 12 + ph};
+    l.transport = {12, l.preview.bottom + 8, l.preview.right, l.preview.bottom + 40};
+    l.panel = {l.preview.right + 12, 12, w - 12, l.transport.bottom};
+    l.timeline = {12, l.transport.bottom + 10, w - 12, h - 12};
+    int x = l.transport.left;
+    const auto next = [&](int width) { RECT r{x, l.transport.top, x + width, l.transport.bottom}; x += width + 5; return r; };
+    l.toStart = next(40); l.back5 = next(40); l.play = next(52); l.fwd5 = next(40); l.toEnd = next(40);
+    l.close = {l.transport.right - 70, l.transport.top, l.transport.right, l.transport.bottom};
+    l.exportButton = {l.close.left - 8 - 130, l.transport.top, l.close.left - 8, l.transport.bottom};
+    x = l.timeline.left + 10;
+    const auto tool = [&](int width) { RECT r{x, l.timeline.top + 8, x + width, l.timeline.top + 36}; x += width + 6; return r; };
+    l.split = tool(60); l.remove = tool(64); l.addPoint = tool(130); l.addEffect = tool(90);
+    l.zoom = {l.timeline.right - 170, l.timeline.top + 14, l.timeline.right - 16, l.timeline.top + 30};
+    const int names = l.timeline.left + 90;
+    l.ruler = {names, l.timeline.top + 44, l.timeline.right - 10, l.timeline.top + 62};
+    l.layer1 = {l.timeline.left + 6, l.ruler.bottom + 4, l.timeline.right - 10, l.ruler.bottom + 48};
+    l.layer2 = {l.timeline.left + 6, l.layer1.bottom + 4, l.timeline.right - 10, l.layer1.bottom + 48};
+    l.layer3 = {l.timeline.left + 6, l.layer2.bottom + 4, l.timeline.right - 10, l.layer2.bottom + 48};
+    l.lanes = {names, l.layer1.top, l.timeline.right - 10, l.layer3.bottom};
     return l;
+}
+
+MyClientReplayEdit::View EditorView(const EditorLayout& l, uint64_t length)
+{
+    MyClientReplayEdit::View v = MyClientReplayEdit::View::Zoomed(editorZoom, 0, l.lanes.left, length, l.lanes.left, l.lanes.right - l.lanes.left);
+    v.fromMs = std::min(editorViewFrom, length > v.spanMs ? length - v.spanMs : 0);
+    return v;
+}
+// Zoom to z keeping the red line where it is (or the middle when it is off screen).
+void EditorSetZoom(double z, const EditorLayout& l, uint64_t length, uint64_t position)
+{
+    const MyClientReplayEdit::View before = EditorView(l, length);
+    int anchorX = before.X(position);
+    if (anchorX < l.lanes.left || anchorX > l.lanes.right) anchorX = (l.lanes.left + l.lanes.right) / 2;
+    const uint64_t anchor = before.T(anchorX, length);
+    editorZoom = std::clamp(z, 0.0, 1.0);
+    editorViewFrom = MyClientReplayEdit::View::Zoomed(editorZoom, anchor, anchorX, length, l.lanes.left, l.lanes.right - l.lanes.left).fromMs;
 }
 
 RECT ExportCancelRect(const EditorLayout& l) { return RECT{l.panel.left + 16, l.panel.top + 150, l.panel.left + 136, l.panel.top + 182}; }
 
 bool In(const RECT& r, int x, int y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
-
-int TimelineX(const EditorLayout& l, uint64_t t, uint64_t length)
-{
-    if (!length) return l.track.left;
-    return l.track.left + static_cast<int>(static_cast<double>(std::min(t, length)) / static_cast<double>(length) * (l.track.right - l.track.left));
-}
-uint64_t TimelineTime(const EditorLayout& l, int x, uint64_t length)
-{
-    const double f = std::clamp(static_cast<double>(x - l.track.left) / std::max(1L, l.track.right - l.track.left), 0.0, 1.0);
-    return static_cast<uint64_t>(f * static_cast<double>(length));
-}
 
 const wchar_t* EaseLabel(MyClientReplayCamera::Ease e)
 {
@@ -9183,13 +10824,14 @@ void OpenReplayEditor()
 {
     if (!ReplayPlayer::Active()) return;
     replayEditorOpen = true;
-    editorPanel = EditorPanel::Point;
-    editorSelected = replayPath.empty() ? -1 : 0;
+    editorExportPanel = false;
+    editorPick = EditorPick::None;
+    editorSelected = editorClip = editorEffect = -1;
     editorNotice.clear();
+    EnsureEditTimeline();
     MinecraftDataProvider::Camera cam{};
     editorHaveFreePose = ReplayPlayer::Get().freeCamera && MinecraftDataProvider::GetCamera(cam);
     if (editorHaveFreePose) editorFreePose = MyClientReplayCamera::Pose{cam.x, cam.y, cam.z, cam.pitch, cam.yaw};
-    if (!exportRangeSet && replayPath.size() >= 2) { exportStartMs = replayPath.front().t; exportEndMs = replayPath.back().t; }
 }
 
 void CloseReplayEditor()
@@ -9197,7 +10839,7 @@ void CloseReplayEditor()
     if (exportRun.phase != ExportRun::Phase::Off && exportRun.phase != ExportRun::Phase::Done && exportRun.phase != ExportRun::Phase::Failed)
         return;   // an export runs: Cancel first
     replayEditorOpen = false;
-    editorDragging = false;
+    editorDragging = editorZoomDragging = false;
     exportRun.phase = ExportRun::Phase::Off;
 }
 
@@ -9208,6 +10850,7 @@ void EditorPointsChanged(uint64_t selectedTime)
     editorSelected = -1;
     for (size_t i = 0; i < replayPath.size(); ++i)
         if (replayPath[i].t == selectedTime) editorSelected = static_cast<int>(i);
+    editorPick = editorSelected >= 0 ? EditorPick::Point : EditorPick::None;
     SaveReplayPath();
     if (replayPath.size() < 2) replayPathAuto = false;
 }
@@ -9224,13 +10867,69 @@ bool EditorMovePoint(int index, uint64_t t)
     return true;
 }
 
+// "+ Camera point": the free camera's place and view at the red line (the same as the point key).
+void EditorAddPoint()
+{
+    const ReplayPlayer::Status st = ReplayPlayer::Get();
+    MinecraftDataProvider::Camera cam{};
+    if (!st.freeCamera) { editorNotice = L"Turn on Free look first (the camera points move the free camera)"; return; }
+    if (!MinecraftDataProvider::GetCamera(cam)) { editorNotice = L"The camera is not known yet"; return; }
+    const MyClientReplayCamera::Keyframe k{st.positionMs, MyClientReplayCamera::Pose{cam.x, cam.y, cam.z, cam.pitch, cam.yaw},
+                                           MyClientReplayCamera::Ease::InOut};
+    if (!MyClientReplayCamera::AddOrReplace(replayPath, k)) { editorNotice = L"At most 64 camera points"; return; }
+    replayPathPlaced.push_back(k.t);
+    EditorPointsChanged(k.t);
+    editorExportPanel = false;
+}
+
+// "+ Effect": a new Effect item at the red line (5 s), chosen.
+void EditorAddEffect()
+{
+    const int i = editTimeline.AddEffect(ReplayPlayer::Get().positionMs);
+    if (i < 0) { editorNotice = L"Too close to the end for an effect"; return; }
+    editorPick = EditorPick::Effect;
+    editorEffect = i;
+    editorExportPanel = false;
+    SaveEditTimeline();
+}
+
+// Delete (the button or the key): the chosen clip, effect or camera point.
 void EditorDeleteSelected()
 {
-    if (editorSelected < 0 || editorSelected >= static_cast<int>(replayPath.size())) return;
+    if (editorPick == EditorPick::Effect)
+    {
+        if (!editTimeline.RemoveEffect(editorEffect)) return;
+        editorEffect = -1;
+        editorPick = EditorPick::None;
+        SaveEditTimeline();
+        return;
+    }
+    if (editorPick == EditorPick::Clip)
+    {
+        if (!editTimeline.Remove(editorClip)) return;
+        editorClip = -1;
+        editorPick = EditorPick::None;
+        SaveEditTimeline();
+        if (editTimeline.clips.empty()) editorNotice = L"Nothing is left to export";
+        return;
+    }
+    if (editorPick != EditorPick::Point || editorSelected < 0 || editorSelected >= static_cast<int>(replayPath.size())) return;
     replayPath.erase(replayPath.begin() + editorSelected);
-    editorSelected = replayPath.empty() ? -1 : std::min(editorSelected, static_cast<int>(replayPath.size()) - 1);
+    editorSelected = -1;
+    editorPick = EditorPick::None;
     SaveReplayPath();
     if (replayPath.size() < 2) replayPathAuto = false;
+}
+
+void EditorSplit()
+{
+    const uint64_t t = ReplayPlayer::Get().positionMs;
+    const int at = editTimeline.ClipAt(t);
+    if (!editTimeline.Split(t)) { editorNotice = at < 0 ? L"Move the red line onto a clip to split it" : L"Too close to the clip's edge"; return; }
+    editorClip = at + 1;   // the part after the cut
+    editorPick = EditorPick::Clip;
+    editorExportPanel = false;
+    SaveEditTimeline();
 }
 
 // The camera files of the playing recording, one after another ("Open" cycles through them).
@@ -9251,7 +10950,8 @@ void EditorOpenNextCamera()
     {
         replayPath = std::move(loaded);
         replayPathPlaced.clear();
-        editorSelected = replayPath.empty() ? -1 : 0;
+        editorSelected = -1;
+        editorPick = EditorPick::None;
         replayPathAuto = replayPath.size() >= 2;
         editorNotice = L"Opened camera \"" + Utf8ToWide(names[at]) + L"\" (" + std::to_wstring(replayPath.size()) + L" points)";
     }
@@ -9309,11 +11009,24 @@ void ExportFail(const std::wstring& why)
     if (!exportRun.path.empty()) std::filesystem::remove(std::filesystem::path(exportRun.path), ec);   // fails while the DLL holds it: fine
 }
 
+// Goes to the start of clip `part` (the frame numbers go on).
+void ExportSeekPart(size_t part)
+{
+    exportRun.part = part;
+    exportRun.inPart = 0;
+    exportRun.sawRewind = false;
+    exportRun.settledSince = 0;
+    exportRun.phase = ExportRun::Phase::Seeking;
+    exportRun.waitingSince = GetTickCount64();
+    ReplayPlayer::SeekTo(exportRun.Part().startMs);
+}
+
 void StartExport()
 {
     const ReplayPlayer::Status st = ReplayPlayer::Get();
-    MyClientReplayExport::Plan plan{exportStartMs, std::min(exportEndMs, st.lengthMs), exportFps};
-    if (!plan.Valid()) { editorNotice = L"Choose an end after the start"; return; }
+    EnsureEditTimeline();
+    const MyClientReplayEdit::JoinedPlan plan = MyClientReplayEdit::JoinedPlan::From(editTimeline, exportFps);
+    if (!plan.Total()) { editorNotice = L"Nothing to export: every clip was deleted"; return; }
     int width = 0, height = 0;
     MyClientReplayExport::OutputSize(static_cast<MyClientReplayExport::Resolution>(exportResolution), ClientWidth(), ClientHeight(), width, height);
     if (width < 16 || height < 16) { editorNotice = L"The game window size is not known"; return; }
@@ -9324,10 +11037,9 @@ void StartExport()
     exportRun = ExportRun{};
     exportRun.id = static_cast<uint32_t>(GetTickCount64() & 0x7FFFFFFF) | 1u;
     exportRun.plan = plan;
-    exportRun.total = plan.FrameCount();
+    exportRun.total = plan.Total();
     exportRun.path = path.wstring();
-    exportRun.startedAt = exportRun.waitingSince = GetTickCount64();
-    exportRun.phase = ExportRun::Phase::Seeking;
+    exportRun.startedAt = GetTickCount64();
     const uint32_t bitrate = MyClientReplayExport::Bitrate(static_cast<MyClientReplayExport::Quality>(exportQuality), width, height, exportFps);
     MinecraftDataProvider::ReplayVideo([&](MyClientReplayVideo::Shared& s) {
         s.exportId = exportRun.id;
@@ -9339,12 +11051,13 @@ void StartExport()
         MyClientReplayVideo::SetPath(s, exportRun.path);
     });
     ReplayPlayer::SetPaused(true);
-    if (!st.freeCamera) ReplayPlayer::SetFreeCamera(true);   // the path moves the free camera
+    if (!st.freeCamera && replayPath.size() >= 2) ReplayPlayer::SetFreeCamera(true);   // the path moves the free camera
     replayPathAuto = replayPath.size() >= 2;
-    ReplayPlayer::SeekTo(plan.startMs);
+    ExportSeekPart(0);
 }
 
-// Once per HUD tick while an export runs: seek to the start, then frame by frame: ask the DLL, wait for it, step.
+// Once per HUD tick while an export runs: seek to a clip's start, then frame by frame: ask the DLL, wait for it, step;
+// at a clip's end, seek to the next clip.
 void TickExport()
 {
     using Phase = ExportRun::Phase;
@@ -9367,14 +11080,14 @@ void TickExport()
     if (now - exportRun.waitingSince > 15000) { ExportFail(L"the game did not answer for 15 s"); return; }
     if (!st.paused) ReplayPlayer::SetPaused(true);
     const bool settled = !st.rewinding && (st.phase == ReplayPlayer::Phase::Playing || st.phase == ReplayPlayer::Phase::Finished) &&
-                         st.freeCamera;
+                         (st.freeCamera || replayPath.size() < 2);
+    const MyClientReplayExport::Plan& part = exportRun.Part();
     switch (exportRun.phase)
     {
     case Phase::Seeking:
     {
         if (st.rewinding) { exportRun.sawRewind = true; exportRun.settledSince = 0; exportRun.waitingSince = now; return; }
-        const bool atStart = settled && (st.positionMs > exportRun.plan.startMs ? st.positionMs - exportRun.plan.startMs
-                                                                                 : exportRun.plan.startMs - st.positionMs) <= 1;
+        const bool atStart = settled && (st.positionMs > part.startMs ? st.positionMs - part.startMs : part.startMs - st.positionMs) <= 1;
         if (!atStart) { exportRun.settledSince = 0; return; }
         if (!exportRun.settledSince) exportRun.settledSince = now;
         // After a reconnect the world loads again: give it time before the first frame (review 2026-11-12).
@@ -9383,9 +11096,10 @@ void TickExport()
     }
         exportRun.phase = Phase::Capturing;
         exportRun.waitingSince = now;
-        MinecraftDataProvider::ReplayVideo([&](MyClientReplayVideo::Shared& live) { live.requestFrame = 0; });
+        MinecraftDataProvider::ReplayVideo([&](MyClientReplayVideo::Shared& live) { live.requestFrame = exportRun.frame; });
         return;
     case Phase::Capturing:
+    {
         if (s.doneFrame != exportRun.frame) return;
         if (exportRun.frame + 1 >= exportRun.total)
         {
@@ -9395,17 +11109,23 @@ void TickExport()
             return;
         }
         ++exportRun.frame;
+        size_t nextPart = 0;
+        uint32_t nextIn = 0;
+        exportRun.plan.Locate(exportRun.frame, nextPart, nextIn);
+        if (nextPart != exportRun.part) { ExportSeekPart(nextPart); return; }
+        exportRun.inPart = nextIn;
         exportRun.phase = Phase::Stepping;
         exportRun.waitingSince = now;
-        ReplayPlayer::Step(exportRun.plan.StepMs());
+        ReplayPlayer::Step(part.StepMs());
         return;
+    }
     case Phase::Stepping:
-        if (static_cast<double>(st.positionMs) > exportRun.plan.TimeOf(exportRun.frame) + exportRun.plan.StepMs() + 1.0 || st.rewinding)
+        if (static_cast<double>(st.positionMs) > part.TimeOf(exportRun.inPart) + part.StepMs() + 1.0 || st.rewinding)
         {
             ExportFail(L"the playback jumped during the export");
             return;
         }
-        if (static_cast<double>(st.positionMs) + 1.0 < std::floor(exportRun.plan.TimeOf(exportRun.frame))) return;
+        if (static_cast<double>(st.positionMs) + 1.0 < std::floor(part.TimeOf(exportRun.inPart))) return;
         exportRun.phase = Phase::Capturing;
         exportRun.waitingSince = now;
         MinecraftDataProvider::ReplayVideo([&](MyClientReplayVideo::Shared& live) { live.requestFrame = exportRun.frame; });
@@ -9427,7 +11147,7 @@ bool ExportFrameTime(double& t)
 {
     if (exportRun.phase != ExportRun::Phase::Capturing && exportRun.phase != ExportRun::Phase::Stepping && exportRun.phase != ExportRun::Phase::Seeking)
         return false;
-    t = exportRun.plan.TimeOf(exportRun.phase == ExportRun::Phase::Seeking ? 0 : exportRun.frame);
+    t = exportRun.Part().TimeOf(exportRun.phase == ExportRun::Phase::Seeking ? 0 : exportRun.inPart);
     return true;
 }
 
@@ -9443,29 +11163,84 @@ void PublishEditorPreview()
     const int w = ClientWidth(), h = ClientHeight();
     const bool on = replayEditorOpen && inGameDrawing && w > 0 && h > 0 && !hideAllUi && !menuOpen;
     const EditorLayout l = EditorRects(w, h);
+    // The Look of the clip at the red line (during an export: at the frame being written); none outside the editor.
+    const MyClientReplayEdit::Clip* look = nullptr;
+    const MyClientReplayEdit::Effect* fx = nullptr;
+    if (ReplayPlayer::Active() && (replayEditorOpen || ExportRunning()))
+    {
+        double t = 0;
+        const uint64_t at = ExportFrameTime(t) ? static_cast<uint64_t>(t) : ReplayPlayer::Get().positionMs;
+        const int c = editTimeline.ClipAt(at);
+        if (c >= 0) look = &editTimeline.clips[c];
+        const int e = editTimeline.EffectAt(at);
+        if (e >= 0) fx = &editTimeline.effects[e];
+    }
     MinecraftDataProvider::ReplayVideo([&](MyClientReplayVideo::Shared& s) {
         s.hudAt = GetTickCount64();
         s.previewW = on ? static_cast<float>(l.preview.right - l.preview.left) / w : 0.f;
         s.previewH = on ? static_cast<float>(l.preview.bottom - l.preview.top) / h : 0.f;
         s.previewX = on ? static_cast<float>(l.preview.left) / w : 0.f;
         s.previewY = on ? static_cast<float>(l.preview.top) / h : 0.f;
+        s.lookFov = look ? static_cast<float>(look->fov) : 0.f;
+        s.lookHideGui = look && look->hideHud ? 1u : 0u;
+        s.fxColor = fx ? static_cast<uint32_t>(fx->color) : 0u;
+        s.fxBrightness = fx ? fx->brightness / 100.f : 0.f;
+        s.fxSaturation = fx ? fx->saturation / 100.f : 1.f;
+        s.fxVignette = fx ? fx->vignette / 100.f : 0.f;
     });
+    ReplayPlayer::SetTimeOverride(look ? look->timeOfDay : -1);
 }
 
-// The point drag: polled (the button may be let go anywhere).
+// The point and zoom drags: polled (the button may be let go anywhere).
 void PollEditorDrag()
 {
-    if (!editorDragging) return;
-    const ReplayPlayer::Status st = ReplayPlayer::Get();
-    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
-    editorDragging = false;
+    const bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     POINT cursor{};
-    if (!GetCursorPos(&cursor) || !ScreenToClient(overlayWindow, &cursor)) return;
+    const bool haveCursor = GetCursorPos(&cursor) && ScreenToClient(overlayWindow, &cursor);
+    const ReplayPlayer::Status st = ReplayPlayer::Get();
     const EditorLayout l = EditorRects(ClientWidth(), ClientHeight());
-    if (std::abs(cursor.x - editorPressX) < 3) return;   // a click: select only, the time stays
-    const uint64_t t = TimelineTime(l, cursor.x, st.lengthMs);
+    if (editorZoomDragging)
+    {
+        if (haveCursor)
+            EditorSetZoom(static_cast<double>(cursor.x - l.zoom.left) / std::max(1L, l.zoom.right - l.zoom.left), l, st.lengthMs, st.positionMs);
+        if (!down) editorZoomDragging = false;
+        return;
+    }
+    if (!editorDragging || down) return;
+    editorDragging = false;
+    if (!haveCursor || std::abs(cursor.x - editorPressX) < 3) return;   // a click: select only, the time stays
+    const uint64_t t = EditorView(l, st.lengthMs).T(cursor.x, st.lengthMs);
     if (editorSelected >= 0 && t != editorDragFrom && !EditorMovePoint(editorSelected, t))
         editorNotice = L"Too close to another point";
+}
+
+// While editing and playing: a deleted part is skipped (the video will not have it either); after the last clip, pause.
+// Each clip plays at its own speed; closing the editor gives back the speed from before.
+float editorSpeedBefore = 0.f;   // 0: the editor has not changed the speed
+void EditorSkipGaps()
+{
+    const ReplayPlayer::Status st = ReplayPlayer::Get();
+    if (!replayEditorOpen)
+    {
+        if (editorSpeedBefore > 0.f) { if (ReplayPlayer::Active()) ReplayPlayer::SetSpeed(editorSpeedBefore); editorSpeedBefore = 0.f; }
+        return;
+    }
+    if (ExportRunning() || st.rewinding || !st.lengthMs || editTimeline.clips.empty()) return;
+    const int c = editTimeline.ClipAt(st.positionMs);
+    if (c >= 0)
+    {
+        const float want = editTimeline.clips[c].speedPct / 100.f;
+        if (std::fabs(st.speed - want) > 0.01f)
+        {
+            if (editorSpeedBefore <= 0.f) editorSpeedBefore = st.speed;
+            ReplayPlayer::SetSpeed(want);
+        }
+    }
+    if (st.paused) return;
+    const uint64_t next = editTimeline.NextPlayable(st.positionMs);
+    if (next == st.positionMs) return;
+    if (next >= st.lengthMs) ReplayPlayer::SetPaused(true);
+    else ReplayPlayer::SeekTo(next);
 }
 
 void TickReplayEditor()
@@ -9474,12 +11249,30 @@ void TickReplayEditor()
     {
         if (ExportRunning()) ExportFail(L"the playback stopped");
         replayEditorOpen = false;
-        editorDragging = false;
+        editorDragging = editorZoomDragging = false;
     }
+    if (replayEditorOpen) EnsureEditTimeline();
     PollEditorDrag();
+    EditorSkipGaps();
     TickExport();
     PublishEditorPreview();
 }
+
+// The settings side's rows (shared by the drawing and the clicks).
+int EditorRow(const EditorLayout& l, int i) { return l.panel.top + 44 + i * 34; }
+RECT EditorMinus(const EditorLayout& l, int i) { return RECT{l.panel.right - 92, EditorRow(l, i), l.panel.right - 56, EditorRow(l, i) + 28}; }
+RECT EditorPlus(const EditorLayout& l, int i) { return RECT{l.panel.right - 50, EditorRow(l, i), l.panel.right - 14, EditorRow(l, i) + 28}; }
+RECT EditorPanelButton(const EditorLayout& l, int row, int column, int width = 130)
+{
+    const int x = l.panel.left + 16 + column * (width + 8);
+    return RECT{x, EditorRow(l, row), x + width, EditorRow(l, row) + 30};
+}
+
+// A clip's choice buttons (Speed, FOV, Time, Game HUD) sit right of their label.
+RECT EditorChoice(const EditorLayout& l, int row, int i, int width = 62) { RECT r = EditorPanelButton(l, row, i, width); OffsetRect(&r, 110, 0); return r; }
+RECT EditorSpeedButton(const EditorLayout& l, int i) { return EditorChoice(l, 4, i); }
+const wchar_t* const kTimeNames[] = {L"Recorded", L"Morning", L"Noon", L"Sunset", L"Night"};
+std::wstring FovName(int fov) { return fov ? std::to_wstring(fov) : std::wstring(L"Game"); }
 
 // A click in the editor (overlay coordinates). Always taken while it is open.
 void HandleEditorClickAt(int mx, int my)
@@ -9488,89 +11281,148 @@ void HandleEditorClickAt(int mx, int my)
     const EditorLayout l = EditorRects(ClientWidth(), ClientHeight());
     const bool shift = IsKeyDown(VK_SHIFT);
     editorNotice.clear();
-    const bool running = exportRun.phase != ExportRun::Phase::Off && exportRun.phase != ExportRun::Phase::Done &&
-                         exportRun.phase != ExportRun::Phase::Failed;
-    // toolbar
+    const bool running = ExportRunning();
+    const bool finished = exportRun.phase == ExportRun::Phase::Done || exportRun.phase == ExportRun::Phase::Failed;
     if (In(l.close, mx, my)) { if (running) CancelExport(); else CloseReplayEditor(); return; }
     if (running)
     {
         if (In(ExportCancelRect(l), mx, my)) CancelExport();
         return;
     }
+    // transport
     if (In(l.play, mx, my)) { ReplayPlayer::SetPaused(!st.paused); if (st.paused && replayPath.size() >= 2) replayPathAuto = true; return; }
-    if (In(l.back15, mx, my)) { JumpReplay(-15000); return; }
-    if (In(l.back5, mx, my)) { JumpReplay(-5000); return; }
-    if (In(l.fwd5, mx, my)) { JumpReplay(5000); return; }
-    if (In(l.fwd15, mx, my)) { JumpReplay(15000); return; }
-    if (In(l.saveCopy, mx, my)) { EditorSaveCopy(); return; }
-    if (In(l.open, mx, my)) { EditorOpenNextCamera(); return; }
+    if (In(l.back5, mx, my)) { JumpReplay(shift ? -15000 : -5000); return; }
+    if (In(l.fwd5, mx, my)) { JumpReplay(shift ? 15000 : 5000); return; }
+    if (In(l.toStart, mx, my)) { ReplayPlayer::SeekTo(editTimeline.clips.empty() ? 0 : editTimeline.clips.front().from); return; }
+    if (In(l.toEnd, mx, my))
+    {
+        const uint64_t end = editTimeline.clips.empty() ? st.lengthMs : editTimeline.clips.back().to;
+        ReplayPlayer::SeekTo(end > 100 ? end - 100 : 0);
+        return;
+    }
     if (In(l.exportButton, mx, my))
     {
-        if (exportRun.phase == ExportRun::Phase::Done || exportRun.phase == ExportRun::Phase::Failed)
-        { exportRun.phase = ExportRun::Phase::Off; editorPanel = EditorPanel::Export; return; }   // back to the settings
-        editorPanel = editorPanel == EditorPanel::Export ? EditorPanel::Point : EditorPanel::Export;
+        if (finished) { exportRun.phase = ExportRun::Phase::Off; editorExportPanel = true; return; }   // back to the settings
+        editorExportPanel = !editorExportPanel;
         return;
     }
-    if (exportRun.phase == ExportRun::Phase::Done || exportRun.phase == ExportRun::Phase::Failed)
+    // timeline tools
+    if (In(l.split, mx, my)) { EditorSplit(); return; }
+    if (In(l.remove, mx, my)) { EditorDeleteSelected(); return; }
+    if (In(l.addPoint, mx, my)) { EditorAddPoint(); return; }
+    if (In(l.addEffect, mx, my)) { EditorAddEffect(); return; }
+    RECT zoomBand = l.zoom; InflateRect(&zoomBand, 6, 8);
+    if (In(zoomBand, mx, my) && st.lengthMs)
     {
-        if (In(l.panel, mx, my)) return;   // the panel shows the result only (Export goes back to the settings)
+        editorZoomDragging = true;
+        EditorSetZoom(static_cast<double>(mx - l.zoom.left) / std::max(1L, l.zoom.right - l.zoom.left), l, st.lengthMs, st.positionMs);
+        return;
+    }
+    const MyClientReplayEdit::View view = EditorView(l, st.lengthMs);
+    if (st.lengthMs && mx >= l.lanes.left && mx < l.lanes.right)
+    {
+        // layer 2: a camera point (select / drag)
+        if (In(l.layer2, mx, my))
+            for (size_t i = 0; i < replayPath.size(); ++i)
+                if (std::abs(view.X(replayPath[i].t) - mx) <= 8)
+                {
+                    editorPick = EditorPick::Point;
+                    editorSelected = static_cast<int>(i);
+                    editorDragging = true;
+                    editorDragFrom = replayPath[i].t;
+                    editorPressX = mx;
+                    editorExportPanel = false;
+                    return;
+                }
+        // layer 1: a clip (select it; the red line goes there too)
+        if (In(l.layer1, mx, my))
+        {
+            const uint64_t t = view.T(mx, st.lengthMs);
+            const int c = editTimeline.ClipAt(t);
+            if (c >= 0) { editorPick = EditorPick::Clip; editorClip = c; editorExportPanel = false; }
+            ReplayPlayer::SeekTo(t);
+            return;
+        }
+        // layer 3: an effect (select it; the red line goes there too)
+        if (In(l.layer3, mx, my))
+        {
+            const uint64_t t = view.T(mx, st.lengthMs);
+            const int e = editTimeline.EffectAt(t);
+            if (e >= 0) { editorPick = EditorPick::Effect; editorEffect = e; editorExportPanel = false; }
+            ReplayPlayer::SeekTo(t);
+            return;
+        }
+        // the ruler or an empty spot: move the red line
+        if (In(l.ruler, mx, my) || In(l.layer2, mx, my)) { ReplayPlayer::SeekTo(view.T(mx, st.lengthMs)); return; }
     }
 
-    // timeline: a point (select / drag), or a time (jump there)
-    RECT band = l.track; InflateRect(&band, 0, 14);
-    if (In(band, mx, my) && st.lengthMs)
+    // the settings side
+    if (!In(l.panel, mx, my) || finished) return;
+    if (editorExportPanel)
     {
-        for (size_t i = 0; i < replayPath.size(); ++i)
-            if (std::abs(TimelineX(l, replayPath[i].t, st.lengthMs) - mx) <= 7)
-            {
-                editorSelected = static_cast<int>(i);
-                editorDragging = true;
-                editorDragFrom = replayPath[i].t;
-                editorPressX = mx;
-                editorPanel = EditorPanel::Point;
-                return;
-            }
-        ReplayPlayer::SeekTo(TimelineTime(l, mx, st.lengthMs));
+        for (int i = 0; i < 4; ++i) if (In(EditorPanelButton(l, 1, i, 70), mx, my)) exportResolution = i;
+        for (int i = 0; i < 2; ++i) if (In(EditorPanelButton(l, 2, i, 70), mx, my)) exportFps = i ? 60 : 30;
+        for (int i = 0; i < 3; ++i) if (In(EditorPanelButton(l, 3, i, 70), mx, my)) exportQuality = i;
+        if (In(EditorPanelButton(l, 5, 0), mx, my)) StartExport();
+        if (In(EditorPanelButton(l, 5, 1), mx, my)) ShellExecuteW(nullptr, L"open", DefaultVideoFolder().wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
-
-    // right panel
-    const int x = l.panel.left + 16;
-    const auto row = [&](int i) { return l.panel.top + 44 + i * 34; };
-    const auto minus = [&](int i) { return RECT{l.panel.right - 92, row(i), l.panel.right - 56, row(i) + 28}; };
-    const auto plus = [&](int i) { return RECT{l.panel.right - 50, row(i), l.panel.right - 14, row(i) + 28}; };
-    if (editorPanel == EditorPanel::Export)
+    if (editorPick == EditorPick::Effect && editorEffect >= 0 && editorEffect < static_cast<int>(editTimeline.effects.size()))
     {
-        const uint64_t second = shift ? 10000 : 1000;
-        if (In(minus(0), mx, my)) { exportStartMs = exportStartMs > second ? exportStartMs - second : 0; exportRangeSet = true; }
-        else if (In(plus(0), mx, my)) { exportStartMs = std::min(st.lengthMs, exportStartMs + second); exportRangeSet = true; }
-        else if (In(minus(1), mx, my)) { exportEndMs = exportEndMs > second ? exportEndMs - second : 0; exportRangeSet = true; }
-        else if (In(plus(1), mx, my)) { exportEndMs = std::min(st.lengthMs, exportEndMs + second); exportRangeSet = true; }
-        for (int i = 0; i < 4; ++i) if (In(RECT{x + i * 70, row(2), x + i * 70 + 64, row(2) + 28}, mx, my)) exportResolution = i;
-        for (int i = 0; i < 2; ++i) if (In(RECT{x + i * 70, row(3), x + i * 70 + 64, row(3) + 28}, mx, my)) exportFps = i ? 60 : 30;
-        for (int i = 0; i < 3; ++i) if (In(RECT{x + i * 70, row(4), x + i * 70 + 64, row(4) + 28}, mx, my)) exportQuality = i;
-        if (In(RECT{x, row(6), x + 120, row(6) + 32}, mx, my)) StartExport();
-        if (In(RECT{x + 130, row(6), x + 260, row(6) + 32}, mx, my)) ShellExecuteW(nullptr, L"open", DefaultVideoFolder().wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        auto& e = editTimeline.effects[editorEffect];
+        const uint64_t step = shift ? 10000 : 1000;
+        if (In(EditorMinus(l, 0), mx, my)) e.from = e.from > step ? e.from - step : 0;
+        else if (In(EditorPlus(l, 0), mx, my)) e.from = std::min(e.from + step, e.to > MyClientReplayEdit::MinClipMs ? e.to - MyClientReplayEdit::MinClipMs : 0);
+        else if (In(EditorMinus(l, 1), mx, my)) e.to = std::max(e.to > step ? e.to - step : 0, e.from + MyClientReplayEdit::MinClipMs);
+        else if (In(EditorPlus(l, 1), mx, my)) e.to = std::min(st.lengthMs, e.to + step);
+        for (int i = 0; i < 3; ++i) if (In(EditorChoice(l, 2, i, 92), mx, my)) e.color = i;
+        for (int i = 0; i < 5; ++i) if (In(EditorChoice(l, 3, i, 62), mx, my)) e.brightness = MyClientReplayEdit::kBrightness[i];
+        for (int i = 0; i < 5; ++i) if (In(EditorChoice(l, 4, i, 62), mx, my)) e.saturation = MyClientReplayEdit::kSaturation[i];
+        for (int i = 0; i < 3; ++i) if (In(EditorChoice(l, 5, i, 72), mx, my)) e.vignette = MyClientReplayEdit::kVignette[i];
+        if (In(EditorPanelButton(l, 6, 0), mx, my)) { EditorDeleteSelected(); return; }
+        SaveEditTimeline();
         return;
     }
-    if (editorSelected < 0 || editorSelected >= static_cast<int>(replayPath.size())) return;
+    if (editorPick == EditorPick::Clip)
+    {
+        for (int i = 0; i < 5; ++i)
+            if (editorClip >= 0 && editorClip < static_cast<int>(editTimeline.clips.size()) && In(EditorSpeedButton(l, i), mx, my))
+            { editTimeline.clips[editorClip].speedPct = MyClientReplayEdit::kSpeeds[i]; SaveEditTimeline(); return; }
+        if (editorClip >= 0 && editorClip < static_cast<int>(editTimeline.clips.size()))
+        {
+            auto& clip = editTimeline.clips[editorClip];
+            for (int i = 0; i < 6; ++i) if (In(EditorChoice(l, 5, i, 52), mx, my)) { clip.fov = MyClientReplayEdit::kFovs[i]; SaveEditTimeline(); return; }
+            for (int i = 0; i < 5; ++i) if (In(EditorChoice(l, 6, i, 72), mx, my)) { clip.timeOfDay = MyClientReplayEdit::kTimes[i]; SaveEditTimeline(); return; }
+            for (int i = 0; i < 2; ++i) if (In(EditorChoice(l, 7, i, 72), mx, my)) { clip.hideHud = i == 1; SaveEditTimeline(); return; }
+        }
+        if (In(EditorPanelButton(l, 8, 0), mx, my)) { EditorSplit(); return; }
+        if (In(EditorPanelButton(l, 8, 1), mx, my)) { EditorDeleteSelected(); return; }
+        return;
+    }
+    if (editorPick != EditorPick::Point || editorSelected < 0 || editorSelected >= static_cast<int>(replayPath.size()))
+    {
+        // the camera item (nothing chosen): its files
+        if (In(EditorPanelButton(l, 3, 0), mx, my)) EditorSaveCopy();
+        else if (In(EditorPanelButton(l, 3, 1), mx, my)) EditorOpenNextCamera();
+        return;
+    }
     auto& k = replayPath[editorSelected];
     const float block = shift ? 1.f : 0.1f, degree = shift ? 10.f : 1.f;
     const int64_t ms = shift ? 1000 : 100;
-    if (In(minus(0), mx, my)) { EditorMovePoint(editorSelected, k.t > static_cast<uint64_t>(ms) ? k.t - ms : 0) || (editorNotice = L"Too close to another point", true); return; }
-    if (In(plus(0), mx, my)) { EditorMovePoint(editorSelected, std::min(st.lengthMs, k.t + ms)) || (editorNotice = L"Too close to another point", true); return; }
+    if (In(EditorMinus(l, 0), mx, my)) { EditorMovePoint(editorSelected, k.t > static_cast<uint64_t>(ms) ? k.t - ms : 0) || (editorNotice = L"Too close to another point", true); return; }
+    if (In(EditorPlus(l, 0), mx, my)) { EditorMovePoint(editorSelected, std::min(st.lengthMs, k.t + ms)) || (editorNotice = L"Too close to another point", true); return; }
     float* values[5] = {&k.pose.x, &k.pose.y, &k.pose.z, &k.pose.yaw, &k.pose.pitch};
     for (int i = 0; i < 5; ++i)
     {
         const float step = i < 3 ? block : degree;
-        if (In(minus(i + 1), mx, my)) { *values[i] -= step; break; }
-        if (In(plus(i + 1), mx, my)) { *values[i] += step; break; }
+        if (In(EditorMinus(l, i + 1), mx, my)) { *values[i] -= step; break; }
+        if (In(EditorPlus(l, i + 1), mx, my)) { *values[i] += step; break; }
     }
     k.pose.pitch = std::clamp(k.pose.pitch, -90.f, 90.f);
     for (int i = 0; i < 6; ++i)
-        if (In(RECT{x + (i % 3) * 96, row(7) + (i / 3) * 34, x + (i % 3) * 96 + 90, row(7) + (i / 3) * 34 + 28}, mx, my))
-            k.ease = static_cast<MyClientReplayCamera::Ease>(i);
-    if (editorHaveFreePose && In(RECT{x, row(9) + 4, x + 260, row(9) + 34}, mx, my)) k.pose = editorFreePose;
+        if (In(EditorPanelButton(l, 7 + i / 3, i % 3, 96), mx, my)) k.ease = static_cast<MyClientReplayCamera::Ease>(i);
+    if (editorHaveFreePose && In(EditorPanelButton(l, 9, 0, 200), mx, my)) k.pose = editorFreePose;
+    if (In(EditorPanelButton(l, 10, 0, 200), mx, my)) { EditorDeleteSelected(); return; }
     SaveReplayPath();
 }
 
@@ -9579,8 +11431,8 @@ void DrawReplayEditor(HDC hdc, int w, int h)
     if (!replayEditorOpen || w < 400 || h < 300) return;
     const ReplayPlayer::Status st = ReplayPlayer::Get();
     const EditorLayout l = EditorRects(w, h);
-    const COLORREF bg = RGB(24, 22, 28), panel = RGB(34, 32, 40), button = RGB(52, 50, 58), accent = RGB(230, 64, 72), text = RGB(235, 235, 240),
-                   dim = RGB(160, 160, 170);
+    const GlassColors c = GlassTheme();
+    const COLORREF bg = c.panel, card = c.fill, button = c.chip, accent = GlassAccent(), text = c.text, dim = c.muted;
     // background everywhere but the preview box (left clear: the DLL draws the shrunk picture there)
     const auto fill = [&](int x0, int y0, int x1, int y1) { if (x1 > x0 && y1 > y0) DrawRoundBox(hdc, x0, y0, x1 - x0, y1 - y0, 0, bg); };
     fill(0, 0, w, l.preview.top);
@@ -9588,130 +11440,241 @@ void DrawReplayEditor(HDC hdc, int w, int h)
     fill(l.preview.right, l.preview.top, w, l.preview.bottom);
     fill(0, l.preview.bottom, w, h);
     const auto button_ = [&](const RECT& r, const std::wstring& label, bool on) {
-        DrawRoundBox(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, 8, on ? accent : button);
+        DrawRoundBox(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, 6, on ? accent : button);
         DrawTextCentered(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, label, text, 12);
     };
-    // toolbar
-    button_(l.play, st.paused ? L"▶" : L"II", true);
-    button_(l.back15, L"-15", false); button_(l.back5, L"-5", false); button_(l.fwd5, L"+5", false); button_(l.fwd15, L"+15", false);
-    button_(l.saveCopy, L"Save copy", false);
-    button_(l.open, L"Open (" + Utf8ToWide(replayCameraFile.Name()) + L")", false);
-    button_(l.exportButton, L"Export", editorPanel == EditorPanel::Export);
-    button_(l.close, L"Close", false);
-    DrawTextSimple(hdc, l.exportButton.right + 16, 24, ReplayClock(st.positionMs) + L" / " + ReplayClock(st.lengthMs) +
-                   (st.freeCamera ? L"" : L"   (eyes view: the points move the free camera)"), dim, 13);
+    const bool running = ExportRunning();
+    const bool finished = exportRun.phase == ExportRun::Phase::Done || exportRun.phase == ExportRun::Phase::Failed;
+
     // preview frame
-    HBRUSH frame = CreateSolidBrush(RGB(90, 90, 100));
-    RECT outline = l.preview; InflateRect(&outline, 2, 2);
+    HBRUSH frame = CreateSolidBrush(c.line);
+    RECT outline = l.preview; InflateRect(&outline, 1, 1);
     FrameRect(hdc, &outline, frame);
     DeleteObject(frame);
     if (!inGameDrawing) DrawTextSimple(hdc, l.preview.left + 8, l.preview.top + 8, L"Preview: the game shows through (in-game drawing is off)", dim, 12);
 
-    // right panel
-    DrawRoundBox(hdc, l.panel.left, l.panel.top, l.panel.right - l.panel.left, l.panel.bottom - l.panel.top, 10, panel);
+    // transport
+    button_(l.toStart, L"|◀", false); button_(l.back5, L"◀◀", false);
+    button_(l.play, st.paused ? L"▶" : L"II", true);
+    button_(l.fwd5, L"▶▶", false); button_(l.toEnd, L"▶|", false);
+    DrawTextSimple(hdc, l.toEnd.right + 14, l.transport.top + 8, ReplayClock(st.positionMs) + L" / " + ReplayClock(st.lengthMs) +
+                   L"     video " + ReplayClock(editTimeline.VideoMs()), text, 13);
+    button_(l.exportButton, L"Export video", editorExportPanel || running || finished);
+    button_(l.close, running ? L"Cancel" : L"Close", false);
+
+    // the settings side
+    DrawRoundBox(hdc, l.panel.left, l.panel.top, l.panel.right - l.panel.left, l.panel.bottom - l.panel.top, 10, card);
     const int x = l.panel.left + 16;
-    const auto row = [&](int i) { return l.panel.top + 44 + i * 34; };
-    const auto stepper = [&](int i, const std::wstring& label, const std::wstring& value) {
-        DrawTextSimple(hdc, x, row(i) + 6, label, dim, 13);
-        DrawTextSimple(hdc, x + 90, row(i) + 6, value, text, 13);
-        button_(RECT{l.panel.right - 92, row(i), l.panel.right - 56, row(i) + 28}, L"-", false);
-        button_(RECT{l.panel.right - 50, row(i), l.panel.right - 14, row(i) + 28}, L"+", false);
+    const auto title = [&](const std::wstring& s) { DrawTextSimple(hdc, x, l.panel.top + 14, s, text, 15); };
+    const auto label = [&](int i, const std::wstring& name, const std::wstring& value) {
+        DrawTextSimple(hdc, x, EditorRow(l, i) + 6, name, dim, 13);
+        DrawTextSimple(hdc, x + 110, EditorRow(l, i) + 6, value, text, 13);
     };
-    const bool running = exportRun.phase != ExportRun::Phase::Off && exportRun.phase != ExportRun::Phase::Done &&
-                         exportRun.phase != ExportRun::Phase::Failed;
+    const auto stepper = [&](int i, const std::wstring& name, const std::wstring& value) {
+        label(i, name, value);
+        button_(EditorMinus(l, i), L"-", false);
+        button_(EditorPlus(l, i), L"+", false);
+    };
     wchar_t buf[160];
-    if (running || exportRun.phase == ExportRun::Phase::Done || exportRun.phase == ExportRun::Phase::Failed)
+    if (running || finished)
     {
-        DrawTextSimple(hdc, x, l.panel.top + 14, L"Export", text, 15);
+        title(L"Export video");
         const double elapsed = (GetTickCount64() - exportRun.startedAt) / 1000.0;
         const uint32_t done = exportRun.phase == ExportRun::Phase::Done ? exportRun.total : exportRun.frame;
         const double left = MyClientReplayExport::RemainingSeconds(done, exportRun.total, elapsed);
         const int bw = l.panel.right - l.panel.left - 32;
-        DrawRoundBox(hdc, x, l.panel.top + 50, bw, 10, 4, RGB(70, 70, 80));
+        DrawRoundBox(hdc, x, l.panel.top + 50, bw, 10, 4, button);
         if (exportRun.total) DrawRoundBox(hdc, x, l.panel.top + 50, std::max(8, static_cast<int>(bw * static_cast<double>(done) / exportRun.total)), 10, 4, accent);
         swprintf(buf, 160, L"Frame %u / %u    %.0f s so far    %ls", done, exportRun.total, elapsed,
                  left < 0 ? L"time left: ..." : (L"about " + std::to_wstring(static_cast<int>(left + 0.5)) + L" s left").c_str());
         DrawTextSimple(hdc, x, l.panel.top + 72, buf, text, 13);
         if (running)
         {
-            DrawTextSimple(hdc, x, l.panel.top + 100, exportRun.phase == ExportRun::Phase::Seeking ? L"Going to the start..." : L"Writing the video (the game runs frame by frame)", dim, 12);
+            swprintf(buf, 160, L"Clip %zu of %zu", exportRun.part + 1, exportRun.plan.parts.size());
+            DrawTextSimple(hdc, x, l.panel.top + 100, (exportRun.phase == ExportRun::Phase::Seeking ? L"Going to the clip's start...   " : L"Writing the video...   ") + std::wstring(buf), dim, 12);
             button_(ExportCancelRect(l), L"Cancel", true);
         }
         else
+        {
             DrawTextSimple(hdc, x, l.panel.top + 100, (exportRun.phase == ExportRun::Phase::Done ? L"" : L"Stopped: ") + exportRun.message,
                            exportRun.phase == ExportRun::Phase::Done ? RGB(150, 230, 150) : RGB(255, 150, 150), 12);
-        if (!running) { DrawTextSimple(hdc, x, l.panel.top + 124, L"Export: back to the settings.  Close: leave the editor.", dim, 12); }
-    }
-    if (!running && editorPanel == EditorPanel::Export && exportRun.phase != ExportRun::Phase::Done && exportRun.phase != ExportRun::Phase::Failed)
-    {
-        DrawTextSimple(hdc, x, l.panel.top + 14, L"Export a video (picture only, .mp4)", text, 15);
-        stepper(0, L"From", ReplayClock(exportStartMs));
-        stepper(1, L"To", ReplayClock(exportEndMs));
-        const wchar_t* res[4] = {L"720p", L"1080p", L"1440p", L"Window"};
-        for (int i = 0; i < 4; ++i) button_(RECT{x + i * 70, row(2), x + i * 70 + 64, row(2) + 28}, res[i], exportResolution == i);
-        button_(RECT{x, row(3), x + 64, row(3) + 28}, L"30 fps", exportFps == 30);
-        button_(RECT{x + 70, row(3), x + 134, row(3) + 28}, L"60 fps", exportFps == 60);
-        const wchar_t* quality[3] = {L"Low", L"Medium", L"High"};
-        for (int i = 0; i < 3; ++i) button_(RECT{x + i * 70, row(4), x + i * 70 + 64, row(4) + 28}, quality[i], exportQuality == i);
-        DrawTextSimple(hdc, x, row(5) + 6, L"To: " + DefaultVideoFolder().wstring(), dim, 12);
-        button_(RECT{x, row(6), x + 120, row(6) + 32}, L"Start", true);
-        button_(RECT{x + 130, row(6), x + 260, row(6) + 32}, L"Open folder", false);
-        DrawTextSimple(hdc, x, row(7) + 6, L"Frame Generation pauses during the export. Takes longer than the video.", dim, 11);
-    }
-    else if (!running && exportRun.phase != ExportRun::Phase::Done && exportRun.phase != ExportRun::Phase::Failed)
-    {
-        if (editorSelected < 0 || editorSelected >= static_cast<int>(replayPath.size()))
-            DrawTextSimple(hdc, x, l.panel.top + 14, replayPath.empty() ? L"No camera points: free camera + P adds one" : L"Click a point on the timeline", dim, 13);
-        else
-        {
-            const auto& k = replayPath[editorSelected];
-            DrawTextSimple(hdc, x, l.panel.top + 14, L"Point " + std::to_wstring(editorSelected + 1) + L" of " + std::to_wstring(replayPath.size()) +
-                           L"   (Shift: bigger steps, Delete: remove)", text, 13);
-            const auto f = [&](float v) { swprintf(buf, 160, L"%.2f", v); return std::wstring(buf); };
-            stepper(0, L"Time", ReplayClock(k.t));
-            stepper(1, L"X", f(k.pose.x)); stepper(2, L"Y", f(k.pose.y)); stepper(3, L"Z", f(k.pose.z));
-            stepper(4, L"Turn", f(k.pose.yaw)); stepper(5, L"Up/Down", f(k.pose.pitch));
-            DrawTextSimple(hdc, x, row(6) + 8, L"Movement to the next point", dim, 13);
-            for (int i = 0; i < 6; ++i)
-                button_(RECT{x + (i % 3) * 96, row(7) + (i / 3) * 34, x + (i % 3) * 96 + 90, row(7) + (i / 3) * 34 + 28},
-                        EaseLabel(static_cast<MyClientReplayCamera::Ease>(i)), static_cast<int>(k.ease) == i);
-            if (editorHaveFreePose) button_(RECT{x, row(9) + 4, x + 260, row(9) + 34}, L"Use the free camera's place", false);
+            DrawTextSimple(hdc, x, l.panel.top + 124, L"Export video: back to the settings.  Close: leave the editor.", dim, 12);
         }
+    }
+    else if (editorExportPanel)
+    {
+        title(L"Export video (picture only, .mp4)");
+        label(0, L"Length", ReplayClock(editTimeline.VideoMs()) + L"  (" + std::to_wstring(editTimeline.clips.size()) + L" clips joined)");
+        const wchar_t* res[4] = {L"720p", L"1080p", L"1440p", L"Window"};
+        for (int i = 0; i < 4; ++i) button_(EditorPanelButton(l, 1, i, 70), res[i], exportResolution == i);
+        button_(EditorPanelButton(l, 2, 0, 70), L"30 fps", exportFps == 30);
+        button_(EditorPanelButton(l, 2, 1, 70), L"60 fps", exportFps == 60);
+        const wchar_t* quality[3] = {L"Low", L"Medium", L"High"};
+        for (int i = 0; i < 3; ++i) button_(EditorPanelButton(l, 3, i, 70), quality[i], exportQuality == i);
+        DrawTextSimple(hdc, x, EditorRow(l, 4) + 6, L"To: " + DefaultVideoFolder().wstring(), dim, 12);
+        button_(EditorPanelButton(l, 5, 0), L"Start", true);
+        button_(EditorPanelButton(l, 5, 1), L"Open folder", false);
+        DrawTextSimple(hdc, x, EditorRow(l, 6) + 6, L"Frame Generation pauses during the export. It takes longer than the video.", dim, 11);
+    }
+    else if (editorPick == EditorPick::Effect && editorEffect >= 0 && editorEffect < static_cast<int>(editTimeline.effects.size()))
+    {
+        const auto& e = editTimeline.effects[editorEffect];
+        title(L"Effect  (layer 3)");
+        stepper(0, L"Start", ReplayClock(e.from));
+        stepper(1, L"End", ReplayClock(e.to));
+        const wchar_t* colors[3] = {L"Normal", L"Black & white", L"Sepia"};
+        DrawTextSimple(hdc, x, EditorRow(l, 2) + 6, L"Color", dim, 13);
+        for (int i = 0; i < 3; ++i) button_(EditorChoice(l, 2, i, 92), colors[i], e.color == i);
+        DrawTextSimple(hdc, x, EditorRow(l, 3) + 6, L"Brightness", dim, 13);
+        for (int i = 0; i < 5; ++i)
+        {
+            const int v = MyClientReplayEdit::kBrightness[i];
+            button_(EditorChoice(l, 3, i, 62), (v > 0 ? L"+" : L"") + std::to_wstring(v), e.brightness == v);
+        }
+        DrawTextSimple(hdc, x, EditorRow(l, 4) + 6, L"Saturation", dim, 13);
+        for (int i = 0; i < 5; ++i)
+            button_(EditorChoice(l, 4, i, 62), std::to_wstring(MyClientReplayEdit::kSaturation[i]) + L"%", e.saturation == MyClientReplayEdit::kSaturation[i]);
+        const wchar_t* vignettes[3] = {L"Off", L"Low", L"High"};
+        DrawTextSimple(hdc, x, EditorRow(l, 5) + 6, L"Vignette", dim, 13);
+        for (int i = 0; i < 3; ++i) button_(EditorChoice(l, 5, i, 72), vignettes[i], e.vignette == MyClientReplayEdit::kVignette[i]);
+        button_(EditorPanelButton(l, 6, 0), L"Delete effect", false);
+        DrawTextSimple(hdc, x, EditorRow(l, 7) + 6, L"Shown on the preview and in the video while the red line is inside it.", dim, 12);
+    }
+    else if (editorPick == EditorPick::Clip && editorClip >= 0 && editorClip < static_cast<int>(editTimeline.clips.size()))
+    {
+        const auto& clip = editTimeline.clips[editorClip];
+        title(L"Recording  (layer 1)");
+        label(0, L"Clip", std::to_wstring(editorClip + 1) + L" of " + std::to_wstring(editTimeline.clips.size()));
+        label(1, L"Start", ReplayClock(clip.from));
+        label(2, L"End", ReplayClock(clip.to));
+        label(3, L"Length", ReplayClock(clip.to - clip.from) + L"  (in the video " +
+              ReplayClock(static_cast<uint64_t>((clip.to - clip.from) * 100.0 / clip.speedPct + 0.5)) + L")");
+        DrawTextSimple(hdc, x, EditorRow(l, 4) + 6, L"Speed", dim, 13);
+        for (int i = 0; i < 5; ++i)
+            button_(EditorSpeedButton(l, i), std::to_wstring(MyClientReplayEdit::kSpeeds[i]) + L"%", clip.speedPct == MyClientReplayEdit::kSpeeds[i]);
+        DrawTextSimple(hdc, x, EditorRow(l, 5) + 6, L"FOV", dim, 13);
+        for (int i = 0; i < 6; ++i) button_(EditorChoice(l, 5, i, 52), FovName(MyClientReplayEdit::kFovs[i]), clip.fov == MyClientReplayEdit::kFovs[i]);
+        DrawTextSimple(hdc, x, EditorRow(l, 6) + 6, L"Time of day", dim, 13);
+        for (int i = 0; i < 5; ++i) button_(EditorChoice(l, 6, i, 72), kTimeNames[i], clip.timeOfDay == MyClientReplayEdit::kTimes[i]);
+        DrawTextSimple(hdc, x, EditorRow(l, 7) + 6, L"Game HUD", dim, 13);
+        button_(EditorChoice(l, 7, 0, 72), L"Show", !clip.hideHud);
+        button_(EditorChoice(l, 7, 1, 72), L"Hide", clip.hideHud);
+        button_(EditorPanelButton(l, 8, 0), L"Split here", false);
+        button_(EditorPanelButton(l, 8, 1), L"Delete clip", false);
+        DrawTextSimple(hdc, x, EditorRow(l, 9) + 6, L"Split cuts at the red line (both parts keep these settings). The video joins the clips that are left.", dim, 12);
+    }
+    else if (editorPick == EditorPick::Point && editorSelected >= 0 && editorSelected < static_cast<int>(replayPath.size()))
+    {
+        const auto& k = replayPath[editorSelected];
+        title(L"Camera point " + std::to_wstring(editorSelected + 1) + L" of " + std::to_wstring(replayPath.size()) + L"  (layer 2)");
+        const auto f = [&](float v) { swprintf(buf, 160, L"%.2f", v); return std::wstring(buf); };
+        stepper(0, L"Time", ReplayClock(k.t));
+        stepper(1, L"X", f(k.pose.x)); stepper(2, L"Y", f(k.pose.y)); stepper(3, L"Z", f(k.pose.z));
+        stepper(4, L"Yaw", f(k.pose.yaw)); stepper(5, L"Pitch", f(k.pose.pitch));
+        DrawTextSimple(hdc, x, EditorRow(l, 6) + 8, L"Motion to the next point   (Shift: bigger steps)", dim, 13);
+        for (int i = 0; i < 6; ++i)
+            button_(EditorPanelButton(l, 7 + i / 3, i % 3, 96), EaseLabel(static_cast<MyClientReplayCamera::Ease>(i)), static_cast<int>(k.ease) == i);
+        if (editorHaveFreePose) button_(EditorPanelButton(l, 9, 0, 200), L"Use the free camera's view", false);
+        button_(EditorPanelButton(l, 10, 0, 200), L"Delete point", false);
+    }
+    else
+    {
+        title(L"Camera  \"" + Utf8ToWide(replayCameraFile.Name()) + L"\"  (layer 2)");
+        label(0, L"Points", std::to_wstring(replayPath.size()));
+        DrawTextSimple(hdc, x, EditorRow(l, 1) + 6, L"Click a clip or a point on the timeline to change it.", dim, 12);
+        DrawTextSimple(hdc, x, EditorRow(l, 2) + 6, L"+ Camera point adds the free camera's view at the red line.", dim, 12);
+        button_(EditorPanelButton(l, 3, 0), L"Save copy", false);
+        button_(EditorPanelButton(l, 3, 1), L"Next camera", false);
     }
     if (!editorNotice.empty()) DrawTextSimple(hdc, l.panel.left + 16, l.panel.bottom - 24, editorNotice, RGB(255, 210, 120), 12);
 
     // timeline
-    DrawRoundBox(hdc, l.timeline.left, l.timeline.top, l.timeline.right - l.timeline.left, l.timeline.bottom - l.timeline.top, 10, panel);
-    DrawTextSimple(hdc, l.timeline.left + 16, l.timeline.top + 12, L"Timeline   camera \"" + Utf8ToWide(replayCameraFile.Name()) + L"\"   " +
-                   std::to_wstring(replayPath.size()) + L" points", text, 13);
-    DrawRoundBox(hdc, l.track.left, l.track.top, l.track.right - l.track.left, l.track.bottom - l.track.top, 4, RGB(70, 70, 80));
-    if (st.lengthMs)
+    DrawRoundBox(hdc, l.timeline.left, l.timeline.top, l.timeline.right - l.timeline.left, l.timeline.bottom - l.timeline.top, 10, card);
+    button_(l.split, L"Split", false);
+    button_(l.remove, L"Delete", false);
+    button_(l.addPoint, L"+ Camera point", false);
+    button_(l.addEffect, L"+ Effect", false);
+    DrawTextSimple(hdc, l.zoom.left - 44, l.zoom.top, L"zoom", dim, 12);
+    DrawRoundBox(hdc, l.zoom.left, (l.zoom.top + l.zoom.bottom) / 2 - 2, l.zoom.right - l.zoom.left, 4, 2, button);
+    const int knob = l.zoom.left + static_cast<int>(editorZoom * (l.zoom.right - l.zoom.left));
+    DrawRoundBox(hdc, knob - 7, (l.zoom.top + l.zoom.bottom) / 2 - 7, 14, 14, 7, accent);
+    const auto layerName = [&](const RECT& r, const wchar_t* name) {
+        DrawRoundBox(hdc, r.left, r.top, l.lanes.left - r.left - 4, r.bottom - r.top, 4, button);
+        DrawTextCentered(hdc, r.left, r.top, l.lanes.left - r.left - 4, r.bottom - r.top, name, dim, 12);
+        DrawRoundBox(hdc, l.lanes.left, r.bottom, l.lanes.right - l.lanes.left, 1, 0, c.line);
+    };
+    layerName(l.layer1, L"Layer 1");
+    layerName(l.layer2, L"Layer 2");
+    layerName(l.layer3, L"Layer 3");
+    if (!st.lengthMs) return;
+    const MyClientReplayEdit::View view = EditorView(l, st.lengthMs);
+    const auto clampX = [&](int px) { return std::clamp<int>(px, l.lanes.left, l.lanes.right); };
+    // the ruler: about one mark per 90 pixels, on round times
     {
-        for (uint64_t s = 0; s <= st.lengthMs; s += st.lengthMs > 600000 ? 60000 : st.lengthMs > 120000 ? 15000 : 5000)
+        const uint64_t steps[] = {1000, 2000, 5000, 10000, 15000, 30000, 60000, 120000, 300000, 600000};
+        uint64_t step = steps[9];
+        for (uint64_t s : steps) if (static_cast<double>(s) / view.spanMs * view.width >= 90) { step = s; break; }
+        for (uint64_t s = view.fromMs / step * step; s <= view.fromMs + view.spanMs; s += step)
         {
-            const int tx = TimelineX(l, s, st.lengthMs);
-            DrawRoundBox(hdc, tx, l.track.bottom + 4, 1, 6, 0, dim);
-            DrawTextSimple(hdc, tx + 3, l.track.bottom + 8, ReplayClock(s), dim, 10);
+            const int tx = view.X(s);
+            if (tx < l.lanes.left || tx > l.lanes.right) continue;
+            DrawRoundBox(hdc, tx, l.ruler.top, 1, 8, 0, dim);
+            DrawTextSimple(hdc, tx + 3, l.ruler.top, ReplayClock(s), dim, 10);
         }
-        if (editorPanel == EditorPanel::Export && exportEndMs > exportStartMs)
-        {
-            const int a = TimelineX(l, exportStartMs, st.lengthMs), b = TimelineX(l, exportEndMs, st.lengthMs);
-            DrawRoundBox(hdc, a, l.track.top - 18, std::max(2, b - a), 6, 2, RGB(120, 160, 230));
-        }
+    }
+    // layer 1: the clips
+    for (size_t i = 0; i < editTimeline.clips.size(); ++i)
+    {
+        const auto& clip = editTimeline.clips[i];
+        const int a = clampX(view.X(clip.from)), b = clampX(view.X(clip.to));
+        if (b - a < 2) continue;
+        const bool chosen = editorPick == EditorPick::Clip && static_cast<int>(i) == editorClip;
+        const RECT r{a + 1, l.layer1.top + 4, b - 1, l.layer1.bottom - 4};
+        if (chosen) DrawRoundBox(hdc, r.left - 2, r.top - 2, r.right - r.left + 4, r.bottom - r.top + 4, 7, text);
+        DrawRoundBox(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, 5, MixRgb(c.chip, accent, chosen ? 75 : 50));
+        if (r.right - r.left > 80)
+            DrawTextSimple(hdc, r.left + 8, r.top + 11, clip.speedPct == 100 ? std::wstring(L"Recording") : L"Recording  " + std::to_wstring(clip.speedPct) + L"%", text, 12);
+    }
+    // layer 2: the camera item from the first to the last point, the points on it
+    if (!replayPath.empty())
+    {
+        const int a = clampX(view.X(replayPath.front().t)), b = clampX(view.X(replayPath.back().t));
+        const COLORREF purple = RGB(120, 80, 170);
+        if (b - a >= 2) DrawRoundBox(hdc, a, l.layer2.top + 4, b - a, l.layer2.bottom - l.layer2.top - 8, 5, purple);
+        if (b - a > 90) DrawTextSimple(hdc, a + 14, l.layer2.top + 5, L"Camera", text, 11);
+        const int my = (l.layer2.top + l.layer2.bottom) / 2 + 4;
         for (size_t i = 0; i < replayPath.size(); ++i)
         {
-            int px = TimelineX(l, replayPath[i].t, st.lengthMs);
+            int px = view.X(replayPath[i].t);
             if (editorDragging && static_cast<int>(i) == editorSelected)
             {
                 POINT cursor{};
-                if (GetCursorPos(&cursor) && ScreenToClient(overlayWindow, &cursor)) px = std::clamp<int>(cursor.x, l.track.left, l.track.right);
+                if (GetCursorPos(&cursor) && ScreenToClient(overlayWindow, &cursor)) px = cursor.x;
             }
-            const bool selected = static_cast<int>(i) == editorSelected;
-            DrawRoundBox(hdc, px - 6, l.track.top - 6, 12, 24, 4, selected ? RGB(255, 210, 120) : RGB(235, 235, 245));
+            if (px < l.lanes.left || px > l.lanes.right) continue;
+            const bool chosen = editorPick == EditorPick::Point && static_cast<int>(i) == editorSelected;
+            const COLORREF col = chosen ? RGB(255, 210, 120) : RGB(240, 240, 250);
+            const float xs[4] = {float(px), float(px + 8), float(px), float(px - 8)};
+            const float ys[4] = {float(my - 8), float(my), float(my + 8), float(my)};
+            FillPolygonSmooth(hdc, xs, ys, 4, col);
         }
-        const int now = TimelineX(l, st.positionMs, st.lengthMs);
-        DrawRoundBox(hdc, now - 1, l.track.top - 14, 3, 40, 0, accent);
     }
+    // layer 3: the effects
+    for (size_t i = 0; i < editTimeline.effects.size(); ++i)
+    {
+        const auto& e = editTimeline.effects[i];
+        const int a = clampX(view.X(e.from)), b = clampX(view.X(e.to));
+        if (b - a < 2) continue;
+        const bool chosen = editorPick == EditorPick::Effect && static_cast<int>(i) == editorEffect;
+        const RECT r{a + 1, l.layer3.top + 4, b - 1, l.layer3.bottom - 4};
+        if (chosen) DrawRoundBox(hdc, r.left - 2, r.top - 2, r.right - r.left + 4, r.bottom - r.top + 4, 7, text);
+        DrawRoundBox(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, 5, RGB(150, 110, 40));
+        const wchar_t* names[3] = {L"Effect", L"Black & white", L"Sepia"};
+        if (r.right - r.left > 70) DrawTextSimple(hdc, r.left + 8, r.top + 11, names[std::clamp(e.color, 0, 2)], text, 12);
+    }
+    // the red line
+    const int now = view.X(st.positionMs);
+    if (now >= l.lanes.left && now <= l.lanes.right) DrawRoundBox(hdc, now - 1, l.ruler.top, 2, l.lanes.bottom - l.ruler.top, 0, RGB(255, 90, 90));
 }
 
 // The bar's keys, once per HUD tick while a recording plays and the game has the focus.
@@ -9743,14 +11706,23 @@ void PollReplayKeys(bool usable)
 void DrawReplayPlaybackBar(HDC hdc)
 {
     if (menuOpen) return;
-    if (!ReplayPlayer::Active())
+    const bool active = ReplayPlayer::Active();
+    const std::wstring warning = active ? ReplayPlayer::Get().warning : std::wstring{};
+    if (!active || !warning.empty())
     {
-        // Why the last playback did not start or ended early, for 10 s.
-        if (replayBarMessage.empty() || GetTickCount64() - replayBarMessageAt > 10000) return;
+        // Playback warnings remain visible through joining, playing, pause and Finished.
+        // An inactive playback retains the existing 10-second error message policy.
+        const std::wstring message = active ? L"Replay warning: " + warning : replayBarMessage;
+        if (message.empty() || (!active && GetTickCount64() - replayBarMessageAt > 10000)) return;
         RECT r = HomeReplaysButtonRect();
         if (OnHomeScreen()) OffsetRect(&r, 0, 36);   // under the Replays button
-        DrawRoundBox(hdc, r.left, r.top, 560, 28, 7, RGB(28,24,28));
-        DrawTextSimple(hdc, r.left + 10, r.top + 6, replayBarMessage, RGB(255,150,150), 13);
+        HFONT old = static_cast<HFONT>(SelectObject(hdc, UiFont(13)));
+        RECT text{r.left + 10, r.top + 6, r.left + 550, r.top + 6};
+        DrawTextW(hdc, message.c_str(), -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        DrawRoundBox(hdc, r.left, r.top, 560, text.bottom - text.top + 12, 7, RGB(28,24,28));
+        SetTextColor(hdc, RGB(255,150,150)); SetBkMode(hdc, TRANSPARENT);
+        DrawTextW(hdc, message.c_str(), -1, &text, DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(hdc, old);
         return;
     }
     return;   // while playing: the bar at the bottom (DrawReplayTimeline)
@@ -9880,21 +11852,32 @@ RECT HomeReplaysButtonRect()
 }
 
 // Where a press counts. 2026-11-19 (test60, 125%): presses on the drawn button's top and middle mapped to y 52 and 58,
-// its bottom edge to 66, below the 31-59 rectangle, so the bottom of the button did nothing. Below 100% the hit area
-// keeps the drawn size; above it, it grows downward by the scale's extra share of the height, plus a few pixels.
+// its bottom edge to 66, below the 31-59 rectangle: the button is seen lower than it is drawn (see below).
+extern bool inGameDrawing;
 RECT HomeReplaysHitRect()
 {
+    // The drawn rectangle and a few pixels around it, in the same pixels as the cursor (OverlayCursorLogical).
     RECT r = HomeReplaysButtonRect();
-    double scale = 1.0;
-    POINT ignored{};
-    if (!OverlayCursorClient(ignored, &scale) || !(scale > 1.0) || scale > 3.0) scale = 1.0;
-    r.bottom += LONG(std::lround((r.bottom - r.top) * (scale - 1.0))) + 6;
+    // 2026-11-20 author report: the button showed below where it reacted. With in-game drawing the whole overlay
+    // picture (the game window, title bar and borders included) is stretched by the DLL onto the game's back buffer
+    // (the client area only), so in a window the button is seen lower than the overlay rectangle it was drawn at.
+    // Where it is seen: overlay point -> client area, by the same stretch. Since 2026-11-28 the overlay covers the client
+    // area only (the main loop), so this maps a point to itself; kept for a frame where the two still differ.
+    RECT window{}, client{};
+    POINT origin{0, 0};
+    if (inGameDrawing && overlayWindow && minecraftWindow && GetClientRect(overlayWindow, &window) && GetClientRect(minecraftWindow, &client) &&
+        window.right > 0 && window.bottom > 0 && ClientToScreen(minecraftWindow, &origin) && ScreenToClient(overlayWindow, &origin)) {
+        const double sx = double(client.right) / window.right, sy = double(client.bottom) / window.bottom;
+        r = RECT{origin.x + LONG(std::lround(r.left * sx)), origin.y + LONG(std::lround(r.top * sy)),
+                 origin.x + LONG(std::lround(r.right * sx)), origin.y + LONG(std::lround(r.bottom * sy))};
+    }
+    InflateRect(&r, 3, 3);
     return r;
 }
 
 void DrawHomeReplaysButton(HDC hdc)
 {
-    if (menuOpen || !OnHomeScreen())
+    if (!HudRelease::kReplay || menuOpen || !OnHomeScreen())
         return;
     const RECT r = HomeReplaysButtonRect();
     DrawRoundBox(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, 7, RGB(28,24,28));
@@ -9972,6 +11955,7 @@ enum LiteKey
     LitePriority, LiteThrottle, LiteGpu,
     LiteNoSkyFull, LiteBehind, LiteBlockEntities, LiteBlockEntityDistance, LiteVertical, LiteVerticalRows,
     LiteFpsLimit, LiteFpsLimitValue,
+    LiteWalls, LiteWallPlayers,
     LiteNone
 };
 struct LiteRow { LiteRowKind kind; int key; const wchar_t* label; };
@@ -10002,6 +11986,8 @@ const std::vector<LiteRow>& LiteRows()
         {LiteRowKind::Slider, LitePlayerDistance, L"Player distance"},
         {LiteRowKind::Switch, LiteNameTags, L"No name tags"},
         {LiteRowKind::Switch, LiteBehind, L"Skip entities behind you"},
+        {LiteRowKind::Switch, LiteWalls, L"Skip entities behind walls"},
+        {LiteRowKind::Switch, LiteWallPlayers, L"Players too"},
         {LiteRowKind::Switch, LiteBlockEntities, L"No far block entities"},
         {LiteRowKind::Slider, LiteBlockEntityDistance, L"Block entity distance"},
         {LiteRowKind::Header, LiteNone, L"Render distance"},
@@ -10045,6 +12031,8 @@ bool* LiteSwitchPtr(int key)
     case LiteFpsLimit: return &liteFpsLimit;
     case LiteNoSkyFull: return &liteNoSkyFull;
     case LiteBehind: return &liteCullBehind;
+    case LiteWalls: return &liteCullWalls;
+    case LiteWallPlayers: return &liteCullWallPlayers;
     case LiteBlockEntities: return &liteBlockEntityLimit;
     case LiteVertical: return &liteVerticalLimit;
     default: return nullptr;
@@ -10069,9 +12057,37 @@ bool LiteRowActive(int key)
     case LiteBlockEntityDistance: return liteBlockEntityLimit;
     case LiteVerticalRows: return liteVerticalLimit;
     case LiteFpsLimitValue: return liteFpsLimit;
+    case LiteWallPlayers: return liteCullWalls;
     default: return true;
     }
 }
+
+// A row's own settings: shown under it only while its arrow is open (2026-12-20: rows are no longer indented).
+// -1 = a row of its own.
+int LiteParentOf(int key)
+{
+    switch (key)
+    {
+    case LiteEntityDistance: case LiteMobs: case LiteItems: case LiteMisc: return LiteEntities;
+    case LitePlayerDistance: return LitePlayers;
+    case LiteBlockEntityDistance: return LiteBlockEntities;
+    case LiteRenderDistance: return LiteRender;
+    case LiteVerticalRows: return LiteVertical;
+    case LiteFpsLimitValue: return LiteFpsLimit;
+    case LiteWallPlayers: return LiteWalls;
+    default: return -1;
+    }
+}
+bool LiteHasChildren(int key)
+{
+    for (int k = 0; k < LiteNone; k++)
+        if (LiteParentOf(k) == key) return true;
+    return false;
+}
+// Whose arrow is open (bit = row id). Kept while the client runs, closed again at start (like Hive Utils).
+uint64_t liteOpen = 0;
+bool LiteOpen(int key) { return ((liteOpen >> key) & 1) != 0; }
+static_assert(LiteNone <= 64, "liteOpen has one bit per Optimization row");
 
 // Sliders: the value, its range and its unit.
 struct LiteSliderInfo { int* value; int min, max, step; const wchar_t* unit; };
@@ -10194,30 +12210,33 @@ struct LiteValues
     bool entities; int entityDistance; bool mobs, items, misc, players; int playerDistance; bool nameTags;
     bool render; int renderDistance;
     bool priority, throttle, gpu;
+    bool walls, wallPlayers;
 };
 
 LiteValues CurrentLiteValues()
 {
     return {liteClouds, liteSky, liteFog, liteWeather, liteNoShadows, liteNoParticles, liteNoCrit, liteNoPotion,
             liteEntityLimit, liteEntityDistance, liteCullMobs, liteCullItems, liteCullMisc, litePlayerLimit, litePlayerDistance,
-            liteNoNameTags, liteRenderEnabled, liteRenderDistance, liteHighPriority, liteNoThrottle, liteGpuPriority};
+            liteNoNameTags, liteRenderEnabled, liteRenderDistance, liteHighPriority, liteNoThrottle, liteGpuPriority,
+            liteCullWalls, liteCullWallPlayers};
 }
 
 // Off: nothing. Low: the cheap wins that barely change the look. Balanced: also shadows, potion swirls and
-// mobs farther than 64 blocks. Max: everything that costs frames (name tags stay: they matter in a fight).
+// mobs farther than 64 blocks. Max: everything that costs frames, actors behind walls too (name tags stay: they matter
+// in a fight, so players behind walls stay as well).
 LiteValues LitePresetValues(int preset)
 {
     switch (preset)
     {
     case 1:  return {true, false, false, true, false, false, false, false,
-                     true, 96, false, true, true, false, 64, false, false, liteRenderDistance, true, true, false};
+                     true, 96, false, true, true, false, 64, false, false, liteRenderDistance, true, true, false, false, false};
     case 2:  return {true, false, false, true, true, false, false, true,
-                     true, 64, true, true, true, false, 64, false, false, liteRenderDistance, true, true, true};
+                     true, 64, true, true, true, false, 64, false, false, liteRenderDistance, true, true, true, false, false};
     case 3:  return {true, true, true, true, true, true, true, true,
-                     true, 32, true, true, true, true, 64, false, true, 8, true, true, true};
+                     true, 32, true, true, true, true, 64, false, true, 8, true, true, true, true, false};
     default: return {false, false, false, false, false, false, false, false,
                      false, liteEntityDistance, liteCullMobs, liteCullItems, liteCullMisc, false, litePlayerDistance,
-                     false, false, liteRenderDistance, false, false, false};
+                     false, false, liteRenderDistance, false, false, false, false, liteCullWallPlayers};
     }
 }
 
@@ -10229,7 +12248,8 @@ bool SameLiteValues(const LiteValues& a, const LiteValues& b)
            (!a.entities || (a.entityDistance == b.entityDistance && a.mobs == b.mobs && a.items == b.items && a.misc == b.misc)) &&
            a.players == b.players && (!a.players || a.playerDistance == b.playerDistance) && a.nameTags == b.nameTags &&
            a.render == b.render && (!a.render || a.renderDistance == b.renderDistance) &&
-           a.priority == b.priority && a.throttle == b.throttle && a.gpu == b.gpu;
+           a.priority == b.priority && a.throttle == b.throttle && a.gpu == b.gpu &&
+           a.walls == b.walls && (!a.walls || a.wallPlayers == b.wallPlayers);
 }
 
 // The preset the settings match now, or -1 (Custom).
@@ -10252,6 +12272,7 @@ void ApplyLitePreset(int preset)
     litePlayerLimit = v.players; litePlayerDistance = v.playerDistance; liteNoNameTags = v.nameTags;
     liteRenderEnabled = v.render; liteRenderDistance = v.renderDistance;
     liteHighPriority = v.priority; liteNoThrottle = v.throttle; liteGpuPriority = v.gpu;
+    liteCullWalls = v.walls; liteCullWallPlayers = v.wallPlayers;
     if (liteEnabled) ApplyLite();
     if (renderChanged) RequestRenderDistance();
     SaveConfig();
@@ -10509,7 +12530,6 @@ void DragLiteSlider(int mx, bool done)
 // Top-right of every settings page: the keybind button.
 void DrawPageHeaderControls(HDC hdc)
 {
-    const ThemeColors t = CurrentTheme();
     const DetailFeature section = ActiveDetail();
     const int* key = GetShortcutPtr(section);
     const RECT k = HiveKeyRect();
@@ -10662,7 +12682,7 @@ void DrawDetailList(HDC hdc)
         if (searchQuery.empty() && !searchActive)
             DrawTextSimple(hdc, r.left + 10, r.top + 5, L"Search modules...", t.muted, 13);
         else
-            DrawTextSimple(hdc, r.left + 10, r.top + 5, searchQuery + (searchActive ? L"|" : L""), t.text, 13);
+            DrawTextSimple(hdc, r.left + 10, r.top + 5, searchQuery + ImeTail(searchActive), t.text, 13);
     }
 
     for (int v = 0; v < kListVisible; v++)
@@ -11167,8 +13187,7 @@ void DrawFeatureDetails(HDC hdc)
         else if (!known) status = L"Frame Generation: ON - waiting for the game (needs the updated DLL)";
         else if (state == MyClientFeatures::FrameGenRunning)
         {
-            status = L"Running: " + std::to_wstring(std::lround(shown)) + L" FPS shown" +
-                     (knownGame ? L" (game " + std::to_wstring(std::lround(game)) + L")" : std::wstring());
+            status = L"Running" + (knownGame ? L": " + std::to_wstring(std::lround(game + shown)) + L" FPS (game " + std::to_wstring(std::lround(game)) + L")" : std::wstring());
             statusColor = RGB(100,220,130);
         }
         else if (state == MyClientFeatures::FrameGenPaused) status = L"Paused (menu, loading or a hitch)";
@@ -11327,7 +13346,7 @@ void DrawFeatureDetails(HDC hdc)
         const ThemeColors th = CurrentTheme();
         DrawRoundBox(hdc, f.left, f.top, f.right - f.left, f.bottom - f.top, 8, nickEditing ? th.accent : th.button);
         DrawTextSimple(hdc, f.left + 12, f.top + 7,
-                       nickText + (nickEditing ? L"|" : L""), th.text, 14);
+                       nickText + ImeTail(nickEditing), th.text, 14);
 
         DrawTextSimple(
             hdc, x, f.bottom + 10,
@@ -11353,7 +13372,7 @@ void DrawFeatureDetails(HDC hdc)
 
         DrawTextSimple(
             hdc, x, y + 106,
-            L"Colours: players red, items yellow, entities white, mobs green.",
+            L"Colours: rainbow until you pick one.",
             RGB(190,190,190), 13
         );
 
@@ -11895,10 +13914,21 @@ void SavePresets()
 {
     std::string text;
     for (const auto& preset : presets) text += Presets::Serialize(preset) + "\n";
-    ReplaceFileBytes(PresetsPath(), text);   // a failed save keeps the old presets (2026-11-20)
+    if (!ReplaceFileBytes(PresetsPath(), text)) NotifySaveFailed(PresetsPath());
 }
 
-// What a preset remembers: every module's ON/OFF, and Hive Utils' own switches one by one.
+ULONGLONG presetNowAt = 0;   // when PresetInUse last looked at the settings; 0 = look again
+
+// The settings as the config file has them, now.
+std::string ConfigNow()
+{
+    std::wostringstream text;
+    WriteConfig(text);
+    return WideToUtf8(text.str());
+}
+
+// What a preset remembers: every module's ON/OFF, Hive Utils' own switches one by one, and the HUD's places, colours and
+// settings (Presets.h: never a key).
 Presets::Preset CapturePreset(const std::string& name)
 {
     Presets::Preset preset;
@@ -11913,22 +13943,26 @@ Presets::Preset CapturePreset(const std::string& name)
     preset.states.emplace_back("party", partyAutoAcceptEnabled);
     preset.states.emplace_back("autorq", autoRqEnabled);
     preset.states.emplace_back("hivestats", hiveStatsEnabled);
+    preset.details = Presets::DetailsOf(ConfigNow());
     return preset;
 }
 
 // Switches every module the preset knows to its saved state through the normal toggle (so pack-based
-// modules rewrite their pack). Modules added after the preset was saved are left as they are.
+// modules rewrite their pack, once at the end), then puts its places, colours and settings in. Modules and settings added after
+// the preset was saved are left as they are, and so are the keys.
 void ApplyPreset(const Presets::Preset& preset)
 {
     applyingPreset = true;
+    deferLiteApply = true;     // ToggleFeature only marks liteApplyPending
+    liteApplyPending = false;
     for (const auto& [key, on] : preset.states)
     {
         if (key == "hive") { hiveEnabled = on; continue; }
         if (key == "party") { partyAutoAcceptEnabled = on; continue; }
         if (key == "autorq") { autoRqEnabled = on; continue; }
         if (key == "hivestats") { hiveStatsEnabled = on; continue; }
-        if (key.size() < 2 || key[0] != 'f') continue;
-        const int value = std::atoi(key.c_str() + 1);
+        int value = 0;
+        if (!Presets::ModuleIndex(key, value)) continue;
         for (int i = 0; i < kFeatureCount; i++)
         {
             const DetailFeature f = kFeatureList[i];
@@ -11937,7 +13971,31 @@ void ApplyPreset(const Presets::Preset& preset)
             break;
         }
     }
+    const bool render = liteRenderEnabled;
+    const int renderDistance = liteRenderDistance;
+    const std::string before = ConfigNow();
+    if (const std::string lines = Presets::Overlay(preset, before); !lines.empty())
+    {
+        std::wistringstream in(Utf8ToWide(lines));
+        ReadConfig(in);
+        // The settings that are part of the client's resource pack.
+        const auto packLines = [](const std::string& config)
+        {
+            std::string out;
+            std::istringstream all(config);
+            for (std::string line; std::getline(all, line);)
+                for (const char* key : {"LITE ", "LITE2 ", "HITEFFECT ", "FLOATPANELS "})
+                    if (line.rfind(key, 0) == 0) out += line + "\n";
+            return out;
+        };
+        if (packLines(ConfigNow()) != packLines(before)) liteApplyPending = true;
+    }
+    deferLiteApply = false;
     applyingPreset = false;
+    if (liteApplyPending) ApplyLite();
+    liteApplyPending = false;
+    if (liteEnabled && (render != liteRenderEnabled || renderDistance != liteRenderDistance)) RequestRenderDistance();
+    presetNowAt = 0;
     SaveConfig();
     PushToast(L"Preset: " + Utf8ToWide(preset.name), true);
 }
@@ -11967,7 +14025,7 @@ void DrawPresets(HDC hdc)
 
     const RECT n = kPresetNameRect;
     DrawRoundBox(hdc, n.left, n.top, n.right - n.left, n.bottom - n.top, 8, presetEditing ? t.accent : t.button);
-    const std::wstring shown = presetNameText.empty() && !presetEditing ? std::wstring(L"Preset name (e.g. PvP)") : presetNameText + (presetEditing ? L"|" : L"");
+    const std::wstring shown = presetNameText.empty() && !presetEditing ? std::wstring(L"Preset name (e.g. PvP)") : presetNameText + ImeTail(presetEditing);
     DrawTextSimple(hdc, n.left + 12, n.top + 9, shown, presetNameText.empty() && !presetEditing ? t.muted : t.text, 14);
     const RECT b = kPresetSaveRect;
     DrawRoundBox(hdc, b.left, b.top, b.right - b.left, b.bottom - b.top, 8, t.accent);
@@ -12280,23 +14338,30 @@ std::string WideToUtf8(const std::wstring& text)
 void StripLitePack(TexturePacks::State& state)
 {
     auto& ac = state.active;
-    ac.erase(std::remove_if(ac.begin(), ac.end(), [](const std::string& id) { return id == LitePack::kPackUuid || id == HomeBrandPack::Uuid || id == JavaChatPack::Uuid || id == MarksPack::Uuid; }), ac.end());
+    ac.erase(std::remove_if(ac.begin(), ac.end(), [](const std::string& id) { return id == LitePack::kPackUuid || id == HomeBrandPack::Uuid || id == JavaChatPack::Uuid || id == MarksPack::Uuid || id == FloatPack::Uuid; }), ac.end());
     auto& st = state.stack;
-    st.erase(std::remove_if(st.begin(), st.end(), [](const TexturePacks::Entry& e) { return e.uuid == LitePack::kPackUuid || e.uuid == HomeBrandPack::Uuid || e.uuid == JavaChatPack::Uuid || e.uuid == MarksPack::Uuid; }), st.end());
+    st.erase(std::remove_if(st.begin(), st.end(), [](const TexturePacks::Entry& e) { return e.uuid == LitePack::kPackUuid || e.uuid == HomeBrandPack::Uuid || e.uuid == JavaChatPack::Uuid || e.uuid == MarksPack::Uuid || e.uuid == FloatPack::Uuid; }), st.end());
+}
+
+// What the game says about its own data folder (noted by the DLL; GameDataFolder.h).
+std::filesystem::path GameFolderNote()
+{
+    return MyClientGameFolder::NoteFile(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"));
 }
 
 void RefreshTextures()
 {
     texState =
         TexturePacks::Scan(
-            TexturePacks::CandidateRootsFromEnvironment()
+            TexturePacks::CandidateRootsFromEnvironment(),
+            MyClientGameFolder::Read(GameFolderNote())
         );
 
     {
         // The generated Lite pack is not a pack the user picks: hide it from the list.
         auto& pk = texState.packs;
         pk.erase(std::remove_if(pk.begin(), pk.end(),
-                     [](const TexturePacks::Pack& q) { return q.uuid == LitePack::kPackUuid || q.uuid == HomeBrandPack::Uuid || q.uuid == JavaChatPack::Uuid || q.uuid == MarksPack::Uuid; }),
+                     [](const TexturePacks::Pack& q) { return q.uuid == LitePack::kPackUuid || q.uuid == HomeBrandPack::Uuid || q.uuid == JavaChatPack::Uuid || q.uuid == MarksPack::Uuid || q.uuid == FloatPack::Uuid; }),
                  pk.end());
         StripLitePack(texState);
     }
@@ -12320,6 +14385,7 @@ void RefreshTextures()
                             (packs ? L"  resource_packs" : L""));
         }
         lines.push_back(L"list: " + texState.globalFile.wstring() + L" (" + std::to_wstring(texState.stack.size()) + L" entries)");
+        lines.push_back(texState.byGame ? L"folder: the game named it" : L"folder: the newest options.txt");
         const auto generated = LitePack::GeneratedPackRoot(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"));
         if (!generated.empty()) lines.push_back(L"Generated pack source: " + generated.wstring());
         for (const auto& root : TexturePacks::PackRoots(texState))
@@ -12410,12 +14476,22 @@ bool JavaChatPackWanted()
     return javaChatEnabled && backend == 1;
 }
 bool MarksPackWanted();
+bool FloatPackWanted();
+FloatPack::Options FloatOptions();
+std::string clientPacksApplied;   // what the last pack rewrite asked for (ApplyLite); empty = ask the game to reload
+// Optimization's rows that live in the pack. The others are the DLL's: switching those needs no reload.
+bool LitePackRowsOn()
+{
+    return liteEnabled && (liteSky || liteFog || liteWeather || liteNoCrit || liteNoPotion || liteNoParticles || liteNoShadows);
+}
 
 bool ClientPackWanted()
 {
     // Left Hand is not here any more: the DLL mirrors the whole first-person pass (arm and item), and the pack's
     // mirrored arm animations would put the arm back on the right.
-    return MarksPackWanted() || HomeBrandWanted() || liteEnabled || fastInventoryEnabled || javaChatEnabled || (hitEffectEnabled && hitEffectMagic);
+    // Shulker Preview / Item Counter: the pack keeps a hovered slot's highlight while their popup hides the tooltip.
+    return MarksPackWanted() || FloatPackWanted() || HomeBrandWanted() || LitePackRowsOn() || (fastInventoryEnabled && fastInventoryByPack) || javaChatEnabled || (hitEffectEnabled && hitEffectMagic) ||
+           shulkerEnabled || itemCounterEnabled || customInventoryEnabled;
 }
 // The DLL reloads packs only while the HUD reports pack switching as wanted: switching the last pack-based
 // module OFF made it "not wanted" in the same moment, so that reload never ran and the game kept the
@@ -12451,6 +14527,7 @@ bool ApplyLite()
     if (!HomeBrandPack::CleanLegacy(legacyFolders) ||
         !HomeBrandPack::Write(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"), HomeBrandWanted()) ||
         !MarksPack::Write(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"), MarksPackWanted()) ||
+        !FloatPack::Write(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"), FloatOptions(), FloatPackWanted()) ||
         !JavaChatPack::Write(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"), JavaChatPackWanted())) {
         liteStatus = L"Could not update session branding or remove old branding; retry pending.";
         return false;
@@ -12458,14 +14535,16 @@ bool ApplyLite()
 
     // The pack carries Optimization and Fast Inventory; each part only while its module is ON.
     const bool packWanted = ClientPackWanted();
+    LitePack::Options o;
     if (packWanted)
     {
-        LitePack::Options o;
         o.homeBrand = false; // only HomeBrandPack in the explicitly registered source owns the label
         o.clouds = false;   // live game option; a transparent pack image would keep clouds hidden after OFF
         o.sky = liteEnabled && liteSky;
         o.fog = liteEnabled && liteFog; o.weather = liteEnabled && liteWeather;
-        o.fastUi = fastInventoryEnabled;
+        o.fastUi = fastInventoryEnabled && fastInventoryByPack;
+        o.slotHighlight = shulkerEnabled || itemCounterEnabled;
+        o.inventory = customInventoryEnabled;
         o.javaChat = false; // shared Lite never carries chat hiding
         o.leftHand = false;   // see ClientPackWanted
         o.noCrit = liteEnabled && liteNoCrit;
@@ -12487,6 +14566,9 @@ bool ApplyLite()
         if (MarksPackWanted())
             for (const auto& root : TexturePacks::PackRoots(texState))
                 written = MarksPack::WriteFolder(root / L"resource_packs" / L"OriginX_Marks") && written;
+        if (FloatPackWanted())   // same reason: the game drops a stack entry it cannot find in its own folders
+            for (const auto& root : TexturePacks::PackRoots(texState))
+                written = FloatPack::WriteFolder(root / L"resource_packs" / FloatPack::FolderName, FloatOptions()) && written;
         if (!written)
         {
             liteStatus = L"Could not write the Lite pack.";
@@ -12515,13 +14597,15 @@ bool ApplyLite()
 
     // The player's own packs stay exactly as they are (all of them, same order); Lite goes on top.
     std::string error;
-    const auto stack = MarksPack::WithEntry(JavaChatPack::WithEntry(HomeBrandPack::WithEntry(texState.stack, HomeBrandWanted()), JavaChatPackWanted()), MarksPackWanted());
+    const std::string listBefore = TexturePacks::ReadFile(texState.globalFile);
+    const auto stack = FloatPack::WithEntry(MarksPack::WithEntry(JavaChatPack::WithEntry(HomeBrandPack::WithEntry(texState.stack, HomeBrandWanted()), JavaChatPackWanted()), MarksPackWanted()), FloatPackWanted(), FloatOptions());
     if (!TexturePacks::WriteStack(texState, stack, error, packWanted ? &ref : nullptr))
     {
         liteStatus = L"Could not update the pack list: " + Utf8ToWide(error);
         return false;
     }
     if (!MarksPack::CommitRequest(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"), MarksPackWanted()) ||
+        !FloatPack::CommitRequest(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"), FloatPackWanted()) ||
         !JavaChatPack::CommitRequest(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"), JavaChatPackWanted())) {
         liteStatus = L"Could not record the chat profile request; retry pending.";
         return false;
@@ -12529,12 +14613,70 @@ bool ApplyLite()
     StripLitePack(texState);
     texFileTime = TexturePacks::WriteTime(texState.globalFile);
 
+    // The game reads every pack again for a reload (1.4-3.3 s in the author's logs): asked only when a pack really changed.
+    std::string applied = std::to_string(packWanted ? LitePack::ContentVersion(o) : 0) + (HomeBrandWanted() ? "|brand" : "") +
+                          (MarksPackWanted() ? "|marks" : "") + (JavaChatPackWanted() ? "|chat" : "");
+    if (FloatPackWanted())
+    {
+        const FloatPack::Options f = FloatOptions();
+        applied += "|float" + std::to_string((int)f.theme) + (f.logo ? "l" : "");
+    }
+    applied += "|";
+    if (applied == clientPacksApplied && listBefore == TexturePacks::ReadFile(texState.globalFile))
+    {
+        liteStatus = packWanted ? L"Applied" : L"Off";
+        clientPackRetryWanted = false;
+        return true;
+    }
+    clientPacksApplied = applied;
+
     texturesSeq++;
     clientPackReloadUntil = GetTickCount64() + 5000;
     liteStatus = MinecraftDataProvider::IsInWorld() && !MinecraftDataProvider::IsLiveTexturesAvailable() ? Lang::T(L"タイトル画面で反映されます", L"Applied on the title screen")
                : packWanted ? L"Applied  (reload requested)" : L"Off  (reload requested)";
     clientPackRetryWanted = false;
     return true;
+}
+
+// test306: OriginX's own packs (Lite, Marks, Float) stayed in the game's pack list and folders after OriginX
+// closed, so other clients started with them on. Once the game is gone they are taken out of the list and their
+// copies in the game's folders are deleted; the next OriginX launch writes them again (ApplyLite).
+void RemoveClientPacks()
+{
+    clientPacksApplied.clear();
+    if (!texState.found) RefreshTextures();
+    if (!texState.found) return;
+    std::string error;
+    const auto stack = FloatPack::WithEntry(MarksPack::WithEntry(JavaChatPack::WithEntry(HomeBrandPack::WithEntry(texState.stack, false), false), false), false, FloatOptions());
+    TexturePacks::WriteStack(texState, stack, error, nullptr);
+    for (const auto& root : TexturePacks::PackRoots(texState)) {
+        std::error_code ec;
+        std::filesystem::remove_all(root / L"resource_packs" / L"OriginX_Lite", ec);
+        std::filesystem::remove_all(root / L"resource_packs" / L"OriginX_Marks", ec);
+        std::filesystem::remove_all(root / L"resource_packs" / FloatPack::FolderName, ec);
+    }
+    StripLitePack(texState);
+    texFileTime = TexturePacks::WriteTime(texState.globalFile);
+}
+
+// The game has named another data folder than the one the packs were looked up in (another account, or options.txt
+// files written by someone else): what OriginX put in the wrong list is taken out, and the packs are looked up again.
+void FollowGameFolder()
+{
+    static ULONGLONG checkedAt = 0;
+    static std::filesystem::file_time_type seen = std::filesystem::file_time_type::min();
+    const ULONGLONG now = GetTickCount64();
+    if (now - checkedAt < 1000) return;
+    checkedAt = now;
+    const auto written = TexturePacks::WriteTime(GameFolderNote());
+    if (written == seen) return;
+    seen = written;
+    if (!texState.found) return;   // not looked up yet: the first look reads the note itself
+    const auto game = MyClientGameFolder::Read(GameFolderNote());
+    if (game.root.empty() || MyClientGameFolder::Same(game.root, texState.root)) return;
+    if (ClientPackWanted()) RemoveClientPacks();
+    RefreshTextures();
+    if (ClientPackWanted()) { clientPacksApplied.clear(); ApplyLite(); }
 }
 
 // Makes `stack` the active pack list (first = highest priority), with the Lite pack on top while it is needed.
@@ -12546,7 +14688,7 @@ bool WriteTextureStack(const std::vector<TexturePacks::Entry>& stack, std::strin
         error = "Could not read the Lite pack's version.";
         return false;
     }
-    const auto sessionStack = MarksPack::WithEntry(JavaChatPack::WithEntry(HomeBrandPack::WithEntry(stack, HomeBrandWanted()), JavaChatPackWanted()), MarksPackWanted());
+    const auto sessionStack = FloatPack::WithEntry(MarksPack::WithEntry(JavaChatPack::WithEntry(HomeBrandPack::WithEntry(stack, HomeBrandWanted()), JavaChatPackWanted()), MarksPackWanted()), FloatPackWanted(), FloatOptions());
     if (!TexturePacks::WriteStack(texState, sessionStack, error, packWanted ? &liteRef : nullptr))
         return false;
     // Keep the exact Done request and the file read back immediately after writing. A later copy of the
@@ -12559,6 +14701,7 @@ bool WriteTextureStack(const std::vector<TexturePacks::Entry>& stack, std::strin
         fclose(f);
     }
     if (!MarksPack::CommitRequest(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"), MarksPackWanted()) ||
+        !FloatPack::CommitRequest(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"), FloatPackWanted()) ||
         !JavaChatPack::CommitRequest(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"), JavaChatPackWanted())) {
         error = "Could not record the chat profile request.";
         return false;
@@ -12924,11 +15067,16 @@ void DrawTexturesDetails(HDC hdc, int x, int y)
         DrawRoundBox(hdc, x, rowY, 496, kTexRowHeight, 8, active ? t.accent : t.card);
 
         const int icon = kTexRowHeight - 6;
+        const auto gameDir = isDefault ? MinecraftDataProvider::GameTextureDirectory() : std::wstring();
         const std::filesystem::path iconFile = isDefault
-            ? std::filesystem::path(MinecraftDataProvider::GameTextureDirectory()) / L"data" / L"resource_packs" / L"vanilla" / L"pack_icon.png"
+            ? std::filesystem::path(gameDir) / L"data" / L"resource_packs" / L"vanilla" / L"pack_icon.png"
             : pack->folder / L"pack_icon.png";
         static ItemIcons::FileCache packIcons;
-        if (const ItemIcons::Icon* found = (isDefault && MinecraftDataProvider::GameTextureDirectory().empty()) ? nullptr : packIcons.Get(iconFile, icon))
+        static ItemIcons::FileCache vanillaIcons;
+        static uint64_t revision = 0;
+        if (isDefault) RefreshGameTextureCache(vanillaIcons, revision);
+        if (const ItemIcons::Icon* found = (isDefault && gameDir.empty()) ? nullptr :
+                (isDefault ? vanillaIcons : packIcons).Get(iconFile, icon))
             ItemIcons::Draw(hdc, *found, x + 6, rowY + 3, icon);
         else
             DrawRoundBox(hdc, x + 6, rowY + 3, icon, icon, 5, t.button);
@@ -13053,27 +15201,27 @@ void MenuOffset(
 }
 
 
-// ------------------------- Home (radial) --------------------
-// The first screen of the menu: the player's skin head in the middle and four translucent ring
-// segments around it (MODS up, HUD left, CLOSET right, SETTINGS down). Drawn straight on the game
-// (no panel); the ring and a light dim let the game show through (per-pixel alpha, OverlayAlpha).
+// ------------------------- Home --------------------------------
+// The first screen of the menu (G): a beacon and its beam with four buttons beside it, drawn straight on the
+// game (DrawHome, HomeArt.h). The head and greeting of the earlier card are gone (2026-12-03 design).
 enum class HomeItem { None = -1, Mods = 0, Closet = 1, Settings = 2, Hud = 3 };   // clockwise from the top
 HomeItem homeHover = HomeItem::None;
 
 constexpr COLORREF kHomeDim = RGB(4,7,14);             // whole screen: a light navy shade
 constexpr uint8_t kHomeDimAlpha = 64;
-constexpr COLORREF kHomeCard = RGB(16,21,32);          // the card: dark glass
-constexpr uint8_t kHomeCardAlpha = 176;
-constexpr COLORREF kHomeRim = RGB(58,68,92);           // ...its rim
-constexpr uint8_t kHomeRimAlpha = 70;
-constexpr COLORREF kHomeFill = RGB(38,45,60);          // the four buttons
-constexpr uint8_t kHomeFillAlpha = 150;
-constexpr COLORREF kHomeHoverFill = RGB(30,52,96);     // the button under the mouse: blue glass
-constexpr uint8_t kHomeHoverAlpha = 200;
-constexpr COLORREF kHomeIconFill = RGB(28,56,108);     // a button's icon square
-constexpr uint8_t kHomeIconAlpha = 220;
-constexpr COLORREF kHomeChipFill = RGB(52,60,80);      // module chips
-constexpr uint8_t kHomeChipAlpha = 170;
+// 2026-12-03: cool glass, opaque enough that a warm world behind it (dirt, lava) no longer tints it brown.
+constexpr COLORREF kHomeCard = RGB(11,19,36);          // the card: dark blue glass
+constexpr uint8_t kHomeCardAlpha = 230;
+constexpr COLORREF kHomeRim = RGB(150,176,218);        // ...its rim: a light cool edge
+constexpr uint8_t kHomeRimAlpha = 46;
+constexpr COLORREF kHomeFill = RGB(27,40,66);          // the four buttons
+constexpr uint8_t kHomeFillAlpha = 222;
+constexpr COLORREF kHomeHoverFill = RGB(27,58,116);    // the button under the mouse: blue glass
+constexpr uint8_t kHomeHoverAlpha = 232;
+constexpr COLORREF kHomeIconFill = RGB(26,62,128);     // a button's icon square
+constexpr uint8_t kHomeIconAlpha = 240;
+constexpr COLORREF kHomeChipFill = RGB(33,48,78);      // module chips
+constexpr uint8_t kHomeChipAlpha = 226;
 constexpr COLORREF kHomeAccent = RGB(34,124,255);      // OriginX blue (the tiles' outline, the orbit)
 constexpr COLORREF kHomeCyan = RGB(64,200,255);
 
@@ -13087,39 +15235,22 @@ HomeLayout GetHomeLayout()
     return {w / 2, h / 2, 74 * s, 196 * s, s};
 }
 
-// The home screen (units of HomeLayout.s around the window's centre): the head with its orbit above the
-// middle, the four tiles in a row under it, the switched-on modules as chips under the tiles.
-// One dark glass card in the middle (units of HomeLayout.s): the head, a greeting, four buttons in two rows and
-// the switched-on modules.
-constexpr float kHomeCardW = 404, kHomeCardH = 430, kHomeHeadY = 74, kHomeHead = 60;
-constexpr float kHomeBtnTop = 196, kHomeBtnW = 172, kHomeBtnH = 64, kHomeBtnGap = 12, kHomeChipsTop = 354;
-constexpr float kHomeRowW = kHomeCardW - 48;
 constexpr HomeItem kHomeTileItems[4] = { HomeItem::Mods, HomeItem::Closet, HomeItem::Hud, HomeItem::Settings };
 
-RECT HomeCardRect(const HomeLayout& l)
-{
-    const float x = l.cx - kHomeCardW / 2 * l.s, y = l.cy - kHomeCardH / 2 * l.s;
-    return RECT{(LONG)std::lround(x), (LONG)std::lround(y), (LONG)std::lround(x + kHomeCardW * l.s), (LONG)std::lround(y + kHomeCardH * l.s)};
-}
-
-RECT HomeTileRect(const HomeLayout& l, int slot)
-{
-    const RECT card = HomeCardRect(l);
-    const float x = card.left + (24 + (slot % 2) * (kHomeBtnW + kHomeBtnGap)) * l.s;
-    const float y = card.top + (kHomeBtnTop + (slot / 2) * (kHomeBtnH + kHomeBtnGap)) * l.s;
-    return RECT{(LONG)std::lround(x), (LONG)std::lround(y), (LONG)std::lround(x + kHomeBtnW * l.s), (LONG)std::lround(y + kHomeBtnH * l.s)};
-}
-
-// Which tile (if any) is at window point (mx, my).
-HomeItem HomeItemAt(int mx, int my)
+// The beacon home screen's art and buttons (HomeArt.h) for this window. Buttons in reading order: Modules,
+// Closet, HUD layout, Settings (kHomeTileItems).
+HomeArt::Params HomeArtParams()
 {
     const HomeLayout l = GetHomeLayout();
-    for (int i = 0; i < 4; i++)
-    {
-        const RECT r = HomeTileRect(l, i);
-        if (mx >= r.left && mx < r.right && my >= r.top && my < r.bottom) return kHomeTileItems[i];
-    }
-    return HomeItem::None;
+    return {(int)std::lround(l.cx * 2), (int)std::lround(l.cy * 2), l.s, l.cx, l.cy,
+            ((uint32_t)GetRValue(GlassAccent()) << 16) | ((uint32_t)GetGValue(GlassAccent()) << 8) | GetBValue(GlassAccent()), -1};
+}
+
+// Which button (if any) is at window point (mx, my).
+HomeItem HomeItemAt(int mx, int my)
+{
+    const int slot = HomeArt::PlateAt(HomeArtParams(), mx + 0.5f, my + 0.5f);
+    return slot < 0 ? HomeItem::None : kHomeTileItems[slot];
 }
 
 // One ring segment as a polygon: 90 degrees around `centerDeg` (clockwise from up), with a constant
@@ -13524,7 +15655,9 @@ ChipGroup FeatureChipGroup(DetailFeature f)
 
 struct HomeChip { DetailFeature feature; ChipGroup group; RECT rect; int more; };   // more > 0: "+N more"
 
-// In a row (two at most) under the tiles, left-aligned with them; what does not fit becomes "+N more".
+// One line at the bottom left of the home screen, stopping before the beacon's base; what does not fit
+// becomes "+N" (it opens the module list).
+constexpr float kHomeEdge = 88, kHomeChipsMid = 67;   // units from the window's sides / from its bottom
 std::vector<HomeChip> HomeChips(HDC hdc)
 {
     const HomeLayout l = GetHomeLayout();
@@ -13534,42 +15667,27 @@ std::vector<HomeChip> HomeChips(HDC hdc)
             if (FeatureEnabled(kFeatureList[i]) && (int)FeatureChipGroup(kFeatureList[i]) == g)
                 on.push_back(kFeatureList[i]);
 
-    const RECT card = HomeCardRect(l);
-    const int chipH = (int)std::lround(24 * l.s), gap = (int)std::lround(6 * l.s);
-    const int textSize = std::max(12, (int)std::lround(10 * l.s)), pad = (int)std::lround(10 * l.s);
-    const int left = card.left + (int)std::lround(24 * l.s), right = card.right - (int)std::lround(24 * l.s);
-    const int top = card.top + (int)std::lround(kHomeChipsTop * l.s);
-    FontStyle semi(FW_SEMIBOLD);
-    const auto width = [&](const std::wstring& text) { return TextWidth(hdc, text, textSize) + 2 * pad + (text[0] == L'+' ? 0 : (int)std::lround(10 * l.s)); };
-
-    // Fill up to two lines left to right (the last one keeps room for "+N more"), then centre each line.
+    const auto S = [&](float u) { return (int)std::lround(u * l.s); };
+    const int textSize = std::max(12, S(13.4f)), h = std::max(textSize + 6, S(22)), gap = S(17.6f);
+    const int mid = (int)std::lround(l.cy * 2) - S(kHomeChipsMid), top = mid - h / 2;
+    const int left = S(kHomeEdge), right = (int)std::lround(HomeArt::BaseLeft(HomeArtParams())) - S(16);
+    FontStyle semi(FW_MEDIUM);
+    const auto width = [&](const std::wstring& text) { return TextWidth(hdc, text, textSize) + (text[0] == L'+' ? 0 : S(13)); };
     std::vector<HomeChip> chips;
-    int x = left, line = 0;
+    int x = left;
     for (size_t i = 0; i < on.size(); i++)
     {
         const int w = width(FeatureTitle(on[i]));
-        const int moreW = width(L"+" + std::to_wstring(on.size() - i)) + gap;
-        const bool fits = x + w <= right && (line == 1 ? (i + 1 == on.size() || x + w + gap + moreW <= right) : true);
-        if (!fits)
+        const int moreW = i + 1 < on.size() ? width(L"+" + std::to_wstring(on.size() - i - 1)) + gap : 0;
+        if (x + w + moreW > right)
         {
-            if (line == 0) { line = 1; x = left; i--; continue; }
             const int n = (int)(on.size() - i);
             const std::wstring text = L"+" + std::to_wstring(n);
-            const int y = top + line * (chipH + gap);
-            chips.push_back({DetailFeature::None, ChipGroup::Hud, RECT{x, y, x + width(text), y + chipH}, n});
+            chips.push_back({DetailFeature::None, ChipGroup::Hud, RECT{x, top, x + width(text), top + h}, n});
             break;
         }
-        const int y = top + line * (chipH + gap);
-        chips.push_back({on[i], FeatureChipGroup(on[i]), RECT{x, y, x + w, y + chipH}, 0});
+        chips.push_back({on[i], FeatureChipGroup(on[i]), RECT{x, top, x + w, top + h}, 0});
         x += w + gap;
-    }
-    for (int ln = 0; ln < 2; ln++)
-    {
-        int lo = INT_MAX, hi = INT_MIN;
-        for (const HomeChip& c : chips) if ((c.rect.top - top) / std::max(1, chipH) == ln) { lo = std::min(lo, (int)c.rect.left); hi = std::max(hi, (int)c.rect.right); }
-        if (lo > hi) continue;
-        const int shift = (left + right) / 2 - (lo + hi) / 2;
-        for (HomeChip& c : chips) if ((c.rect.top - top) / std::max(1, chipH) == ln) OffsetRect(&c.rect, shift, 0);
     }
     return chips;
 }
@@ -13664,10 +15782,11 @@ ModsTab ModsTabOf(DetailFeature f)
     switch (f)
     {
     case DetailFeature::FastInventory: case DetailFeature::MenuOpen: case DetailFeature::CommandHotkeys:
-    case DetailFeature::CpsLimiter:
+    case DetailFeature::CpsLimiter: case DetailFeature::AutoJump: case DetailFeature::AutoSneak: case DetailFeature::AutoSprint:
         return ModsTab::Input;
     case DetailFeature::HiveUtils: case DetailFeature::Replay: case DetailFeature::Nick: case DetailFeature::Lite:
     case DetailFeature::FrameGen: case DetailFeature::MenuSounds: case DetailFeature::DebugMenu:
+    case DetailFeature::GameLanguage: case DetailFeature::DeathCoords:
         return ModsTab::Misc;
     default:
         return ModsTab::Visual;
@@ -13687,10 +15806,17 @@ void TogglePin(DetailFeature f)
     SaveConfig();
 }
 
-// The rows of the current tab (or every module matching the search): pinned first, then by name.
-std::vector<DetailFeature> GlassFeatures()
+// The rows of the current tab (or every module matching the search): pinned first, then by name. Kept until what it is
+// made of changes (test334: one menu frame asked for it 159 times and sorted it each time, 10 ms).
+const std::vector<DetailFeature>& GlassFeatures()
 {
-    std::vector<DetailFeature> list;
+    static std::vector<DetailFeature> list, pinned;
+    static std::wstring query;
+    static ModsTab tab{};
+    static bool made = false;
+    if (made && tab == modsTab && query == searchQuery && pinned == pinnedFeatures) return list;
+    made = true; tab = modsTab; query = searchQuery; pinned = pinnedFeatures;
+    list.clear();
     const bool searching = !searchQuery.empty();
     for (int i = 0; i < kFeatureCount; i++)
     {
@@ -13698,7 +15824,7 @@ std::vector<DetailFeature> GlassFeatures()
         if (f == DetailFeature::MenuOpen) continue;   // its key is on the settings page (the gear)
         if (f == DetailFeature::FrameGen) continue;   // in Optimization's page
         const bool wanted = searching ? ContainsNoCase(FeatureTitle(f), searchQuery)
-                                      : (modsTab == ModsTab::Quick ? FeaturePinned(f) : ModsTabOf(f) == modsTab);
+                                      : (modsTab == ModsTab::Quick || ModsTabOf(f) == modsTab);
         if (wanted) list.push_back(f);
     }
     std::sort(list.begin(), list.end(), [](DetailFeature a, DetailFeature b)
@@ -13710,17 +15836,25 @@ std::vector<DetailFeature> GlassFeatures()
     return list;
 }
 
-// Layout in panel units (880 x 560), scaled by s and placed in the middle of the window: one rounded glass panel.
-// Top bar: the OriginX mark, the page switcher (Modules, Closet, Presets, Settings), search, light / dark, close.
-// The Modules page: category chips under it, then the modules as tiles in four columns.
-constexpr float kGlassW = 880, kGlassH = 560;
-constexpr float kMainX = 24;              // where a page's content starts
-constexpr float kMainR = kGlassW - 24;    // ...and ends
-constexpr float kPanelRadius = 20;
-constexpr float kBarY = 18, kBarH = 38;   // the top bar
-constexpr float kChipY = 74, kChipH = 30; // the category chips (Modules) / a module page's title row
-constexpr int kGlassCols = 4, kGlassRows = 4;   // module tiles shown at a time
-constexpr float kCardTop = 120, kModCardH = 96, kCardPitch = 106, kModCardGap = 10;
+// Layout in panel units (992 x 640), scaled by s and placed in the middle of the window: one rounded glass panel
+// (2026-12-03 design "A, centred": docs/superpowers/specs/2026-12-03-menu-sidebar-design.md).
+// Left: a sidebar with the OriginX mark, search and the pages (Modules, Closet, Presets, Settings).
+// Right: the page. The Modules page: its title, category tabs, then the modules as rows in two columns.
+constexpr float kGlassW = 1032, kGlassH = 700;   // 2026-12-17 design: rail 72 + page 960
+constexpr float kSideW = 200;             // the sidebar
+constexpr float kMainX = 232;             // where a page's content starts
+constexpr float kMainR = kGlassW - 32;    // ...and ends
+// Settings, Presets and a module's settings are a panel at the right of the module list (2026-12-16 design): its
+// content columns. DrawGlassSidePanel moves them while the panel slides in.
+constexpr float kSidePanelW = 640;
+float glassMainX = kGlassW - kSidePanelW + 28, glassMainR = kGlassW - 28;
+bool glassSidePanel = false;   // DrawGlassRows is drawing into the side panel (no frame of its own)
+constexpr float kPanelRadius = 26;
+constexpr float kTitleMid = 43;           // a page's title (its middle line)
+constexpr float kChipY = kTitleMid - 17;  // the title row's buttons (34 high, e.g. the Closet's)
+constexpr float kTabY = 84;               // the Modules page's category tabs (their text's middle line)
+constexpr int kGlassCols = 2, kGlassRows = 8;   // module rows shown at a time
+constexpr float kCardTop = 120, kModCardH = 50, kCardPitch = 58, kModCardGap = 14;
 struct GlassLayout
 {
     float s; int x, y, w, h;
@@ -13731,13 +15865,67 @@ struct GlassLayout
     }
 };
 
+struct GlassColors; void DrawDawnTitle(HDC, const GlassLayout&, const GlassColors&, const std::wstring&);
+void UpdateDawnColumns();
+// Opening the menu (2026-12-20 author request, after a GIF preview; MenuMotion.h): the game behind darkens,
+// the panel fades in, grows from 94 % and rises into place in 0.26 s, then the module tiles come in one
+// after another (DrawGlassMods).
+ULONGLONG menuOpenedAt = 0;
+extern ULONGLONG homeAnimUntil;
+extern bool menuAnimation;
+// Milliseconds since G opened the menu (large when there is nothing to animate).
+float MenuOpenMs()
+{
+    if (!menuAnimation || menuOpenedAt == 0) return 1e6f;
+    return (float)(GetTickCount64() - menuOpenedAt);
+}
+// 0..1 of the panel's opening (eased); asks for repaints while it runs.
+float MenuOpenE()
+{
+    const float ms = MenuOpenMs();
+    if (ms >= MenuMotion::kOpenMs) return 1.0f;
+    homeAnimUntil = GetTickCount64() + 40;
+    return MenuMotion::OpenT(ms);
+}
+// What the see-through menu's surfaces are and how solid: the panel and an OFF tile the least, an ON tile more.
+std::vector<OverlayAlpha::Surface> MenuSurfaces()
+{
+    const GlassColors c = GlassTheme();
+    const int base = menuOpacity * 255 / 100;
+    const auto surface = [&](COLORREF v, int more)
+    {
+        return OverlayAlpha::Surface{(uint32_t)GetRValue(v) << 16 | (uint32_t)GetGValue(v) << 8 | GetBValue(v), (uint8_t)(base + (255 - base) * more / 100)};
+    };
+    return {surface(c.panel, 0), surface(c.fill, 0), surface(c.chip, 20), surface(c.side, 50), surface(c.sel, 50)};
+}
+bool MenuVeiled() { return menuOpen && !hudEditMode && MenuSeeThrough() && menuVeilRect.right > menuVeilRect.left; }
+// The picture in the game with the menu still solid: the scroll's own frames are made from it (MenuVeiled only).
+std::vector<uint32_t> menuSolid;
+// The last step of a finished picture's rows [top, bottom): the darkened game, the see-through menu, the fade-in.
+void FinishMenuRows(uint32_t* bits, int w, int h, int top, int bottom, uint8_t dim, uint8_t fade)
+{
+    uint32_t* const at = bits + (size_t)top * w;
+    if (!MenuVeiled()) { OverlayAlpha::Backdrop(at, w, bottom - top, dim, fade); return; }
+    OverlayAlpha::Backdrop(at, w, bottom - top, dim, 255);
+    if (menuSolid.size() != (size_t)w * h) menuSolid.assign((size_t)w * h, 0);
+    std::copy_n(at, (size_t)(bottom - top) * w, menuSolid.data() + (size_t)top * w);
+    const RECT& r = menuVeilRect;
+    OverlayAlpha::Veil(bits, w, h, r.left, std::max(top, (int)r.top), r.right, std::min(bottom, (int)r.bottom), MenuSurfaces(), dim, menuKept);
+    if (fade != 255) OverlayAlpha::Backdrop(at, w, bottom - top, 0, fade);
+}
+
+// The black under the open menu's picture and the picture's fade (OverlayAlpha::Backdrop), for the paint code.
+uint8_t MenuBackdropDim() { return (menuOpen && !hudEditMode && GlassPageShown()) ? MenuMotion::kDimAlpha : 0; }
+uint8_t MenuBackdropFade() { return MenuBackdropDim() ? (uint8_t)std::lround(255 * MenuOpenE()) : 255; }
+
 GlassLayout GetGlassLayout()
 {
     const HomeLayout l = GetHomeLayout();
-    const float s = std::min({l.s, l.cx * 2 * 0.94f / kGlassW, l.cy * 2 * 0.92f / kGlassH});
+    const float full = std::min({l.s, l.cx * 2 * 0.94f / kGlassW, l.cy * 2 * 0.92f / kGlassH});
+    const float e = MenuOpenE(), s = full * MenuMotion::OpenScale(e);
     GlassLayout g{s, 0, 0, (int)std::lround(kGlassW * s), (int)std::lround(kGlassH * s)};
     g.x = (int)std::lround(l.cx - g.w / 2.0f);
-    g.y = (int)std::lround(l.cy - g.h / 2.0f);
+    g.y = (int)std::lround(l.cy - g.h / 2.0f + MenuMotion::kOpenRise * full * (1 - e));
     return g;
 }
 
@@ -13746,7 +15934,7 @@ void GlassContentOrigin(int& ox, int& oy)
 {
     const GlassLayout g = GetGlassLayout();
     ox = g.x + g.L(kMainX) + std::max(0, (g.L(kMainR - kMainX) - 730) / 2) - 190;
-    oy = g.y + g.L(kChipY) - 62;
+    oy = g.y + g.L(74) - 62;
 }
 
 // The page switcher's parts and the bar's buttons. GlassRail is the order the click code knows them by.
@@ -13754,57 +15942,49 @@ enum class GlassRail { Mods = 0, Settings = 1, Closet = 2, Presets = 3, Theme = 
 constexpr int kGlassRailCount = 6;
 const wchar_t* const kRailNames[4] = { L"Modules", L"Closet", L"Presets", L"Settings" };
 constexpr GlassRail kRailOrder[4] = { GlassRail::Mods, GlassRail::Closet, GlassRail::Presets, GlassRail::Settings };
-constexpr float kRailX = 150, kRailItemW[4] = {108, 94, 98, 104};
+// The sidebar's page tabs, one under another.
 RECT GlassRailRect(const GlassLayout& g, int i)
 {
-    if ((GlassRail)i == GlassRail::Theme) return g.R(kMainR - 38 - 8 - 38, kBarY, 38, kBarH);
+    if ((GlassRail)i == GlassRail::Theme) return RECT{0, 0, 0, 0};   // light glass was removed (2026-11-30)
     if ((GlassRail)i == GlassRail::EditHud) return RECT{0, 0, 0, 0};   // on the home screen and the Settings page
-    float x = kRailX + 4;
     for (int k = 0; k < 4; k++)
-    {
-        if ((int)kRailOrder[k] == i) return g.R(x, kBarY + 4, kRailItemW[k], kBarH - 8);
-        x += kRailItemW[k];
-    }
+        if ((int)kRailOrder[k] == i) return g.R(16, 118 + 40.0f * k, kSideW - 32, 36);
     return RECT{0, 0, 0, 0};
 }
-RECT GlassRailTrack(const GlassLayout& g)
-{
-    float w = 8;
-    for (float k : kRailItemW) w += k;
-    return g.R(kRailX, kBarY, w, kBarH);
-}
-RECT GlassCloseRect(const GlassLayout& g) { return g.R(kMainR - 38, kBarY, 38, kBarH); }
-// The back button: only on a page under another one (a module's page, under Modules), left of its title.
+RECT GlassCloseRect(const GlassLayout& g) { return g.R(kGlassW - 54, 24, 30, 30); }
+// The back button: only on a page under another one (a module's page, under Modules), before its breadcrumb.
 bool GlassHasBack() { return selectedCategory == MenuCategory::Feature && detailFeature != DetailFeature::None; }
-RECT GlassBackRect(const GlassLayout& g) { return GlassHasBack() ? g.R(kMainX, kChipY - 2, 34, 34) : RECT{0, 0, 0, 0}; }
-RECT GlassSearchRect(const GlassLayout& g) { return g.R(kMainR - 38 - 8 - 38 - 10 - 186, kBarY, 186, kBarH); }
+RECT GlassBackRect(const GlassLayout& g) { return GlassHasBack() ? g.R(96, 26, 40, 40) : RECT{0, 0, 0, 0}; }
+// In the sidebar, on every page (on another page a click goes to Modules and starts the search there).
+RECT GlassSearchRect(const GlassLayout& g) { return g.R(16, 68, kSideW - 32, 32); }
 
 // The category chips: Visual, HUD, Input, Misc, then the pinned ones.
-const wchar_t* const kModsTabNames[kModsTabCount] = { L"Pinned", L"Visual", L"HUD", L"Input", L"Misc" };
-constexpr int kChipOrder[kModsTabCount] = { 1, 2, 3, 4, 0 };   // chip position -> ModsTab
+const wchar_t* const kModsTabNames[kModsTabCount] = { L"ALL", L"VISUAL", L"HUD", L"INPUT", L"MISC" };
+constexpr int kChipOrder[kModsTabCount] = { 0, 1, 2, 3, 4 };   // chip position -> ModsTab
 int ModsTabCount(ModsTab tab);
-// A chip is as wide as its name and count (measured in the fonts DrawGlassMods uses).
+// A tab is as wide as its name and count (measured in the fonts DrawGlassMods uses); the rect reaches down to its
+// underline.
 RECT GlassTabRect(const GlassLayout& g, int i)
 {
     HDC dc = CreateCompatibleDC(nullptr);
     int x = g.x + g.L(kMainX), w = 0;
-    const int nameSize = std::max(12, g.L(11)), countSize = std::max(12, g.L(11));
+    const int size = std::max(12, g.L(12));
     for (int k = 0; k < kModsTabCount && dc; k++)
     {
         const int tab = kChipOrder[k];
-        int width = g.L(14) * 2 + (tab == 0 ? g.L(16) : 0);   // Pinned has a pin before its name
+        int width = tab == 0 ? g.L(14) : 0;   // Pinned has a pin before its name
         {
             FontStyle semi(FW_SEMIBOLD);
-            width += TextWidth(dc, kModsTabNames[tab], nameSize) + g.L(6) + TextWidth(dc, std::to_wstring(ModsTabCount((ModsTab)tab)), countSize);
+            width += TextWidth(dc, kModsTabNames[tab], size) + g.L(6) + TextWidth(dc, std::to_wstring(ModsTabCount((ModsTab)tab)), size);
         }
         if (tab == i) { w = width; break; }
-        x += width + g.L(8);
+        x += width + g.L(22);
     }
     if (dc) DeleteDC(dc);
-    return RECT{x, g.y + g.L(kChipY), x + w, g.y + g.L(kChipY + kChipH)};
+    return RECT{x, g.y + g.L(kTabY - 14), x + w, g.y + g.L(kTabY + 16)};
 }
 
-// Tile `pos` of the module grid (four columns), or an empty rect when it is scrolled out of view.
+// Row `pos` of the module list (two columns), or an empty rect when it is scrolled out of view.
 RECT GlassRowRect(const GlassLayout& g, int pos)
 {
     const int row = pos / kGlassCols - featureScrollRow;
@@ -13812,17 +15992,18 @@ RECT GlassRowRect(const GlassLayout& g, int pos)
     const float w = (kMainR - kMainX - (kGlassCols - 1) * kModCardGap) / kGlassCols;
     return g.R(kMainX + (pos % kGlassCols) * (w + kModCardGap), kCardTop + row * kCardPitch, w, kModCardH);
 }
-// The gear at a tile's lower right (2026-11-03 user: without it the settings were not found). It and the rest of the
-// tile (anywhere but its switch) open the module's settings.
+// The gear at a row's right end (2026-11-03 user: without it the settings were not found). It opens the module's page.
 RECT GlassGearRect(const GlassLayout& g, const RECT& row)
 {
-    const int s = g.L(26);
-    return RECT{row.right - g.L(10) - s, row.bottom - g.L(10) - s, row.right - g.L(10), row.bottom - g.L(10)};
+    const int s = g.L(24), mid = (row.top + row.bottom) / 2;
+    return RECT{row.right - g.L(12) - s, mid - s / 2, row.right - g.L(12), mid - s / 2 + s};
 }
+// The switch: left of the gear (2026-11-30 user: the two together).
 RECT GlassSwitchRect(const GlassLayout& g, const RECT& row)
 {
-    const int w = g.L(32), h = g.L(18);
-    return RECT{row.right - g.L(12) - w, row.top + g.L(14), row.right - g.L(12), row.top + g.L(14) + h};
+    const RECT gear = GlassGearRect(g, row);
+    const int w = g.L(34), h = g.L(19), mid = (gear.top + gear.bottom) / 2;
+    return RECT{gear.left - g.L(12) - w, mid - h / 2, gear.left - g.L(12), mid - h / 2 + h};
 }
 
 void ClampGlassScroll()
@@ -13834,11 +16015,12 @@ void ClampGlassScroll()
 bool ContainsPoint(const RECT& r, int x, int y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
 
 // A glass box: drawn hard-edged in its colour (see OverlayAlpha::Glass), made translucent and smoothed later.
-void GlassBox(HDC hdc, const RECT& r, int radius, COLORREF color, uint8_t alpha, uint8_t corners)
+// `hole`: a part that a box drawn later covers completely; it is neither filled nor searched (test334: the menu's
+// shadow, border and panel were about ten layers over the whole panel).
+void GlassBox(HDC hdc, const RECT& r, int radius, COLORREF color, uint8_t alpha, uint8_t corners, const RECT* hole)
 {
     const int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return;
-    alpha = (uint8_t)(alpha * std::clamp(glassOpacity, 20, 100) / 100);   // Settings: UI opacity
     int width = 0, height = 0;
     uint32_t* px = DibPixels(hdc, width, height);
     if (!px)
@@ -13849,9 +16031,25 @@ void GlassBox(HDC hdc, const RECT& r, int radius, COLORREF color, uint8_t alpha,
     radius = std::clamp(radius, 0, std::min(w, h) / 2);
     const uint32_t rgb = ((uint32_t)GetRValue(color) << 16) | ((uint32_t)GetGValue(color) << 8) | GetBValue(color);
     const OverlayAlpha::Glass glass{r.left, r.top, r.right, r.bottom, radius, rgb, alpha, corners};
-    HardRoundBox(hdc, px, width, height, glass, color);
-    translucentRects.push_back({r.left, r.top, r.right, r.bottom, rgb, alpha});
+    const OverlayAlpha::Translucent whole{r.left, r.top, r.right, r.bottom, rgb, alpha};
+    if (hole)
+    {
+        OverlayAlpha::Translucent parts[4];
+        const int n = OverlayAlpha::AroundHole(whole, hole->left, hole->top, hole->right, hole->bottom, parts);
+        HardRoundBox(hdc, px, width, height, glass, color, hole);
+        translucentRects.insert(translucentRects.end(), parts, parts + n);
+    }
+    else
+    {
+        HardRoundBox(hdc, px, width, height, glass, color);
+        translucentRects.push_back(whole);
+    }
     glassShapes.push_back(glass);
+}
+// The part of the menu's panel that is surely covered by the panel drawn in it: whole rows between its round corners.
+RECT PanelInside(const RECT& panel, int radius, int rim)
+{
+    return RECT{panel.left + rim, panel.top + rim + radius, panel.right - rim, panel.bottom - rim - radius};
 }
 
 // Line icons of the page (centre cx, cy; size u).
@@ -13951,6 +16149,99 @@ void GlassRingBox(HDC hdc, const RECT& r, int radius, COLORREF fill, uint8_t fil
     // A cut corner's inner line is `width` further in along the diagonal: sqrt(2) - 1 more along the edges.
     GlassBox(hdc, RECT{r.left + width, r.top + width, r.right - width, r.bottom - width},
              std::max(0, radius - (int)std::lround(width * 0.414f)), fill, fillA, corners);
+}
+
+// A lit frame (2026-12-03 design, the home screen's buttons brought to the menu): over glass `base`, a fill of the
+// accent fading from `from` % on the left to `to` % on the right, a line bright on the left and fading to the
+// right, and (unless `bar` is false) a bar on the left edge. The fill is a run of glass strips, each its own colour (OverlayAlpha finds
+// glass by colour); the line and the bar are solid ink over them.
+COLORREF LitBright() { return MixRgb(GlassAccent(), RGB(255,255,255), 92); }
+COLORREF LitFaded() { return MixRgb(GlassAccent(), RGB(255,255,255), 60); }
+COLORREF LitFillAt(COLORREF base, int from, int to, float t)
+{
+    return MixRgb(base, GlassAccent(), (int)std::lround(from + (to - from) * std::clamp(t, 0.0f, 1.0f)));
+}
+void GlassLitFrame(HDC hdc, const RECT& r, int radius, COLORREF base, uint8_t baseA, int from, int to, float scale, bool bar = true)
+{
+    using namespace OverlayAlpha;
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    radius = std::clamp(radius, 0, std::min(w, h) / 2);
+    const auto fillAt = [&](int x) { return LitFillAt(base, from, to, (x - r.left + 0.5f) / w); };
+    // The two ends carry the round corners; between them, strips about 7 units wide (wider ones band).
+    const int end = std::max(radius, 1), inner = w - 2 * end;
+    GlassBox(hdc, RECT{r.left, r.top, r.left + end, r.bottom}, radius, fillAt(r.left), baseA, Corners(Round, Square, Round, Square));
+    GlassBox(hdc, RECT{r.right - end, r.top, r.right, r.bottom}, radius, fillAt(r.right - 1), baseA, Corners(Square, Round, Square, Round));
+    if (inner > 0)
+    {
+        const int strips = std::clamp(inner / std::max(3, (int)std::lround(7 * scale)), 1, 64);
+        for (int i = 0; i < strips; i++)
+        {
+            const int x0 = r.left + end + inner * i / strips, x1 = r.left + end + inner * (i + 1) / strips;
+            GlassBox(hdc, RECT{x0, r.top, x1, r.bottom}, 0, fillAt((x0 + x1) / 2), baseA, Corners(Square, Square, Square, Square));
+        }
+    }
+    // The line: almost white on the left, 45 % of the light accent at 45 % of the width, 10 % on the right
+    // (mixed with the fill under it, as solid ink).
+    const float thick = std::max(1.0f, 1.2f * scale), in = thick / 2;
+    const auto inkAt = [&](float x)
+    {
+        const float t = std::clamp((x - r.left) / (float)w, 0.0f, 1.0f);
+        const COLORREF line = t < 0.45f ? MixRgb(LitBright(), LitFaded(), (int)(t / 0.45f * 100)) : LitFaded();
+        const float a = t < 0.45f ? 0.95f + (0.45f - 0.95f) * t / 0.45f : 0.45f + (0.10f - 0.45f) * (t - 0.45f) / 0.55f;
+        return MixRgb(fillAt((int)x), line, (int)std::lround(a * 100));
+    };
+    const float L = r.left + in, T = r.top + in, R = r.right - in, B = r.bottom - in, rad = std::max(0.0f, radius - in);
+    std::vector<float> xs, ys;
+    const float pi = 3.14159265f;
+    const auto arc = [&](float cx, float cy, float a0, float a1)
+    {
+        for (int k = 0; k <= 8; k++)
+        {
+            const float a = a0 + (a1 - a0) * k / 8;
+            xs.push_back(cx + rad * std::cos(a));
+            ys.push_back(cy + rad * std::sin(a));
+        }
+    };
+    const auto edge = [&](float x0, float y0, float x1, float y1, int n)
+    {
+        for (int k = 1; k < n; k++) { xs.push_back(x0 + (x1 - x0) * k / n); ys.push_back(y0 + (y1 - y0) * k / n); }
+    };
+    arc(L + rad, T + rad, pi, 1.5f * pi);
+    edge(L + rad, T, R - rad, T, 24);
+    arc(R - rad, T + rad, 1.5f * pi, 2 * pi);
+    arc(R - rad, B - rad, 0, 0.5f * pi);
+    edge(R - rad, B, L + rad, B, 24);
+    arc(L + rad, B - rad, 0.5f * pi, pi);
+    const size_t n = xs.size();
+    for (size_t i = 0; i < n; i++)
+    {
+        const size_t j = (i + 1) % n;
+        DrawLineSmooth(hdc, xs[i], ys[i], xs[j], ys[j], thick, inkAt((xs[i] + xs[j]) / 2));
+    }
+    if (!bar) return;   // a pill: its round end is the bright edge
+    const int bw = std::max(2, (int)std::lround(3 * scale)), gap = std::min((int)std::lround(10 * scale), h / 5);
+    DrawRoundBox(hdc, r.left, r.top + gap, bw - 1, h - 2 * gap - 1, bw / 2, LitBright());
+}
+
+// Glass edge (2026-12-03): a 1 px light line just inside a panel's top edge, brightest in the middle and fading
+// toward the rounded corners. Solid ink (it stays solid over the translucent glass), drawn into the DIB directly.
+void DrawGlassSheen(HDC hdc, const RECT& r, int radius, COLORREF base = RGB(14,22,40), COLORREF light = RGB(150,186,244))
+{
+    int width = 0, height = 0;
+    uint32_t* px = DibPixels(hdc, width, height);
+    if (!px) return;
+    POINT org{};
+    GetViewportOrgEx(hdc, &org);
+    const int y = r.top + 1 + org.y, x0 = r.left + radius + org.x, x1 = r.right - radius + org.x;
+    if (y < 0 || y >= height || x1 <= x0) return;
+    for (int x = std::max(0, x0); x < std::min(width, x1); x++)
+    {
+        const float t = (x - x0) / (float)std::max(1, x1 - x0 - 1);
+        const int k = (int)std::lround(std::sin(t * 3.14159265f) * 70);
+        const COLORREF c = MixRgb(base, light, k);
+        px[(size_t)y * width + x] = ((uint32_t)GetRValue(c) << 16) | ((uint32_t)GetGValue(c) << 8) | GetBValue(c);
+    }
 }
 
 // The four-pointed star of the OriginX mark (filled), centre (cx, cy), `u` from tip to tip.
@@ -14109,6 +16400,66 @@ void DrawModuleGlyph(HDC hdc, DetailFeature f, float cx, float cy, float u, COLO
         seg(-0.38f, 0.18f, 0.38f, 0.18f); P(0.38f, 0.18f); P(0.2f, 0.04f); P(0.2f, 0.32f); fill();
         break;
     case DetailFeature::Combo: text(L"×", 0.8f); break;
+    case DetailFeature::GameLanguage: text(L"\u6587", 0.7f); break;   // the card's glyph (FeatureGlyph)
+    case DetailFeature::FloatingPanels:   // three separate panels, like the split chest
+        rect(-0.4f, -0.4f, 0.4f, -0.08f); rect(-0.4f, 0.0f, 0.4f, 0.22f); box(-0.4f, 0.3f, 0.4f, 0.4f);
+        break;
+    case DetailFeature::AutoJump:        // up over a step
+        seg(-0.44f, 0.38f, 0.02f, 0.38f); seg(0.02f, 0.38f, 0.02f, 0.12f); seg(0.02f, 0.12f, 0.44f, 0.12f);
+        seg(-0.2f, 0.2f, -0.2f, -0.36f); P(-0.38f, -0.18f); P(-0.2f, -0.38f); P(-0.02f, -0.18f); line(false);
+        break;
+    case DetailFeature::AutoSneak:       // down to the ground
+        seg(-0.4f, 0.38f, 0.4f, 0.38f); seg(0, -0.4f, 0, 0.2f); P(-0.2f, 0.0f); P(0, 0.2f); P(0.2f, 0.0f); line(false);
+        break;
+    case DetailFeature::AutoSprint:      // two arrows ahead
+        P(-0.34f, -0.32f); P(-0.02f, 0.0f); P(-0.34f, 0.32f); line(false); P(0.06f, -0.32f); P(0.38f, 0.0f); P(0.06f, 0.32f); line(false);
+        break;
+    case DetailFeature::DeathCoords:     // a gravestone
+        arc(0, -0.1f, 0.28f, pi, 2 * pi, 14); P(0.28f, 0.36f); P(-0.28f, 0.36f); line(true);
+        seg(0, -0.18f, 0, 0.14f); seg(-0.12f, -0.06f, 0.12f, -0.06f); seg(-0.44f, 0.36f, 0.44f, 0.36f);
+        break;
+    case DetailFeature::PotionEffects:   // a flask
+        P(-0.1f, -0.4f); P(-0.1f, -0.1f); P(-0.34f, 0.36f); P(0.34f, 0.36f); P(0.1f, -0.1f); P(0.1f, -0.4f); line(false);
+        seg(-0.18f, -0.4f, 0.18f, -0.4f); seg(-0.22f, 0.14f, 0.22f, 0.14f);
+        break;
+    case DetailFeature::FovChanger:      // the angle you see
+        P(0.4f, -0.34f); P(-0.36f, 0.0f); P(0.4f, 0.34f); line(false); arc(-0.36f, 0, 0.46f, -0.42f, 0.42f, 10); line(false);
+        break;
+    case DetailFeature::PaperDoll:       // a figure
+        arc(0, -0.28f, 0.14f, 0, 2 * pi, 16); line(true); rect(-0.14f, -0.1f, 0.14f, 0.2f);
+        seg(-0.24f, -0.1f, -0.24f, 0.14f); seg(0.24f, -0.1f, 0.24f, 0.14f); seg(-0.08f, 0.2f, -0.08f, 0.44f); seg(0.08f, 0.2f, 0.08f, 0.44f);
+        break;
+    case DetailFeature::FogColor:        // drifting bands
+        seg(-0.42f, -0.24f, 0.2f, -0.24f); seg(-0.2f, -0.02f, 0.42f, -0.02f); seg(-0.42f, 0.2f, 0.08f, 0.2f); seg(0.22f, 0.2f, 0.42f, 0.2f);
+        break;
+    case DetailFeature::CustomInventory: // a column, a table and a row of slots
+        rect(-0.42f, -0.4f, -0.22f, 0.06f); rect(-0.02f, -0.4f, 0.42f, 0.06f);
+        for (int k = 0; k < 3; k++) rect(-0.42f + k * 0.3f, 0.18f, -0.18f + k * 0.3f, 0.42f);
+        break;
+    case DetailFeature::CameraTilt:    // the screen, with the horizon at an angle
+        rect(-0.44f, -0.34f, 0.44f, 0.34f); seg(-0.44f, 0.2f, 0.44f, -0.2f);
+        seg(0, -0.1f, 0, 0.1f); seg(-0.1f, 0, 0.1f, 0);
+        break;
+    case DetailFeature::Schematic:       // a block as a drawing: the three faces you see
+        P(0, -0.44f); P(0.39f, -0.22f); P(0.39f, 0.22f); P(0, 0.44f); P(-0.39f, 0.22f); P(-0.39f, -0.22f); line(true);
+        P(-0.39f, -0.22f); P(0, 0); P(0.39f, -0.22f); line(false);
+        seg(0, 0, 0, 0.44f);
+        break;
+    case DetailFeature::InventoryHud:    // three rows of cells
+        rect(-0.42f, -0.34f, 0.42f, 0.34f);
+        seg(-0.14f, -0.34f, -0.14f, 0.34f); seg(0.14f, -0.34f, 0.14f, 0.34f); seg(-0.42f, -0.11f, 0.42f, -0.11f); seg(-0.42f, 0.11f, 0.42f, 0.11f);
+        break;
+    case DetailFeature::Freelook:        // an eye
+        P(-0.44f, 0); P(-0.22f, -0.22f); P(0, -0.28f); P(0.22f, -0.22f); P(0.44f, 0); P(0.22f, 0.22f); P(0, 0.28f); P(-0.22f, 0.22f); line(true);
+        arc(0, 0, 0.12f, 0, 2 * pi, 14); line(true);
+        break;
+    case DetailFeature::MotionBlur:   // a moving bar with fading copies behind it
+        rect(0.1f, -0.3f, 0.36f, 0.3f); seg(-0.42f, -0.18f, 0.02f, -0.18f); seg(-0.32f, 0.0f, 0.02f, 0.0f); seg(-0.42f, 0.18f, 0.02f, 0.18f);
+        break;
+    case DetailFeature::BlockAnimation:   // a block with pieces flying off
+        rect(-0.3f, -0.06f, 0.14f, 0.38f);
+        box(0.22f, -0.4f, 0.34f, -0.28f); box(-0.12f, -0.42f, 0.0f, -0.3f); box(0.3f, -0.12f, 0.42f, 0.0f);
+        break;
     case DetailFeature::Minimap: arc(0,0,0.42f,0,2*pi,26); line(true); seg(0,-0.3f,0,0.3f); seg(-0.3f,0,0.3f,0); break;
     case DetailFeature::HitEffect:    // burst
         for (int k = 0; k < 8; k++) { const float a = pi / 4 * k; seg(0.16f * std::cos(a), 0.16f * std::sin(a), (k % 2 ? 0.32f : 0.44f) * std::cos(a), (k % 2 ? 0.32f : 0.44f) * std::sin(a)); }
@@ -14171,44 +16522,111 @@ int CapsWidth(HDC hdc, const std::wstring& text, int size, int tracking)
 // `onAccentRow` is kept for callers that draw it on an accent surface: the track is then the lighter accent.
 // The switches slide (2026-11-03 user report: they jumped): each one, known by where it is drawn, eases its knob and
 // colour toward the new state over ~120 ms; while any is moving the menu repaints every frame (switchAnimUntil).
-struct SwitchMotion { float p = 0; ULONGLONG at = 0; };
+// 2026-12-01 (author, test144): a page change (Visual -> HUD) slid a switch from the card that was there before; and
+// the slide felt jerky (it jumped a third of the way in the first frame). Now each slide is a 180 ms ease-in-out
+// from where it was, and a different page (or scroll) starts with every switch at rest.
+struct SwitchMotion { float from = 0, p = 0, target = 0; ULONGLONG start = 0, at = 0; };
 std::map<std::pair<int, int>, SwitchMotion> switchMotions;
 ULONGLONG switchAnimUntil = 0;
+extern int glassRowScroll;
+constexpr float kSwitchSlideMs = 180.0f;
 
 float SwitchProgress(const RECT& r, bool on)
 {
-    const ULONGLONG now = GetTickCount64();
     const float target = on ? 1.0f : 0.0f;
+    if (scrollStripDrawing) return target;
+    const ULONGLONG now = GetTickCount64();
+    // What page is shown: switches of another page are other switches, even where they sit at the same place.
+    static long long lastPage = -1;
+    const long long page = (long long)modsTab | ((long long)selectedCategory << 4) | ((long long)detailFeature << 12) |
+                           ((long long)(featureScrollRow & 0xFFFF) << 24) | ((long long)(glassRowScroll & 0xFFFF) << 40);
+    if (page != lastPage) { lastPage = page; switchMotions.clear(); }
     if (switchMotions.size() > 512) switchMotions.clear();
     auto [it, fresh] = switchMotions.try_emplace({r.left, r.top});
     SwitchMotion& m = it->second;
     // A switch not drawn for a while (another page, scrolled) shows its state at once.
-    if (fresh || now - m.at > 250) m.p = target;
-    else {
-        const float dt = (now - m.at) / 1000.0f;
-        m.p += (target - m.p) * (1.0f - std::exp(-dt * 28.0f));
-        if (std::fabs(target - m.p) < 0.01f) m.p = target;
+    if (fresh || now - m.at > 250) { m.p = m.from = m.target = target; m.start = now; }
+    else if (target != m.target) { m.from = m.p; m.target = target; m.start = now; }
+    if (m.p != m.target) {
+        const float t = std::clamp((now - m.start) / kSwitchSlideMs, 0.0f, 1.0f);
+        const float e = t * t * (3.0f - 2.0f * t);   // ease in and out
+        m.p = t >= 1.0f ? m.target : m.from + (m.target - m.from) * e;
     }
     m.at = now;
-    if (m.p != target) switchAnimUntil = now + 40;
+    if (m.p != m.target) switchAnimUntil = now + 40;
     return m.p;
 }
 
+// A smooth pill (round ends, anti-aliased) filled with a left-to-right gradient, painted straight into the back buffer
+// so the colour changes pixel by pixel. Logical, fractional coordinates. Returns false when there is no back buffer.
+bool FillPillSmooth(HDC hdc, float x0, float y0, float x1, float y1, COLORREF left, COLORREF right)
+{
+    int width = 0, height = 0;
+    uint32_t* px = DibPixels(hdc, width, height);
+    if (!px || x1 <= x0 || y1 <= y0) return false;
+    POINT o{0, 0};
+    LPtoDP(hdc, &o, 1);
+    x0 += o.x; x1 += o.x; y0 += o.y; y1 += o.y;
+    const float r = std::min(y1 - y0, x1 - x0) / 2, cy = (y0 + y1) / 2, ax = x0 + r, bx = x1 - r;
+    constexpr int kSub = 4;
+    for (int y = (int)std::floor(y0); y < (int)std::ceil(y1); y++)
+        for (int x = (int)std::floor(x0); x < (int)std::ceil(x1); x++)
+        {
+            int inside = 0;
+            for (int sy = 0; sy < kSub; sy++)
+                for (int sx = 0; sx < kSub; sx++)
+                {
+                    const float qx = x + (sx + 0.5f) / kSub, qy = y + (sy + 0.5f) / kSub;
+                    const float ex = qx - std::clamp(qx, ax, bx), ey = qy - cy;
+                    if (ex * ex + ey * ey <= r * r) inside++;
+                }
+            const int k = (int)std::lround(100.0f * std::clamp((x + 0.5f - x0) / (x1 - x0), 0.0f, 1.0f));
+            BlendPixel(px, width, height, x, y, MixRgb(left, right, k), inside * 255 / (kSub * kSub));
+        }
+    return true;
+}
+
+// A pill filled with a left-to-right gradient: smooth pixels when the back buffer is there, glass strips otherwise.
+void GlassPillGradient(HDC hdc, const RECT& r, COLORREF left, COLORREF right)
+{
+    using namespace OverlayAlpha;
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    if (FillPillSmooth(hdc, (float)r.left, (float)r.top, (float)r.right, (float)r.bottom, left, right)) return;
+    const int end = std::min(h / 2, w / 2), inner = w - 2 * end;
+    const auto at = [&](int x) { return MixRgb(left, right, (int)std::lround(100.0f * (x - r.left + 0.5f) / w)); };
+    GlassBox(hdc, RECT{r.left, r.top, r.left + end, r.bottom}, end, at(r.left), 255, Corners(Round, Square, Round, Square));
+    GlassBox(hdc, RECT{r.right - end, r.top, r.right, r.bottom}, end, at(r.right - 1), 255, Corners(Square, Round, Square, Round));
+    for (LONG x = r.left + end; x < r.left + end + inner; x += 2)
+        GlassBox(hdc, RECT{x, r.top, std::min<LONG>(x + 2, r.left + end + inner), r.bottom}, 0, at((int)x + 1), 255, Corners(Square, Square, Square, Square));
+}
+
+// The switch (2026-12-04 author request: prettier, like the lit frames). On: a track lit from the left (light accent
+// fading into the accent) with a light rim and a white knob. Off: a dark track with a faint
+// accent outline and a pale knob. `onAccentRow` is kept for callers; the lit track reads on every background.
 void DrawGlassSwitch(HDC hdc, const RECT& r, bool on, const GlassColors& c, bool onAccentRow)
 {
+    (void)onAccentRow;
     const int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return;
     const float p = SwitchProgress(r, on);
-    const COLORREF onTrack = onAccentRow ? GlassAccentLight() : GlassAccent();
-    const COLORREF track = MixRgb(c.track, onTrack, (int)std::lround(p * 100));
-    GlassBox(hdc, r, h / 2, track, 255);
-    const int pad = std::max(2, h / 8), knob = h - 2 * pad;
+    const int k = (int)std::lround(p * 100);
+    const COLORREF A = GlassAccent();
+    const COLORREF offFill = MixRgb(c.track, RGB(0,0,0), 22), offEdge = MixRgb(c.track, LitFaded(), 30);
+    const COLORREF edge = MixRgb(offEdge, MixRgb(A, RGB(255,255,255), 45), k);
+    // Lit from the left: a clearly lighter accent on the left, a deeper accent on the right.
+    const COLORREF left = MixRgb(offFill, MixRgb(A, RGB(255,255,255), 42), k), right = MixRgb(offFill, MixRgb(A, RGB(0,0,0), 18), k);
+    const float rim = std::max(1.0f, h / 18.0f);
+    GlassPillGradient(hdc, r, edge, MixRgb(edge, right, 40));
+    GlassPillGradient(hdc, RECT{(LONG)std::lround(r.left + rim), (LONG)std::lround(r.top + rim), (LONG)std::lround(r.right - rim), (LONG)std::lround(r.bottom - rim)}, left, right);
+    const float pad = std::max(2.0f, h / 8.0f), knob = h - 2 * pad;
     if (knob <= 0) return;
-    const int left = r.left + pad, right = r.right - pad - knob;
-    const int kx = left + (int)std::lround((right - left) * p), ky = r.top + pad;
-    const COLORREF offKnob = glassDark ? RGB(170,178,198) : RGB(255,255,255);
-    const COLORREF knobColor = MixRgb(offKnob, RGB(255,255,255), (int)std::lround(p * 100));
-    GlassBox(hdc, RECT{kx, ky, kx + knob, ky + knob}, knob / 2, knobColor, 255);
+    const float cy = r.top + h / 2.0f, kl = r.left + pad + knob / 2, kr = r.right - pad - knob / 2, kx = kl + (kr - kl) * p;
+    const COLORREF knobColor = MixRgb(RGB(196,208,232), RGB(255,255,255), k);
+    // A soft darker ring under the knob so it sits on the track, then the knob.
+    const COLORREF under = MixRgb(left, right, (int)std::lround(100 * p));
+    DrawLineSmooth(hdc, kx, cy + 0.5f, kx, cy + 0.5f, knob + 2.0f, MixRgb(under, RGB(0,0,0), 30));
+    DrawLineSmooth(hdc, kx, cy, kx, cy, knob, knobColor);
 }
 
 // The parts every page shares: the panel (a soft shadow, a light rim, the glass) and the top bar: the OriginX mark,
@@ -14219,6 +16637,8 @@ void DrawGlassFrame(HDC hdc, const GlassLayout& g, const GlassColors& c, GlassRa
     const int radius = g.L(kPanelRadius);
 
     // Drop shadow (Settings: its strength): thin rings of dark glass, fading out, mostly under the panel.
+    const int rim = std::max(1, g.L(1));
+    const RECT inside = PanelInside(panel, radius, rim);
     if (glassShadow > 0)
     {
         constexpr int kRings = 12;
@@ -14228,37 +16648,67 @@ void DrawGlassFrame(HDC hdc, const GlassLayout& g, const GlassColors& c, GlassRa
             const int grow = g.L(1.6f * (kRings - k)), drop = g.L(12);
             const int alpha = (int)(glassShadow * 0.9f * f * f);
             GlassBox(hdc, RECT{panel.left - grow, panel.top - grow / 2 + drop, panel.right + grow, panel.bottom + grow + drop},
-                     radius + grow, RGB(0,0,1 + k), (uint8_t)std::clamp(alpha, 1, 255));
+                     radius + grow, RGB(0,0,1 + k), (uint8_t)std::clamp(alpha, 1, 255), OverlayAlpha::AllRound, &inside);
         }
     }
-    const int rim = std::max(1, g.L(1));
-    GlassBox(hdc, panel, radius, c.border, c.borderA);
+    menuVeilRect = panel;
+    GlassBox(hdc, panel, radius, c.border, c.borderA, OverlayAlpha::AllRound, &inside);
     GlassBox(hdc, RECT{panel.left + rim, panel.top + rim, panel.right - rim, panel.bottom - rim}, radius - rim, c.panel, c.panelA);
+    DrawGlassSheen(hdc, panel, radius, AddRgb(c.panel, 3, 3, 4), MixRgb(c.panel, RGB(170,200,250), 75));
+
+    // The sidebar: darker glass on the left, a hairline at its edge.
+    {
+        using namespace OverlayAlpha;
+        const RECT side{panel.left + rim, panel.top + rim, g.x + g.L(kSideW), panel.bottom - rim};
+        const COLORREF tint = glassDark ? MixRgb(c.panel, RGB(0,0,0), 16) : AddRgb(c.panel, -8, -7, -4);
+        GlassBox(hdc, side, radius - rim, tint, glassDark ? 250 : c.panelA, Corners(Round, Square, Round, Square));
+        HBRUSH line = CreateSolidBrush(c.line);
+        const RECT hair{side.right, panel.top + rim, side.right + std::max(1, g.L(1)), panel.bottom - rim};
+        FillRect(hdc, &hair, line);
+        DeleteObject(line);
+    }
 
     // The mark and the name.
     {
-        const int logo = g.L(26), mid = g.y + g.L(kBarY + kBarH / 2);
-        if (!DrawLogo(hdc, g.x + g.L(kMainX), mid - logo / 2, logo))
-            DrawBrandStar(hdc, g.x + g.L(kMainX) + logo / 2.0f, (float)mid, (float)logo, GlassAccent());
+        const int logo = g.L(22), mid = g.y + g.L(36);
+        if (!DrawLogo(hdc, g.x + g.L(20), mid - logo / 2, logo))
+            DrawBrandStar(hdc, g.x + g.L(20) + logo / 2.0f, (float)mid, (float)logo, GlassAccent());
         FontStyle bold(FW_BOLD);
-        const int size = std::max(13, g.L(16));
-        DrawTextSimple(hdc, g.x + g.L(kMainX + 33), mid - TextMiddle(hdc, size), L"OriginX", c.text, size);
+        const int size = std::max(13, g.L(17));
+        DrawTextSimple(hdc, g.x + g.L(20 + 30), mid - TextMiddle(hdc, size), L"OriginX", c.text, size);
     }
 
-    // The page switcher: a track with the chosen page on a lighter pill.
+    // Search (every page; it searches the modules).
     {
-        const RECT track = GlassRailTrack(g);
-        GlassBox(hdc, track, g.L(12), c.chip, c.chipA);
+        const RECT r = GlassSearchRect(g);
+        const bool typing = searchActive && current == GlassRail::Mods && !GlassHasBack();
+        if (typing)
+            GlassRingBox(hdc, r, g.L(10), c.sel, c.selA, GlassAccent(), kGlassAccentAlpha, std::max(1, g.L(1.2f)), OverlayAlpha::AllRound);
+        else
+            GlassRingBox(hdc, r, g.L(10), c.chip, c.chipA, c.line, 255, std::max(1, g.L(0.8f)), OverlayAlpha::AllRound);
+        const int mid = (r.top + r.bottom) / 2;
+        DrawSearchIcon(hdc, r.left + g.L(16), (float)mid, (float)g.L(13), typing ? GlassAccent() : c.muted);
         const int size = std::max(12, g.L(12));
+        FontStyle semi(FW_SEMIBOLD);
+        if (searchQuery.empty() && !typing)
+            DrawTextSimple(hdc, r.left + g.L(32), mid - TextMiddle(hdc, size), L"Search", c.muted, size);
+        else
+            DrawTextSimple(hdc, r.left + g.L(32), mid - TextMiddle(hdc, size), searchQuery + ImeTail(typing), c.text, size);
+    }
+
+    // The pages, one under another: the chosen one filled, with an accent bar at the sidebar's edge.
+    {
+        const int size = std::max(12, g.L(12.5f));
         for (int k = 0; k < 4; k++)
         {
             const int i = (int)kRailOrder[k];
             const RECT r = GlassRailRect(g, i);
             const bool chosen = i == (int)current;
-            if (chosen) GlassRingBox(hdc, r, g.L(9), c.sel, c.selA, c.line, 255, std::max(1, g.L(0.8f)), OverlayAlpha::AllRound);
-            const COLORREF ink = chosen ? c.text : c.icon;
             const int mid = (r.top + r.bottom) / 2;
-            const float ix = r.left + g.L(18), u = (float)g.L(14);
+            if (chosen)   // a lit frame over the sidebar's glass (2026-12-03 design)
+                GlassLitFrame(hdc, r, g.L(10), MixRgb(c.panel, RGB(0,0,0), 16), 250, 30, 3, g.L(1000) / 1000.0f);
+            const COLORREF ink = chosen ? c.text : c.icon;
+            const float ix = (float)(r.left + g.L(19)), u = (float)g.L(15);
             switch (kRailOrder[k])
             {
             case GlassRail::Mods:     DrawGlassIcon(hdc, GlassIcon::Puzzle, ix, (float)mid, u, ink); break;
@@ -14267,54 +16717,54 @@ void DrawGlassFrame(HDC hdc, const GlassLayout& g, const GlassColors& c, GlassRa
             default:                  DrawHomeIcon(hdc, HomeItem::Settings, ix, (float)mid, u * 1.1f, ink); break;
             }
             FontStyle weight(chosen ? FW_BOLD : FW_SEMIBOLD);
-            DrawTextSimple(hdc, r.left + g.L(31), mid - TextMiddle(hdc, size), kRailNames[k], ink, size);
+            DrawTextSimple(hdc, r.left + g.L(38), mid - TextMiddle(hdc, size), kRailNames[k], ink, size);
         }
     }
 
-    // Light / dark and close.
-    {
-        const RECT r = GlassRailRect(g, (int)GlassRail::Theme);
-        GlassBox(hdc, r, g.L(11), c.chip, c.chipA);
-        DrawGlassIcon(hdc, glassDark ? GlassIcon::Sun : GlassIcon::Moon, (r.left + r.right) / 2.0f, (r.top + r.bottom) / 2.0f, (float)g.L(15), c.icon);
-    }
+    // Close.
     {
         const RECT r = GlassCloseRect(g);
-        GlassBox(hdc, r, g.L(11), c.chip, c.chipA);
-        DrawGlassIcon(hdc, GlassIcon::Close, (r.left + r.right) / 2.0f, (r.top + r.bottom) / 2.0f, (float)g.L(13), c.icon);
+        GlassRingBox(hdc, r, g.L(9), c.chip, c.chipA, c.line, 255, std::max(1, g.L(0.8f)), OverlayAlpha::AllRound);
+        DrawGlassIcon(hdc, GlassIcon::Close, (r.left + r.right) / 2.0f, (r.top + r.bottom) / 2.0f, (float)g.L(11), c.icon);
     }
     if (GlassHasBack())
     {
         const RECT r = GlassBackRect(g);
-        GlassBox(hdc, r, g.L(10), c.chip, c.chipA);
-        DrawGlassIcon(hdc, GlassIcon::Back, (r.left + r.right) / 2.0f, (r.top + r.bottom) / 2.0f, (float)g.L(15), c.icon);
+        GlassRingBox(hdc, r, g.L(8), c.chip, c.chipA, c.line, 255, std::max(1, g.L(0.8f)), OverlayAlpha::AllRound);
+        DrawGlassIcon(hdc, GlassIcon::Back, (r.left + r.right) / 2.0f, (r.top + r.bottom) / 2.0f, (float)g.L(12), c.icon);
     }
 }
 
-// A page's title under the top bar (right of the back button on a module's page), with a grey caption after it.
+// A page's title at the top of the page area, with a grey caption under it. A module's page instead has the
+// breadcrumb "Modules / <name>" beside the back button, then the name, an ON / OFF pill and (drawn by the caller)
+// the explanation line.
 void DrawGlassTitle(HDC hdc, const GlassLayout& g, const GlassColors& c, const std::wstring& title, const std::wstring& caption)
 {
-    const int x = g.x + g.L(GlassHasBack() ? kMainX + 46 : kMainX + 2);
-    const int mid = g.y + g.L(kChipY + 15);
-    const int size = std::max(14, g.L(19));
-    int end = x;
+    (void)caption;   // 2026-12-17: no captions
+    if (GlassHasBack())
     {
+        // 2026-12-17 design: back button, "Modules / VISUAL" over the module's name; no ON / OFF here.
+        const RECT back = GlassBackRect(g);
+        GlassBox(hdc, back, g.L(10), c.fill, c.fillA);
+        DrawGlassIcon(hdc, GlassIcon::Back, (back.left + back.right) / 2.0f, (back.top + back.bottom) / 2.0f, (float)g.L(12), c.muted);
+        const int x = back.right + g.L(14), small = std::max(12, g.L(12)), big = std::max(16, g.L(22));
+        {
+            FontStyle semi(FW_SEMIBOLD);
+            const std::wstring crumb = std::wstring(Lang::T(L"モジュール", L"Modules")) + L" / " + kModsTabNames[(int)ModsTabOf(detailFeature)];
+            DrawTextSimple(hdc, x, back.top + g.L(2), crumb, c.muted, small);
+        }
         FontStyle bold(FW_BOLD);
-        DrawTextSimple(hdc, x, mid - TextMiddle(hdc, size), title, c.text, size);
-        end += TextWidth(hdc, title, size);
+        DrawTextSimple(hdc, x, back.bottom - g.L(2) - TextMiddle(hdc, big) * 2 + g.L(4), title, c.text, big);
+        return;
     }
-    if (!caption.empty())
-    {
-        FontStyle semi(FW_SEMIBOLD);
-        const int small = std::max(12, g.L(11));
-        DrawTextSimple(hdc, end + g.L(12), mid - TextMiddle(hdc, small), caption, c.muted, small);
-    }
+    DrawDawnTitle(hdc, g, c, title);
 }
 
 // A scrollbar at the panel's right edge: `first` of `count` positions shown, `shown` at a time (a thumb only).
 void DrawGlassScrollbar(HDC hdc, const GlassLayout& g, const GlassColors& c, float top, float height, int first, int count, int shown)
 {
     if (count <= shown || count <= 0) return;
-    const RECT track = g.R(kGlassW - 12, top, 3, height);
+    const RECT track = g.R(glassSidePanel ? glassMainR + 16 : kGlassW - 12, top, 3, height);
     const int th = track.bottom - track.top, thumb = std::max(g.L(24), th * shown / count);
     const int y = track.top + (th - thumb) * first / std::max(1, count - shown);
     const int w = track.right - track.left;
@@ -14328,7 +16778,7 @@ int ModsTabCount(ModsTab tab)
     {
         const DetailFeature f = kFeatureList[i];
         if (f == DetailFeature::MenuOpen || f == DetailFeature::FrameGen) continue;
-        n += tab == ModsTab::Quick ? FeaturePinned(f) : ModsTabOf(f) == tab;
+        n += tab == ModsTab::Quick || ModsTabOf(f) == tab;
     }
     return n;
 }
@@ -14345,209 +16795,595 @@ std::wstring CardTitle(DetailFeature f)
     }
 }
 
-// The line under a module's name: on / off and its key.
-std::wstring ModuleStatus(DetailFeature f)
+// ---- The module list (2026-12-16 design, docs/superpowers/specs/2026-12-16-modules-beam-design.md) ----
+// One rounded window with a blue line along its top. Top: the OriginX mark and name, the category tabs (ALL first)
+// and the search box. Middle: the modules as tiles in three columns (name, key, ON / OFF; on = a blue bar and tint
+// on the left). Hover: a blue outline, a pin star and "SETTINGS ›". Bottom: HUD, SKINS, PRESETS, SETTINGS.
+// Left click toggles, right click opens the module's settings, the star pins (pinned modules come first).
+// 2026-12-17 user: names were hard to read, and the hover's SETTINGS › sat where ON / OFF was, so a toggle opened
+// the settings. Now nothing moves on hover: star (pin) left, gear (settings) and switch right, bigger text.
+// listStyle 0: three columns; 1: two wider columns.
+int listStyle = 0;
+int kListCols = 3, kListRows = 7;
+float kTileH = 64, kTilePitch = 76;
+// 2026-12-17 design (dawn sky): the rail on the left (72 wide), the page right of it.
+constexpr float kRailW = 72, kModX = 96, kModR = kGlassW - 24, kModTop = 136, kTileGap = 12;
+void ApplyListStyle() { kListCols = 3; kListRows = 7; kTileH = 64; kTilePitch = 76; }
+constexpr float kBarTop = kGlassH;   // no bottom bar any more
+int modsHover = -1;   // tile under the mouse (position in GlassFeatures), -1 = none
+// Page changes inside the menu animate (2026-12-17 design): when the page changed and which way it moves
+// (1: into a module's page, -1: back to the list, 0: a rail page, faded in).
+ULONGLONG menuPageChangedAt = 0;
+int menuPageDir = 0;
+extern ULONGLONG homeAnimUntil;
+void NoteMenuPageChange(int dir = 0) { menuPageChangedAt = GetTickCount64(); menuPageDir = dir; }
+// 0..1 of the page change (eased); asks for repaints while it runs.
+float MenuPageT(float ms)
 {
-    std::wstring status = !FeatureHasSwitch(f) ? L"Settings" : FeatureEnabled(f) ? L"On" : L"Off";
-    if (const int* key = GetShortcutPtr(f))
-        if (*key)
-            status += L" · " + KeyName(*key);
-    return status;
+    const ULONGLONG now = GetTickCount64();
+    float t = menuAnimation ? std::min(1.0f, (now - menuPageChangedAt) / ms) : 1.0f;
+    if (t < 1) homeAnimUntil = now + 40;
+    return 1 - (1 - t) * (1 - t) * (1 - t);
+}
+
+// Tabs: "ALL 30" ... in one track at the page's top left.
+int ModsTabCount(ModsTab tab);
+RECT ListTabRect(const GlassLayout& g, int i)
+{
+    HDC dc = CreateCompatibleDC(nullptr);
+    int x = g.x + g.L(kModX + 4), w = 0;
+    const int size = std::max(12, g.L(13));
+    for (int k = 0; k < kModsTabCount && dc; k++)
+    {
+        FontStyle semi(FW_SEMIBOLD);
+        const int width = TextWidth(dc, kModsTabNames[k], size) + g.L(6) + TextWidth(dc, std::to_wstring(ModsTabCount((ModsTab)k)), std::max(12, g.L(12))) + g.L(28);
+        if (k == i) { w = width; break; }
+        x += width + g.L(2);
+    }
+    if (dc) DeleteDC(dc);
+    return RECT{x, g.y + g.L(76), x + w, g.y + g.L(104)};
+}
+RECT ListSearchRect(const GlassLayout& g) { return g.R(kModR - 240, 72, 240, 36); }
+RECT ListSearchClearRect(const GlassLayout& g) { return g.R(kModR - 34, 74, 30, 32); }
+
+// Pinned modules come first (GlassFeatures sorts them); a thin line and a little space split them from the rest.
+int ListPinnedCount()
+{
+    if (!searchQuery.empty()) return 0;
+    int n = 0;
+    for (DetailFeature f : GlassFeatures()) n += FeaturePinned(f) ? 1 : 0;
+    return n;
+}
+int ListRowOf(int pos, int pinned)
+{
+    if (pinned <= 0 || pinned >= (int)GlassFeatures().size()) return pos / kListCols;
+    return pos < pinned ? pos / kListCols : (pinned + kListCols - 1) / kListCols + (pos - pinned) / kListCols;
+}
+int ListRowCount()
+{
+    const int n = (int)GlassFeatures().size(), pinned = ListPinnedCount();
+    return n == 0 ? 0 : ListRowOf(n - 1, pinned) + 1;
+}
+constexpr float kListBottom = kGlassH - 16, kPinGap = 14;
+// The list's visible band: from under the hairline below the tabs to kListBottom; rows cut by its edges
+// fade out over these bands (DrawGlassMods).
+constexpr float kTilesTop = 124, kListTopFade = kModTop - kTilesTop - 1, kListBottomFade = 13;
+// The row the list shows at its top (fractional while it scrolls).
+float ListScrollPos()
+{
+    return menuScroll.page == ScrollPage::List ? (float)menuScroll.spring.x : (float)featureScrollRow;
+}
+int ListShownRows();
+// The list's bottom edge: a fade band under the last whole row, so at rest no part of the next row shows.
+float ListViewBottom()
+{
+    return kModTop + ListShownRows() * kTilePitch - kTileGap + (ListPinnedCount() > 0 ? kPinGap : 0) + kListBottomFade;
+}
+RECT ListTileRectAt(const GlassLayout& g, int pos, float y);   // at height y of the panel
+// The whole tile, even where the list's edges cut it (drawing); clicks go through ListPointInView too.
+RECT ListTileRect(const GlassLayout& g, int pos)
+{
+    const int pinned = ListPinnedCount();
+    const float row = ListRowOf(pos, pinned) - ListScrollPos();
+    const bool after = pinned > 0 && pos >= pinned && pinned < (int)GlassFeatures().size();
+    const float y = kModTop + row * kTilePitch + (after ? kPinGap : 0);
+    if (y + kTileH <= kTilesTop || y >= ListViewBottom()) return RECT{0, 0, 0, 0};
+    // On whole pixels counted from the list's first row, like the moving strip (SmoothScroll.h): nothing jumps when it stops.
+    RECT t = ListTileRectAt(g, pos, 0);
+    OffsetRect(&t, 0, g.L(kModTop) + g.L(ListRowOf(pos, pinned) * kTilePitch + (after ? kPinGap : 0)) -
+                      (int)std::lround(SmoothScroll::RowPx(ListScrollPos(), kTilePitch * g.s)));
+    return t;
+}
+RECT ListTileRectAt(const GlassLayout& g, int pos, float y)
+{
+    const int pinned = ListPinnedCount();
+    const int col = pinned > 0 && pos >= pinned ? (pos - pinned) % kListCols : pos % kListCols;
+    const float w = (kModR - kModX - (kListCols - 1) * kTileGap) / kListCols;
+    return g.R(kModX + col * (w + kTileGap), y, w, kTileH);
+}
+// A tile's fixed controls, from the right: the switch, the star (pin), the gear (settings).
+RECT ListSwitchRect(const GlassLayout& g, const RECT& tile)
+{
+    const int w = g.L(34), h = g.L(19), mid = (tile.top + tile.bottom) / 2;
+    return RECT{tile.right - g.L(16) - w, mid - h / 2, tile.right - g.L(16), mid - h / 2 + h};
+}
+RECT ListPinRect(const GlassLayout& g, const RECT& tile)
+{
+    const RECT sw = ListSwitchRect(g, tile);
+    const int s = g.L(24), mid = (tile.top + tile.bottom) / 2;
+    return RECT{sw.left - g.L(8) - s, mid - s / 2, sw.left - g.L(8), mid - s / 2 + s};
+}
+RECT ListSettingsRect(const GlassLayout& g, const RECT& tile)
+{
+    const RECT pin = ListPinRect(g, tile);
+    const int s = g.L(24), mid = (tile.top + tile.bottom) / 2;
+    return RECT{pin.left - g.L(4) - s, mid - s / 2, pin.left - g.L(4), mid - s / 2 + s};
+}
+// The rail: Modules, Skins, HUD, then (under a hairline) Settings.
+constexpr int kRailItems = 4;
+RECT ListBarRect(const GlassLayout& g, int i)
+{
+    return g.R(6, 18 + i * 70.0f + (i == 3 ? 17 : 0), kRailW - 12, 62);
+}
+
+bool ListPointInView(const GlassLayout& g, int, int my) { return my >= g.y + g.L(kTilesTop) && my < g.y + g.L(ListViewBottom()); }
+int ListShownRows() { return (int)((kListBottom - kModTop - (ListPinnedCount() > 0 ? kPinGap : 0) + kTileGap) / kTilePitch); }
+void ClampListScroll()
+{
+    featureScrollRow = std::clamp(featureScrollRow, 0, std::max(0, ListRowCount() - ListShownRows()));
+}
+
+std::wstring Upper(std::wstring t) { for (auto& ch : t) ch = (wchar_t)towupper(ch); return t; }
+
+// The module's key under its name: "KEY B" or "NO KEY".
+std::wstring ListKeyText(DetailFeature f)
+{
+    int* key = GetShortcutPtr(f);
+    if (!key || !*key) return L"NO KEY";
+    return L"KEY " + Upper(KeyName(*key));
+}
+
+void DrawListStar(HDC hdc, float cx, float cy, float r, COLORREF color, bool filled)
+{
+    POINT pts[10];
+    for (int k = 0; k < 10; k++)
+    {
+        const float a = -1.5707963f + k * 0.6283185f, rr = (k % 2) ? r * 0.45f : r;
+        pts[k] = POINT{(LONG)std::lround(cx + rr * std::cos(a)), (LONG)std::lround(cy + rr * std::sin(a))};
+    }
+    if (filled)
+    {
+        HBRUSH b = CreateSolidBrush(color);
+        HPEN pen = CreatePen(PS_SOLID, 1, color);
+        HGDIOBJ ob = SelectObject(hdc, b), op = SelectObject(hdc, pen);
+        Polygon(hdc, pts, 10);
+        SelectObject(hdc, ob); SelectObject(hdc, op);
+        DeleteObject(b); DeleteObject(pen);
+    }
+    else
+        for (int k = 0; k < 10; k++)
+            DrawLineSmooth(hdc, (float)pts[k].x, (float)pts[k].y, (float)pts[(k + 1) % 10].x, (float)pts[(k + 1) % 10].y,
+                           std::max(1.0f, r * 0.14f), color);
+}
+
+// The module list's window: the panel, its blue top line, the mark and "OriginX" (the Skins page has it too).
+bool HandleListBarClick(const GlassLayout& g, int mx, int my)
+{
+    for (int i = 0; i < kRailItems; i++)
+        if (ContainsPoint(ListBarRect(g, i), mx, my))
+        {
+            waitingForShortcut = false;
+            partyAddingPlayer = false;
+            modsHover = -1;
+            searchActive = false;
+            switch (i)
+            {
+            case 0:  selectedCategory = MenuCategory::Feature; detailFeature = DetailFeature::None; break;
+            case 1:  selectedCategory = MenuCategory::Closet; break;
+            case 2:  OpenHudEditor(); break;
+            default: selectedCategory = MenuCategory::Settings; presetStatus.clear(); break;
+            }
+            NoteMenuPageChange();
+            return true;
+        }
+    if (ContainsPoint(GlassCloseRect(GetGlassLayout()), mx, my)) { CloseMenu(); return true; }
+    return false;
+}
+
+// The rail's icons (centre cx, cy; size u).
+void DrawRailIcon(HDC hdc, int i, float cx, float cy, float u, COLORREF ink)
+{
+    const float w = std::max(1.2f, u * 0.09f);
+    switch (i)
+    {
+    case 0:   // four rounded squares
+        for (int k = 0; k < 4; k++)
+        {
+            const float a = u * 0.36f, gap = u * 0.16f;
+            const float x = k % 2 ? cx + gap / 2 : cx - gap / 2 - a, y = k / 2 ? cy + gap / 2 : cy - gap / 2 - a;
+            DrawLineSmooth(hdc, x, y, x + a, y, w, ink); DrawLineSmooth(hdc, x + a, y, x + a, y + a, w, ink);
+            DrawLineSmooth(hdc, x + a, y + a, x, y + a, w, ink); DrawLineSmooth(hdc, x, y + a, x, y, w, ink);
+        }
+        break;
+    case 1: DrawHomeIcon(hdc, HomeItem::Closet, cx, cy - u * 0.08f, u, ink); break;
+    case 2:   // a cross of arrows (move)
+    {
+        const float r = u * 0.5f, h = u * 0.16f;
+        DrawLineSmooth(hdc, cx - r, cy, cx + r, cy, w, ink);
+        DrawLineSmooth(hdc, cx, cy - r, cx, cy + r, w, ink);
+        const float tips[4][4] = {{-r, 0, 1, 0}, {r, 0, -1, 0}, {0, -r, 0, 1}, {0, r, 0, -1}};
+        for (const auto& t : tips)
+        {
+            const float x = cx + t[0], y = cy + t[1];
+            DrawLineSmooth(hdc, x, y, x + t[2] * h + t[3] * h, y + t[3] * h + t[2] * h, w, ink);
+            DrawLineSmooth(hdc, x, y, x + t[2] * h - t[3] * h, y + t[3] * h - t[2] * h, w, ink);
+        }
+        break;
+    }
+    default: DrawHomeIcon(hdc, HomeItem::Settings, cx, cy, u * 1.05f, ink); break;
+    }
+}
+
+// Which rail item is the page shown: 0 Modules, 1 Skins, 3 Settings.
+int CurrentRailItem()
+{
+    if (selectedCategory == MenuCategory::Closet) return 1;
+    if (selectedCategory == MenuCategory::Settings || selectedCategory == MenuCategory::Presets) return 3;
+    return 0;
+}
+
+// The menu's window (2026-12-17 design, docs/superpowers/specs/2026-12-17-menu-redesign-design.md): one opaque
+// navy panel, the rail joined on its left (Modules, Skins, HUD, Settings, each with its name under it), the close
+// button at the top right.
+void DrawListFrame(HDC hdc, const GlassLayout& g, const GlassColors& c)
+{
+    const COLORREF accent = GlassAccent();
+    const RECT panel{g.x, g.y, g.x + g.w, g.y + g.h};
+    const int radius = g.L(16), rim = std::max(1, g.L(1));
+    const RECT inside = PanelInside(panel, radius, rim);
+    if (glassShadow > 0)
+    {
+        constexpr int kRings = 10;
+        for (int k = 0; k < kRings; k++)
+        {
+            const float f = (k + 1) / (float)kRings;
+            const int grow = g.L(1.6f * (kRings - k)), drop = g.L(10);
+            const int alpha = (int)(glassShadow * 0.8f * f * f);
+            GlassBox(hdc, RECT{panel.left - grow, panel.top - grow / 2 + drop, panel.right + grow, panel.bottom + grow + drop},
+                     radius + grow, RGB(0,0,1 + k), (uint8_t)std::clamp(alpha, 1, 255), OverlayAlpha::AllRound, &inside);
+        }
+    }
+    menuVeilRect = panel;
+    GlassBox(hdc, panel, radius, c.border, c.borderA, OverlayAlpha::AllRound, &inside);
+    GlassBox(hdc, RECT{panel.left + rim, panel.top + rim, panel.right - rim, panel.bottom - rim}, radius - rim, c.panel, c.panelA);
+    {   // the rail: a darker strip, a hairline at its edge
+        using namespace OverlayAlpha;
+        const RECT rail{panel.left + rim, panel.top + rim, g.x + g.L(kRailW), panel.bottom - rim};
+        GlassBox(hdc, rail, radius - rim, c.chip, c.chipA, Corners(Round, Square, Round, Square));
+        HBRUSH line = CreateSolidBrush(c.line);
+        const RECT hair{rail.right, rail.top, rail.right + rim, rail.bottom};
+        FillRect(hdc, &hair, line);
+        const RECT r3 = ListBarRect(g, 3);
+        const RECT div{g.x + g.L(16), r3.top - g.L(10), g.x + g.L(kRailW - 16), r3.top - g.L(10) + rim};
+        FillRect(hdc, &div, line);
+        DeleteObject(line);
+    }
+    const int current = CurrentRailItem();
+    const wchar_t* const names[kRailItems] = { Lang::T(L"モジュール", L"Modules"), Lang::T(L"スキン", L"Skins"), L"HUD",
+                                               Lang::T(L"設定", L"Settings") };
+    for (int i = 0; i < kRailItems; i++)
+    {
+        const RECT r = ListBarRect(g, i);
+        const bool on = i == current;
+        if (on)
+        {
+            GlassBox(hdc, r, g.L(10), MixRgb(c.chip, accent, 10), 255);
+            const int bw = std::max(2, g.L(3));
+            DrawRoundBox(hdc, g.x + rim, r.top + g.L(12), bw - 1, r.bottom - r.top - g.L(24) - 1, bw / 2, accent);
+        }
+        const COLORREF ink = on ? accent : c.muted;
+        const float cx = (r.left + r.right) / 2.0f;
+        DrawRailIcon(hdc, i, cx, r.top + g.L(22), (float)g.L(20), ink);
+        FontStyle semi(on ? FW_BOLD : FW_SEMIBOLD);
+        DrawTextCentered(hdc, r.left - g.L(4), r.top + g.L(38), r.right - r.left + g.L(8), g.L(18), names[i], ink, std::max(11, g.L(11)));
+    }
+    {   // close
+        const RECT r = GlassCloseRect(g);
+        DrawGlassIcon(hdc, GlassIcon::Close, (r.left + r.right) / 2.0f, (r.top + r.bottom) / 2.0f, (float)g.L(12), c.muted);
+    }
+}
+
+// No bottom bar any more (2026-12-17: the rail replaced it).
+void DrawListBar(HDC, const GlassLayout&, const GlassColors&, bool) {}
+
+// The page's title at its top left (Modules, Skins, Settings).
+void DrawDawnTitle(HDC hdc, const GlassLayout& g, const GlassColors& c, const std::wstring& title)
+{
+    FontStyle bold(FW_BOLD);
+    const int size = std::max(16, g.L(22));
+    DrawTextSimple(hdc, g.x + g.L(kModX), g.y + g.L(40) - TextMiddle(hdc, size), title, c.text, size);
+}
+
+// One module of the list, in its tile `t`.
+void DrawModTile(HDC hdc, const GlassLayout& g, const GlassColors& c, const RECT& t, DetailFeature f, bool hover)
+{
+    const COLORREF accent = GlassAccent();
+    const int nameSize = std::max(13, g.L(15));
+    const bool hasSwitch = FeatureHasSwitch(f), on = hasSwitch && FeatureEnabled(f);
+    const int tr = g.L(10);
+    COLORREF fill = on ? c.side : c.fill;
+    if (hover) fill = MixRgb(fill, RGB(255,255,255), 5);
+    if (MenuSeeThrough())   // a thin edge, or the tile melts into the game
+        GlassRingBox(hdc, t, tr, fill, 255, MixRgb(c.panel, RGB(190,210,255), (100 - menuOpacity) * 2 / 3), 255, std::max(1, g.L(1)), OverlayAlpha::AllRound);
+    else
+        GlassBox(hdc, t, tr, fill, 255);
+    if (on)
+    {
+        const int bw = std::max(2, g.L(3));
+        DrawRoundBox(hdc, t.left, t.top + g.L(12), bw - 1, t.bottom - t.top - g.L(24) - 1, bw / 2, accent);
+    }
+    const int mid = (t.top + t.bottom) / 2;
+    const RECT pin = ListPinRect(g, t), gear = ListSettingsRect(g, t), sw = ListSwitchRect(g, t);
+    DrawTextCentered(hdc, t.left + g.L(14), t.top, g.L(24), t.bottom - t.top, FeatureGlyph(f), on ? accent : c.muted,
+                     std::max(12, g.L(17)), L"Segoe UI Symbol");
+    {
+        FontStyle semi(FW_SEMIBOLD);
+        DrawTextSimple(hdc, t.left + g.L(48), mid - TextMiddle(hdc, nameSize), CardTitle(f), on ? c.text : c.muted, nameSize);
+    }
+    const bool pinnedF = FeaturePinned(f);
+    DrawHomeIcon(hdc, HomeItem::Settings, (gear.left + gear.right) / 2.0f, (gear.top + gear.bottom) / 2.0f, (float)g.L(15),
+                 hover ? c.text : c.muted);
+    DrawListStar(hdc, (pin.left + pin.right) / 2.0f, (pin.top + pin.bottom) / 2.0f + g.L(0.5f), (float)g.L(7.5f),
+                 pinnedF ? accent : MixRgb(c.muted, fill, 45), pinnedF);
+    if (hasSwitch) DrawGlassSwitch(hdc, sw, on, c);
 }
 
 void DrawGlassMods(HDC hdc)
 {
     const GlassLayout g = GetGlassLayout();
     const GlassColors c = GlassTheme();
-    DrawGlassFrame(hdc, g, c, GlassRail::Mods);
-
-    // Search box (top bar).
-    {
-        const RECT r = GlassSearchRect(g);
-        if (searchActive)
-            GlassRingBox(hdc, r, g.L(11), c.sel, c.selA, GlassAccent(), kGlassAccentAlpha, std::max(1, g.L(1.2f)), OverlayAlpha::AllRound);
-        else
-            GlassBox(hdc, r, g.L(11), c.chip, c.chipA);
-        const int mid = (r.top + r.bottom) / 2;
-        DrawSearchIcon(hdc, r.left + g.L(17), (float)mid, (float)g.L(14), searchActive ? GlassAccent() : c.muted);
-        const int size = std::max(12, g.L(12));
-        FontStyle semi(FW_SEMIBOLD);
-        if (searchQuery.empty() && !searchActive)
-            DrawTextSimple(hdc, r.left + g.L(30), mid - TextMiddle(hdc, size), L"Search", c.muted, size);
-        else
-            DrawTextSimple(hdc, r.left + g.L(30), mid - TextMiddle(hdc, size), searchQuery + (searchActive ? L"|" : L""), c.text, size);
-    }
-
-    // Category chips: outlined, the chosen one filled.
-    const int nameSize = std::max(12, g.L(11));
-    for (int i = 0; i < kModsTabCount; i++)
-    {
-        const RECT r = GlassTabRect(g, i);
-        const bool chosen = (int)modsTab == i && searchQuery.empty();
-        const int h = r.bottom - r.top, mid = (r.top + r.bottom) / 2;
-        const COLORREF fillInk = glassDark ? RGB(238,242,250) : RGB(20,26,42);
-        if (chosen)
-            DrawRoundBox(hdc, r.left, r.top, r.right - r.left - 1, h - 1, h / 2, fillInk);
-        else
-            GlassRingBox(hdc, r, h / 2, c.panel, c.panelA, c.line, 255, std::max(1, g.L(0.8f)), OverlayAlpha::AllRound);
-        const COLORREF ink = chosen ? (glassDark ? RGB(20,26,42) : RGB(250,251,253)) : c.icon;
-        const std::wstring count = std::to_wstring(ModsTabCount((ModsTab)i));
-        FontStyle semi(FW_SEMIBOLD);
-        int x = r.left + g.L(14);
-        if (i == (int)ModsTab::Quick)
-        {
-            DrawGlassIcon(hdc, GlassIcon::Pin, x + g.L(6), (float)mid, (float)g.L(11), ink);
-            x += g.L(16);
-        }
-        DrawTextSimple(hdc, x, mid - TextMiddle(hdc, nameSize), kModsTabNames[i], ink, nameSize);
-        x += TextWidth(hdc, kModsTabNames[i], nameSize) + g.L(6);
-        DrawTextSimple(hdc, x, mid - TextMiddle(hdc, nameSize), count, MixRgb(chosen ? fillInk : c.panel, ink, 60), nameSize);
-    }
-
-    // The modules: tiles in four columns. Switched on, a tile is brighter and its icon square is the accent colour.
-    ClampGlassScroll();
+    const COLORREF accent = GlassAccent();
+    DrawListFrame(hdc, g, c);
+    const float fade = MenuPageT(120);
+    const int slide = menuPageDir < 0 ? -g.L(24 * (1 - fade)) : 0;
+    // Tiles.
+    ClampListScroll();
     const std::vector<DetailFeature> list = GlassFeatures();
     if (list.empty())
     {
-        const std::wstring text = !searchQuery.empty() ? L"No module matches “" + searchQuery + L"”."
-                                  : modsTab == ModsTab::Quick ? L"Nothing pinned yet. Right-click a module to pin it here."
-                                                              : L"No modules here yet.";
+        const std::wstring text = !searchQuery.empty() ? std::wstring(Lang::T(L"見つかりません", L"No modules found")) : L"";
         FontStyle semi(FW_SEMIBOLD);
-        DrawTextSimple(hdc, g.x + g.L(kMainX + 2), g.y + g.L(kCardTop + 6), text, c.muted, std::max(12, g.L(13)));
+        DrawTextSimple(hdc, g.x + g.L(kModX + 2), g.y + g.L(kModTop + 6), text, c.muted, std::max(12, g.L(14)));
     }
-    const int titleSize = std::max(12, g.L(13)), statusSize = std::max(12, g.L(10));
+    const int pinned = ListPinnedCount();
+    if (pinned > 0 && pinned < (int)list.size())
+    {
+        const float row = (pinned + kListCols - 1) / kListCols - ListScrollPos();
+        const float y = kModTop + row * kTilePitch - kTileGap / 2 + kPinGap / 2;
+        if (y > kTilesTop && y < ListViewBottom())
+        {
+            HBRUSH line = CreateSolidBrush(c.line);
+            const RECT hair{g.x + g.L(kModX), g.y + g.L(y), g.x + g.L(kModR), g.y + g.L(y) + std::max(1, g.L(1))};
+            FillRect(hdc, &hair, line);
+            DeleteObject(line);
+        }
+    }
+    // Blending toward the panel (the tiles coming in, the list's cut edges) needs a solid panel.
+    int pw = 0, ph = 0;
+    uint32_t* const px = c.panelA == 255 ? (GdiFlush(), DibPixels(hdc, pw, ph)) : nullptr;
+    const uint32_t panelRgb = ((uint32_t)GetRValue(c.panel) << 16) | ((uint32_t)GetGValue(c.panel) << 8) | GetBValue(c.panel);
+    const auto blendRows = [&](int left, int right, int top, int bottom, auto keepAt)
+    {
+        if (!px) return;
+        GdiFlush();
+        left = std::max(left, 0); right = std::min(right, pw); top = std::max(top, 0); bottom = std::min(bottom, ph);
+        for (int y = top; y < bottom; y++)
+        {
+            const float keep = std::clamp((float)keepAt(y), 0.0f, 1.0f);
+            if (keep >= 1) continue;
+            const int k = (int)std::lround(keep * 256);
+            uint32_t* row = px + (size_t)y * pw;
+            for (int x = left; x < right; x++)
+            {
+                const uint32_t v = row[x] & 0x00FFFFFFu;
+                uint32_t out = 0;
+                for (int sh = 0; sh < 24; sh += 8)
+                {
+                    const int a = (int)((v >> sh) & 0xFF), b = (int)((panelRgb >> sh) & 0xFF);
+                    out |= (uint32_t)(b + ((a - b) * k >> 8)) << sh;
+                }
+                row[x] = out;
+            }
+        }
+    };
+    // Opening: each visible tile fades in and rises into place, one after another (MenuMotion::TileT).
+    // Rows cut by the list's bottom can reach past the panel: keep what is under it (the shadow) and put it back.
+    const int under0 = g.y + g.h - std::max(1, g.L(1)), under1 = std::min(ph, g.y + g.h + g.L(kTileH) + 2);
+    const int underL = std::max(0, g.x), underR = std::min(pw, g.x + g.w);
+    std::vector<uint32_t> under;
+    if (px && under1 > under0 && underR > underL)
+    {
+        GdiFlush();
+        for (int y = std::max(0, under0); y < under1; y++)
+            under.insert(under.end(), px + (size_t)y * pw + underL, px + (size_t)y * pw + underR);
+    }
+    const float openMs = MenuOpenMs();
+    const bool tilesComing = openMs < MenuMotion::OpenDoneMs(kListRows, kListCols);
+    if (tilesComing) homeAnimUntil = GetTickCount64() + 40;
     for (int pos = 0; pos < (int)list.size(); pos++)
     {
-        const RECT row = GlassRowRect(g, pos);
-        if (row.right <= row.left) continue;
-        const DetailFeature f = list[pos];
-        const bool hasSwitch = FeatureHasSwitch(f);
-        const bool lit = FeatureEnabled(f) && hasSwitch;
-        if (lit)
-            GlassRingBox(hdc, row, g.L(kCardCut), c.side, c.sideA, GlassAccent(), kGlassAccentAlpha, std::max(1, g.L(1.4f)), OverlayAlpha::AllRound);
-        else
-            GlassRingBox(hdc, row, g.L(kCardCut), c.fill, c.fillA, c.line, 255, std::max(1, g.L(0.8f)), OverlayAlpha::AllRound);
+        RECT t = ListTileRect(g, pos);
+        if (t.right <= t.left) continue;
+        if (!px && t.bottom > g.y + g.L(kListBottom)) continue;   // no pixels to put back: only rows inside the panel
+        float come = 1;
+        if (tilesComing)
+        {
+            const int vrow = std::max(0, ListRowOf(pos, pinned) - featureScrollRow);
+            const int col = pinned > 0 && pos >= pinned ? (pos - pinned) % kListCols : pos % kListCols;
+            come = MenuMotion::TileT(openMs, vrow, col);
+            if (come <= 0) continue;
+        }
+        OffsetRect(&t, slide, g.L(MenuMotion::kTileRise * (1 - come)));
+        DrawModTile(hdc, g, c, t, list[pos], pos == modsHover);
+        if (come < 1) blendRows(t.left, t.right, t.top, t.bottom, [&](int) { return come; });
+    }
+    // The list's edges: cover what pokes past them, then fade the rows they cut (only while some do).
+    {
+        HBRUSH fill = CreateSolidBrush(c.panel);
+        const int left = g.x + g.L(kModX) - g.L(2), right = g.x + g.L(kModR) + g.L(2);
+        if (!under.empty())
+        {
+            GdiFlush();
+            size_t i = 0;
+            for (int y = std::max(0, under0); y < under1; y++, i += underR - underL)
+                std::copy(under.begin() + i, under.begin() + i + (underR - underL), px + (size_t)y * pw + underL);
+        }
+        const int top = g.y + g.L(kTilesTop), bottom = g.y + g.L(ListViewBottom());
+        const RECT above{left, g.y + g.L(kTilesTop - kTileH - kTileGap), right, top};
+        const RECT below{left, bottom, right, g.y + g.h - std::max(1, g.L(1))};
+        FillRect(hdc, &above, fill);
+        FillRect(hdc, &below, fill);
+        DeleteObject(fill);
+        const float topF = (float)g.L(kTilesTop), bottomF = (float)g.L(ListViewBottom());
+        const float topBand = (float)g.L(kListTopFade), bottomBand = (float)g.L(kListBottomFade);
+        blendRows(left, right, top, bottom, [&](int y) { return MenuMotion::EdgeFade((float)(y - g.y) + 0.5f, topF, bottomF, topBand, bottomBand); });
+    }
+    DrawDawnTitle(hdc, g, c, Lang::T(L"モジュール", L"Modules"));
 
-        // Icon square, top left.
-        const RECT tile = RECT{row.left + g.L(12), row.top + g.L(12), row.left + g.L(42), row.top + g.L(42)};
-        if (lit) DrawRoundBox(hdc, tile.left, tile.top, tile.right - tile.left - 1, tile.bottom - tile.top - 1, g.L(9), GlassAccent());
-        else GlassBox(hdc, tile, g.L(9), c.chip, c.chipA);
-        DrawModuleGlyph(hdc, f, (tile.left + tile.right) / 2.0f, (tile.top + tile.bottom) / 2.0f, (float)g.L(17), lit ? RGB(255,255,255) : c.icon);
-        if (hasSwitch)
-            DrawGlassSwitch(hdc, GlassSwitchRect(g, row), lit, c, false);
-        {
-            const RECT gear = GlassGearRect(g, row);
-            GlassBox(hdc, gear, g.L(8), c.chip, c.chipA);
-            DrawHomeIcon(hdc, HomeItem::Settings, (gear.left + gear.right) / 2.0f, (gear.top + gear.bottom) / 2.0f, (float)g.L(17), c.icon);
-        }
-
-        // Name and status, bottom left (clear of the gear).
-        const int textX = row.left + g.L(13), maxW = GlassGearRect(g, row).left - g.L(4) - textX + g.L(12);
-        std::wstring name = CardTitle(f);
-        {
-            FontStyle bold(FW_BOLD);
-            while (name.size() > 2 && TextWidth(hdc, name, titleSize) > maxW - g.L(16)) name.pop_back();
-            if (name.size() < CardTitle(f).size()) { name.pop_back(); name += L"…"; }
-            DrawTextSimple(hdc, textX, row.bottom - g.L(40), name, c.text, titleSize);
-            if (FeaturePinned(f))
-                DrawGlassIcon(hdc, GlassIcon::Pin, textX + TextWidth(hdc, name, titleSize) + g.L(10), (float)row.bottom - g.L(32), (float)g.L(11),
-                              GlassAccent());
-        }
-        {
-            // Switched on: the OriginX star before "On".
-            FontStyle semi(FW_SEMIBOLD);
-            int sx = textX;
-            if (lit)
-            {
-                DrawBrandStar(hdc, sx + g.L(5), (float)row.bottom - g.L(21) + TextMiddle(hdc, statusSize), (float)g.L(11), GlassAccent());
-                sx += g.L(13);
-            }
-            DrawTextSimple(hdc, sx, row.bottom - g.L(21), ModuleStatus(f), lit ? GlassAccent() : c.muted, statusSize);
-        }
+    // Tabs, in one dark track.
+    {
+        const RECT first = ListTabRect(g, 0), last = ListTabRect(g, kModsTabCount - 1);
+        const int pad = g.L(4);
+        GlassBox(hdc, RECT{first.left - pad, first.top - pad, last.right + pad, last.bottom + pad}, g.L(10), c.chip, c.chipA);
+    }
+    for (int i = 0; i < kModsTabCount; i++)
+    {
+        const RECT r = ListTabRect(g, i);
+        const bool chosen = (int)modsTab == i && searchQuery.empty();
+        if (chosen) GlassBox(hdc, r, g.L(8), c.side, c.sideA);
+        const int size = std::max(12, g.L(13)), small = std::max(12, g.L(12));
+        int w = 0;
+        { FontStyle semi(FW_SEMIBOLD); w = TextWidth(hdc, kModsTabNames[i], size); }
+        const std::wstring count = std::to_wstring(ModsTabCount((ModsTab)i));
+        const int total = w + g.L(6) + TextWidth(hdc, count, small);
+        const int x = (r.left + r.right - total) / 2, mid = (r.top + r.bottom) / 2;
+        { FontStyle semi(FW_SEMIBOLD); DrawTextSimple(hdc, x, mid - TextMiddle(hdc, size), kModsTabNames[i], chosen ? c.text : c.muted, size); }
+        DrawTextSimple(hdc, x + w + g.L(6), mid - TextMiddle(hdc, small), count, MixRgb(c.muted, c.panel, 25), small);
     }
 
-    const int rows = ((int)list.size() + kGlassCols - 1) / kGlassCols;
-    DrawGlassScrollbar(hdc, g, c, kCardTop, kGlassRows * kCardPitch - (kCardPitch - kModCardH), featureScrollRow, rows, kGlassRows);
+    // Search.
+    {
+        const RECT r = ListSearchRect(g);
+        if (searchActive) GlassRingBox(hdc, r, g.L(10), c.chip, c.chipA, accent, 255, std::max(1, g.L(1.2f)), OverlayAlpha::AllRound);
+        else GlassRingBox(hdc, r, g.L(10), c.chip, c.chipA, c.line, 255, std::max(1, g.L(1)), OverlayAlpha::AllRound);
+        const int mid = (r.top + r.bottom) / 2, size = std::max(12, g.L(13));
+        DrawSearchIcon(hdc, r.left + g.L(18), (float)mid, (float)g.L(13), searchActive ? accent : c.muted);
+        FontStyle semi(FW_SEMIBOLD);
+        if (searchQuery.empty() && !searchActive)
+            DrawTextSimple(hdc, r.left + g.L(36), mid - TextMiddle(hdc, size), L"Search", c.muted, size);
+        else
+            DrawTextSimple(hdc, r.left + g.L(36), mid - TextMiddle(hdc, size), searchQuery + ImeTail(searchActive), c.text, size);
+        if (!searchQuery.empty())
+        {
+            const RECT x = ListSearchClearRect(g);
+            DrawGlassIcon(hdc, GlassIcon::Close, (x.left + x.right) / 2.0f, (x.top + x.bottom) / 2.0f, (float)g.L(9), c.muted);
+        }
+    }
+    {   // the line under the top part
+        HBRUSH line = CreateSolidBrush(c.line);
+        const RECT hair{g.x + g.L(kRailW) + 1, g.y + g.L(120), g.x + g.w - 1, g.y + g.L(120) + std::max(1, g.L(1))};
+        FillRect(hdc, &hair, line);
+        DeleteObject(line);
+    }
+    {
+        const int rows = ListRowCount(), shown = ListShownRows();
+        if (rows > shown)
+        {
+            const RECT track = g.R(kGlassW - 12, kModTop, 3, kListBottom - kModTop);
+            const int th = track.bottom - track.top, thumb = std::max(g.L(24), th * shown / rows);
+            const int y = track.top + (int)((th - thumb) * ListScrollPos() / std::max(1, rows - shown));
+            DrawRoundBox(hdc, track.left, y, std::max(2, g.L(3)) - 1, thumb - 1, 1, MixRgb(c.muted, c.panel, 40));
+        }
+    }
+}
+
+// Mouse over the list: which tile is hovered. True = it changed (repaint).
+bool UpdateListHover(int mx, int my)
+{
+    const GlassLayout g = GetGlassLayout();
+    int hit = -1;
+    const int n = (int)GlassFeatures().size();
+    for (int pos = 0; pos < n; pos++)
+        if (ListPointInView(g, mx, my) && ContainsPoint(ListTileRect(g, pos), mx, my)) { hit = pos; break; }
+    if (hit == modsHover) return false;
+    modsHover = hit;
+    return true;
 }
 
 // Close, back and the left icon column of any glass page. True = handled.
 bool HandleGlassFrameClick(const GlassLayout& g, int mx, int my)
 {
-    if (ContainsPoint(GlassCloseRect(g), mx, my))
-    {
-        CloseMenu();
-        return true;
-    }
     if (ContainsPoint(GlassBackRect(g), mx, my))
     {
         if (selectedCategory == MenuCategory::Feature && detailFeature != DetailFeature::None)
-            detailFeature = DetailFeature::None;   // a module's page: back to the Mods list
+            detailFeature = DetailFeature::None;   // a module's page: back to the list
         else
-        {
-            selectedCategory = MenuCategory::Home;
-            homeHover = HomeItem::None;
-        }
-        return true;
-    }
-    for (int i = 0; i < kGlassRailCount; i++)
-    {
-        if (!ContainsPoint(GlassRailRect(g, i), mx, my)) continue;
+            selectedCategory = MenuCategory::Feature;
         waitingForShortcut = false;
-        partyAddingPlayer = false;
-        switch ((GlassRail)i)
-        {
-        case GlassRail::Mods:     selectedCategory = MenuCategory::Feature; detailFeature = DetailFeature::None; break;
-        case GlassRail::Settings: selectedCategory = MenuCategory::Settings; break;
-        case GlassRail::Closet:   selectedCategory = MenuCategory::Closet; break;
-        case GlassRail::Presets:  selectedCategory = MenuCategory::Presets; presetStatus.clear(); break;
-        case GlassRail::Theme:    glassDark = !glassDark; SaveConfig(); break;
-        case GlassRail::EditHud:  OpenHudEditor(); break;
-        }
+        NoteMenuPageChange(-1);
         return true;
     }
-    return false;
+    return HandleListBarClick(g, mx, my);   // the rail and the close button
 }
 
-// Mouse on the Mods page (window coordinates). `right`: right button (pin / unpin a row).
+// Mouse on the module list (window coordinates). Left: toggle a tile, its star pins, SETTINGS › opens its page;
+// right: open its page.
 void HandleGlassClick(int mx, int my, bool right)
 {
     const GlassLayout g = GetGlassLayout();
-    const RECT search = GlassSearchRect(g);
+    if (!right && !searchQuery.empty() && ContainsPoint(ListSearchClearRect(g), mx, my))
+    {
+        searchQuery.clear();
+        searchActive = false;
+        featureScrollRow = 0; StopMenuScroll();
+        return;
+    }
     if (!right)
-        searchActive = ContainsPoint(search, mx, my);
+        searchActive = ContainsPoint(ListSearchRect(g), mx, my);
     if (searchActive)
         return;
 
     const std::vector<DetailFeature> list = GlassFeatures();
     for (int pos = 0; pos < (int)list.size(); pos++)
     {
-        const RECT row = GlassRowRect(g, pos);
-        if (!ContainsPoint(row, mx, my)) continue;
+        const RECT t = ListTileRect(g, pos);
+        if (!ListPointInView(g, mx, my) || !ContainsPoint(t, mx, my)) continue;
         waitingForShortcut = false;
         partyAddingPlayer = false;
-        if (right)
-            TogglePin(list[pos]);
-        else if (FeatureHasSwitch(list[pos]) && [&]() { RECT sw = GlassSwitchRect(g, row); InflateRect(&sw, g.L(10), g.L(10));
-                                                         return ContainsPoint(sw, mx, my) != 0; }())
-            ToggleFeature(list[pos]);
-        else if ([&]() { RECT gear = GlassGearRect(g, row); InflateRect(&gear, g.L(6), g.L(6));
-                         return ContainsPoint(gear, mx, my) != 0; }())
-            detailFeature = list[pos];   // only the gear opens the module's settings (2026-11-03 user request)
-        return;                          // the rest of the tile does nothing
+        const DetailFeature f = list[pos];
+        if (right || ContainsPoint(ListSettingsRect(g, t), mx, my) || !FeatureHasSwitch(f))   // the gear
+        {
+            detailFeature = f;
+            modsHover = -1;
+            NoteMenuPageChange(1);
+        }
+        else if (ContainsPoint(ListPinRect(g, t), mx, my))
+            TogglePin(f);
+        else
+            ToggleFeature(f);
+        return;
     }
     if (right)
         return;
-
-    if (HandleGlassFrameClick(g, mx, my))
-        return;
     for (int i = 0; i < kModsTabCount; i++)
-        if (ContainsPoint(GlassTabRect(g, i), mx, my))
+        if (ContainsPoint(ListTabRect(g, i), mx, my))
         {
             modsTab = (ModsTab)i;
             searchQuery.clear();
-            featureScrollRow = 0;
+            featureScrollRow = 0; StopMenuScroll();
             return;
         }
+    HandleListBarClick(g, mx, my);
 }
 
 // ---- Settings, Presets and the module pages as rows ----
@@ -14570,6 +17406,7 @@ struct GlassSetting
     std::function<int()> tone;                // Info text: 0 grey, 1 good, 2 waiting, 3 bad
     std::vector<COLORREF> colors;             // Colors
     bool rainbow = false;                     // Colors: a rainbow button first (your own colour = index colors.size())
+    std::function<COLORREF()> moving;         // Colors: colour 0 changes by itself; drawn round, in the colour of the moment
     std::function<COLORREF(float)> gradient;  // Slider: the track drawn as this colour along it (0..1)
     std::vector<std::wstring> options;        // Choice; Text: the button beside the box (optional)
     std::function<int()> chosen;              // Colors / Choice
@@ -14577,7 +17414,7 @@ struct GlassSetting
     DetailFeature keyOf = DetailFeature::None;   // Key: whose shortcut
     int keySlot = -1;                         // Key: a Command Hotkeys line (-1 = the module's own key)
     bool dim = false;                         // only matters while another switch is on
-    bool indent = false;                      // belongs to the row above
+    bool warn = false;                        // the note is a warning: always shown (2026-12-21 author)
     std::function<bool()> lit;                // the row is drawn in the accent colour (in use)
     std::function<bool()> expanded;           // Switch with an arrow button: its own settings are shown under it
     std::function<void()> toggleExpand;       // ...and the button opens / closes them
@@ -14590,11 +17427,14 @@ struct GlassRowCtx { const GlassLayout& g; const RECT& row; const GlassColors& c
 
 int glassRowScroll = 0;        // first visible row
 bool glassToFrameGen = false;  // the next Optimization page shown starts at its Frame Generation part
+bool frameGenOpen = false;     // Frame Generation's arrow: its key and settings are shown under its switch
 int hiveOpen = 0;              // Hive Utils: whose settings are open under its switch (bits: 1 party, 2 auto RQ, 4 stats)
 int glassSliderDrag = -1;      // row whose slider is being dragged (-1 = none)
-constexpr float kGlassRowTop = 116, kGlassRowBottom = kGlassH - 18, kGlassRowPitch = 50, kGlassRowGap = 0;
+constexpr float kGlassRowBottom = kGlassH - 18, kGlassRowPitch = 50, kGlassRowGap = 0;
+// Where the rows start: under a module page's header (breadcrumb, name, explanation), or under a page's title and caption.
+float GlassRowTop() { return GlassHasBack() ? 104.0f : 84.0f; }
 
-float GlassRowPitch(const GlassSetting& s) { return s.pitch > 0 ? s.pitch : s.kind == GlassRowKind::Header ? 34.0f : kGlassRowPitch; }
+float GlassRowPitch(const GlassSetting& s) { return s.pitch > 0 ? s.pitch : s.kind == GlassRowKind::Header ? 38.0f : kGlassRowPitch; }
 
 GlassSetting SwitchSetting(const std::wstring& label, const std::wstring& note, bool& flag)
 {
@@ -14660,6 +17500,15 @@ GlassSetting PercentSlider(const std::wstring& label, const std::wstring& note, 
     return s;
 }
 
+// Shown only while playing on The Hive, by modules that stay off there.
+void HiveOffRow(std::vector<GlassSetting>& rows, const wchar_t* why)
+{
+    if (!OnTheHive()) return;
+    GlassSetting s = InfoSetting(L"Off on The Hive", why, nullptr, []() { return 2; });
+    s.warn = true;
+    rows.push_back(s);
+}
+
 GlassSetting PaletteSetting(const std::wstring& label, const COLORREF* colors, int count, int& index)
 {
     GlassSetting s;
@@ -14711,7 +17560,6 @@ void PaletteWithPicker(std::vector<GlassSetting>& rows, const std::wstring& labe
         GlassSetting r;
         r.kind = GlassRowKind::Slider;
         r.label = name;
-        r.indent = true;
         int* value = part == 0 ? &own->h : part == 1 ? &own->s : &own->v;
         r.value = [value, low, high]() { return (*value - low) / (float)(high - low); };
         r.setValue = [value, low, high](float t) { *value = low + (int)std::lround(t * (high - low)); };
@@ -14794,8 +17642,15 @@ GlassSetting EnabledSetting(DetailFeature f, const std::wstring& label = L"Enabl
     GlassSetting s;
     s.kind = GlassRowKind::Switch;
     s.label = label;
-    s.note = FeatureDescription(f);
-    std::replace(s.note.begin(), s.note.end(), L'|', L' ');
+    // The page's own module: its explanation is the line under the title. A part (Hive Utils) keeps its own.
+    if (f != detailFeature)
+    {
+        s.note = HudJapanese::Note(FeatureDescription(f), !Lang::English());
+        std::replace(s.note.begin(), s.note.end(), L'|', L' ');
+    }
+    // 2026-12-09 author decision: no maps on The Hive (its rules deny minimaps); the switch keeps its setting.
+    if (f == DetailFeature::Minimap && MinimapHud::hive)
+        s.note = L"Off on The Hive (its rules). Back when you leave", s.warn = true;
     s.on = [f]() { return FeatureEnabled(f); };
     s.press = [f]() { ToggleFeature(f); };
     return s;
@@ -14806,12 +17661,14 @@ GlassSetting KeySetting(DetailFeature f)
     GlassSetting s;
     s.kind = GlassRowKind::Key;
     s.label = f == DetailFeature::Zoom ? L"Zoom key" : f == DetailFeature::MenuOpen ? L"Menu key"
-              : f == DetailFeature::DebugMenu ? L"Debug key" : L"Keybind";
+              : f == DetailFeature::DebugMenu ? L"Debug key" : f == DetailFeature::Freelook ? L"Freelook key" : L"Keybind";
     s.note = f == DetailFeature::Zoom ? L"Hold it to zoom. Right-click to reset"
              : f == DetailFeature::MenuOpen ? L"Opens and closes this menu. Right-click to reset to G"
              : f == DetailFeature::DebugMenu ? L"Shows / hides the debug screen in a world. Right-click to reset to F3"
+             : f == DetailFeature::Freelook ? L"Look around with this key. Right-click to reset to V"
                                             : L"Turns the module on / off. Right-click to reset";
     if(f==DetailFeature::Minimap){s.label=L"World map key";s.note=L"Opens / closes the map. Esc also closes";}
+    if (f == DetailFeature::GameLanguage) { s.label = L"Switch key"; s.note = L"Swaps the current language and the one before it (while On)"; }
     s.keyOf = f;
     return s;
 }
@@ -14825,9 +17682,14 @@ void DrawGlassTrash(HDC hdc, const RECT& r, bool armed, const GlassColors& c)
 // A small boxed button inside a custom row.
 void DrawGlassSmallButton(HDC hdc, const GlassLayout& g, const RECT& r, const std::wstring& text, bool accent, const GlassColors& c)
 {
-    GlassBox(hdc, r, g.L(5), accent ? GlassAccent() : c.chip, accent ? kGlassAccentAlpha : c.chipA);
-    FontStyle semi(FW_SEMIBOLD);
-    DrawTextCentered(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, text, accent ? RGB(255,255,255) : c.text,
+    // "Not Set" is a placeholder, not a value: an outlined empty slot with muted text (2026-12-03 review).
+    const bool placeholder = !accent && text == L"Not Set";
+    if (placeholder)
+        GlassRingBox(hdc, r, g.L(8), c.fill, c.fillA, MixRgb(c.fill, RGB(130,160,220), 32), 255, std::max(1, g.L(1)), OverlayAlpha::AllRound);
+    else
+        GlassBox(hdc, r, g.L(8), accent ? GlassAccent() : c.chip, accent ? kGlassAccentAlpha : c.chipA);
+    FontStyle semi(placeholder ? FW_NORMAL : FW_SEMIBOLD);
+    DrawTextCentered(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, text, accent ? RGB(255,255,255) : placeholder ? c.muted : c.text,
                      std::max(12, g.L(11)));
 }
 
@@ -14871,6 +17733,16 @@ void HudBoxSettings(std::vector<GlassSetting>& rows, HudElementId id, bool enabl
                       [&look](bool b, bool t) { look.box = b ? 1 : 0; look.see = t; }, enabled);
 }
 
+// Said only when the running game cannot do it.
+void ToolStateRow(std::vector<GlassSetting>& rows, uint32_t bit)
+{
+    const uint32_t ready = MinecraftDataProvider::ToolsReady();
+    if (!ready || (ready & bit)) return;
+    GlassSetting s = InfoSetting(L"Not available", L"This Minecraft version cannot do it", nullptr, []() { return 3; });
+    s.warn = true;
+    rows.push_back(s);
+}
+
 bool AddPartyPlayerFromInput();   // defined with the overlay control below
 
 void OpenReplayFolder()
@@ -14898,6 +17770,7 @@ void OpenReplayFolder()
 
 // ---- The rows of each page ----
 void TextureRows(std::vector<GlassSetting>& rows);
+namespace SchematicUi { void Rows(std::vector<GlassSetting>& rows); }
 void PartyRows(std::vector<GlassSetting>& rows);
 void PresetRows(std::vector<GlassSetting>& rows);
 void LiteSettings(std::vector<GlassSetting>& rows);
@@ -14937,7 +17810,7 @@ void HivePartRows(std::vector<GlassSetting>& rows, DetailFeature part)
                                         [i]() { return i == HiveStatsShownGame(); },
                                         [i]() { hiveStatsGame = i; hiveStatsAuto = false; SaveConfig(); }));
         rows.push_back(InfoSetting(L"Data", L"The Hive's public API. Shown only on The Hive; needs the updated DLL"));
-        HudBoxSettings(rows, HudElementId::HiveStats, hiveStatsEnabled && hiveEnabled);
+        HudBoxSettings(rows, HudElementId::HiveStats, HiveStatsShown());
         HudColorRows(rows, HudElementId::HiveStats, L"Default: the stats colored by how high they are", HudBoxOn(HudElementId::HiveStats));
         break;
     }
@@ -15118,6 +17991,7 @@ void StartApply()
 {
     if (!pending || backingUp) return;
     if (!(Usable(chosen & incoming.categories))) { Say(L"適用するカテゴリを選んでください", L"Choose at least one category", true); return; }
+    ConfigSaver().Flush();   // the copy must hold the newest settings
     const std::filesystem::path config(ConfigPath());
     const std::filesystem::path dir = std::filesystem::path(GetExecutableDirectory()) / L"config_backups";
     if (!TheWorker().Backup({config, dir})) { Say(L"処理中です。少し待ってからもう一度押してください", L"Busy. Try again in a moment", true); return; }
@@ -15147,10 +18021,10 @@ void Rows(std::vector<GlassSetting>& rows)
     using namespace ConfigShare;
     rows.push_back(HeaderSetting(L"Share"));
     rows.push_back(ButtonSetting(Lang::T(L"今の設定をコピー", L"Copy current settings"),
-                                 Lang::T(L"モジュール・HUD の位置・テーマ・Lite を共有コードにします", L"Modules, HUD positions, theme and Lite as a share code"),
+                                 L"",
                                  Lang::T(L"コピー", L"Copy"), []() { CopyCode(); }));
     rows.push_back(ButtonSetting(Lang::T(L"コードを貼り付け", L"Paste a code"),
-                                 Lang::T(L"クリップボードのコードを確かめます。適用する前に内容を見られます", L"Checks the code on the clipboard. You see it before anything changes"),
+                                 L"",
                                  Lang::T(L"貼り付け", L"Paste"), []() { PasteCode(); }));
     if (!status.empty())
         rows.push_back(InfoSetting(Lang::T(L"状態", L"Status"), L"", []() { return status; }, []() { return statusBad ? 3 : 1; }));
@@ -15206,23 +18080,25 @@ std::vector<GlassSetting> GlassSettings()
     if (selectedCategory == MenuCategory::Settings)
     {
         ShareUi::Poll();
-        ShareUi::UndoRow(rows);
-        rows.push_back(HeaderSetting(L"General"));
-        rows.push_back(KeySetting(DetailFeature::MenuOpen));   // the menu key lives here, not in Mods
-        rows.push_back(ChoiceSetting(L"Language", Lang::T(L"ランチャーと共通", L"Shared with the launcher"), {L"日本語", L"English"},
+        // 2026-12-17 design: one list, in this order; only Presets and Share keep a heading.
+        rows.push_back(KeySetting(DetailFeature::MenuOpen));
+        rows.push_back(ChoiceSetting(L"Language", L"", {L"日本語", L"English"},
                                      []() { return Lang::English() ? 1 : 0; },
                                      [](int i) { Lang::Current() = i ? Lang::Id::En : Lang::Id::Ja; Lang::Save(Lang::Current()); }));
-        rows.push_back(HeaderSetting(L"Appearance"));
-        rows.push_back(SwitchSetting(L"Dark mode", L"Also the moon / sun button at the top", glassDark));
         PaletteWithPicker(rows, L"Accent color", kGlassAccents, kGlassAccentCount, glassAccentIndex, 0);
-        PaletteWithPicker(rows, L"Light mode color", kGlassLightTints, kGlassLightCount, glassLightIndex, 1);
-        PaletteWithPicker(rows, L"Dark mode color", kGlassDarkTints, kGlassDarkCount, glassDarkIndex, 2);
-        rows.push_back(PercentSlider(L"Drop shadow strength", L"The shadow around the menu panel", glassShadow, 0, 100));
-        rows.push_back(PercentSlider(L"UI opacity", L"How solid the glass is", glassOpacity, 20, 100));
-        rows.push_back(HeaderSetting(L"HUD"));
-        rows.push_back(ButtonSetting(L"Edit HUD", L"Move and resize the in-game HUD", L"Open", []() { OpenHudEditor(); }));
-        rows.push_back(ButtonSetting(L"Reset HUD layout", L"Every HUD element back to its first place", L"Reset", []() { ResetHudLayout(); }));
+        PaletteWithPicker(rows, L"Menu color", kGlassDarkTints, kGlassDarkCount, glassDarkIndex, 2);
+        PaletteWithPicker(rows, L"Text color", L"", std::vector<COLORREF>(kGlassTexts, kGlassTexts + kGlassTextCount),
+                          glassTextIndex, glassTextHsv, 3, 60, 100);
+        rows.push_back(PercentSlider(L"Menu opacity", L"Lower: the game shows through the menu", menuOpacity, kMenuOpacityMin, 100));
+        rows.push_back(PercentSlider(L"Drop shadow strength", L"", glassShadow, 0, 100));
+        rows.push_back(HeaderSetting(L"Presets"));
+        PresetRows(rows);
+        ShareUi::UndoRow(rows);
         ShareUi::Rows(rows);
+        rows.push_back(HeaderSetting(L""));
+        rows.push_back(ButtonSetting(L"Reset HUD layout", L"", L"Reset", []() { ResetHudLayout(); }));
+        rows.push_back(SwitchSetting(L"Show in recordings", L"",
+                                     showInRecordings));
         return rows;
     }
     if (selectedCategory == MenuCategory::Presets)
@@ -15232,8 +18108,7 @@ std::vector<GlassSetting> GlassSettings()
     }
 
     const DetailFeature f = detailFeature;
-    if (FeatureHasSwitch(f))
-        rows.push_back(EnabledSetting(f, f == DetailFeature::HiveUtils ? L"Hive Utils" : L"Enabled"));
+    // 2026-12-17: no ON/OFF on the page; the list's toggle does it.
     if (GetShortcutPtr(f)) rows.push_back(KeySetting(f));
 
     // Hive Utils: each part has its own switch (they run together) and an arrow button that opens its
@@ -15245,7 +18120,8 @@ std::vector<GlassSetting> GlassSettings()
         for (int i = 0; i < 3; i++)
         {
             GlassSetting s = EnabledSetting(parts[i], names[i]);
-            if (!hiveEnabled) s.note = L"Paused: switch Hive Utils on above to run it";
+            if (parts[i] == DetailFeature::HiveStats && !kHiveStatsAvailable)
+                s.note = L"Unavailable for now: Hive's stats API needs a key", s.warn = true;
             s.expanded = [i]() { return ((hiveOpen >> i) & 1) != 0; };
             s.toggleExpand = [i]() { hiveOpen ^= 1 << i; };
             rows.push_back(s);
@@ -15253,7 +18129,6 @@ std::vector<GlassSetting> GlassSettings()
             const size_t first = rows.size();
             if (GetShortcutPtr(parts[i])) rows.push_back(KeySetting(parts[i]));
             HivePartRows(rows, parts[i]);
-            for (size_t k = first; k < rows.size(); k++) rows[k].indent = true;
         }
     }
 
@@ -15390,14 +18265,14 @@ std::vector<GlassSetting> GlassSettings()
     case DetailFeature::Combo:
         rows.push_back(SwitchSetting(L"Hide zero", L"Hide the counter while the combo is zero", comboHideZero));
         rows.push_back(InfoSetting(L"Status", L"Confirmed hits from the game", []() {
-            return MinecraftDataProvider::Combo().available ? ComboText() : std::wstring(L"この版では使えません");
+            return MinecraftDataProvider::Combo().available ? ComboText() : std::wstring(L"Not on this version");
         }, []() { return MinecraftDataProvider::Combo().available ? 1 : 2; }));
         break;
     case DetailFeature::CPS:
         rows.push_back(InfoSetting(L"Counting", L"Left and right clicks are counted separately"));
         break;
     case DetailFeature::FPS:
-        rows.push_back(InfoSetting(L"Value", L"The game's render FPS (1-second average)"));
+        rows.push_back(InfoSetting(L"Value", L"The game's render FPS; with Frame Generation, plus what it could add on this PC"));
         break;
     case DetailFeature::Ping:
         rows.push_back(InfoSetting(L"Server", L"One small UDP ping per second", []()
@@ -15520,10 +18395,10 @@ std::vector<GlassSetting> GlassSettings()
         rows.push_back(InfoSetting(L"Now", L"Only while you play in a world; menus, chat and inventory are never limited", []()
         {
             if (!cpsLimiterEnabled) return std::wstring(L"Off");
-            const std::wstring held = L"held back: left " + std::to_wstring(cpsHeldBackLeft.load()) + L", right " +
-                                      std::to_wstring(cpsHeldBackRight.load());
-            return (cpsLimiterHooked.load() ? L"Limiting, " : L"Waiting (play in a world), ") + held;
-        }, []() { return !cpsLimiterEnabled ? 0 : cpsLimiterHooked.load() ? 1 : 2; }));
+            const auto held = MinecraftDataProvider::ClicksHeldBack();
+            return (CpsLimiting() ? L"Limiting, " : L"Waiting (play in a world), ") + (L"held back: left " + std::to_wstring(held.left)) +
+                   L", right " + std::to_wstring(held.right);
+        }, []() { return !cpsLimiterEnabled ? 0 : CpsLimiting() ? 1 : 2; }));
         break;
     }
     case DetailFeature::PackDisplay:
@@ -15573,7 +18448,6 @@ std::vector<GlassSetting> GlassSettings()
             key.note = L"Types line " + std::to_wstring(i + 1) + L". Right-click to clear";
             key.keyOf = DetailFeature::CommandHotkeys;
             key.keySlot = i;
-            key.indent = true;
             rows.push_back(key);
         }
         break;
@@ -15605,29 +18479,52 @@ std::vector<GlassSetting> GlassSettings()
     case DetailFeature::Hitbox:
     {
         static const wchar_t* const names[4] = {L"Players", L"Items", L"Entities", L"Mobs"};
-        static const wchar_t* const colours[4] = {L"Red boxes", L"Yellow boxes", L"White boxes", L"Green boxes"};
-        static const wchar_t* const defaults[4] = {L"Default: red", L"Default: yellow", L"Default: white", L"Default: green"};
         for (int i = 0; i < 4; i++)
         {
             GlassSetting s;
             s.kind = GlassRowKind::Switch;
             s.label = names[i];
-            s.note = hitboxColorIndex[i] == 0 ? colours[i] : L"Boxes in the color below";
             s.on = [i]() { return ((hitboxFilter >> i) & 1) != 0; };
             s.press = [i]() { hitboxFilter ^= (1 << i); SaveConfig(); };
             rows.push_back(s);
         }
+        static const wchar_t* const lines[2] = {L"Eye line", L"Look line"};
+        rows.push_back(SwitchSetting(lines[0], L"A line around the box at eye height", hitboxLines[0].on));
+        rows.push_back(SwitchSetting(lines[1], L"A line from the eyes to where they look", hitboxLines[1].on));
         rows.push_back(HeaderSetting(L"Colors"));
         for (int i = 0; i < 4; i++)
-            PaletteWithPicker(rows, std::wstring(names[i]) + L" color", hitboxColorIndex[i] == 0 ? defaults[i] : L"",
-                              HitboxPalette(i), hitboxColorIndex[i], hitboxHsv[i], 310 + i);
-        rows.push_back(ButtonSetting(L"Reset colors", L"Back to red / yellow / white / green", L"Reset", []()
+        {
+            const size_t at = rows.size();
+            PaletteWithPicker(rows, std::wstring(names[i]) + L" color", hitboxColorIndex[i] == 0 ? L"Rainbow" : L"",
+                              HitboxPalette(RGB(255, 255, 255)), hitboxColorIndex[i], hitboxHsv[i], 310 + i);
+            rows[at].moving = HitboxRainbow;
+        }
+        {
+            GlassSetting s;
+            s.kind = GlassRowKind::Slider;
+            s.label = L"Rainbow speed";
+            s.note = L"How fast the color changes";
+            constexpr int low = MyClientHitboxLook::kSlowest, high = MyClientHitboxLook::kFastest;
+            s.value = []() { return (hitboxSpeed - low) / (float)(high - low); };
+            s.setValue = [](float t) { hitboxSpeed = low + (int)std::lround(t * (high - low)); };
+            s.text = []() { return std::to_wstring(hitboxSpeed); };
+            rows.push_back(s);
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            HitboxLine& line = hitboxLines[i];
+            PaletteWithPicker(rows, std::wstring(lines[i]) + L" color", line.index == 0 ? (i ? L"Default: blue" : L"Default: red") : L"",
+                              HitboxPalette(line.own), line.index, line.hsv, 314 + i);
+        }
+        rows.push_back(ButtonSetting(L"Reset colors", L"Back to rainbow boxes, a red and a blue line", L"Reset", []()
         {
             for (int& index : hitboxColorIndex) index = 0;
+            for (HitboxLine& line : hitboxLines) line.index = 0;
+            hitboxSpeed = MyClientHitboxLook::kDefaultSpeed;
             glassPickerOpen = -1;
             SaveConfig();
         }));
-        rows.push_back(InfoSetting(L"Last in game", L"Parts behind blocks (and glass) are hidden. Needs the updated DLL", []()
+        rows.push_back(InfoSetting(L"Last in game", L"", []()
         {
             return hitboxSeenBoxes < 0 ? std::wstring(L"Not played with Hitbox on yet")
                 : std::to_wstring(hitboxSeenBoxes) + L" boxes, camera " + (hitboxSeenCamera ? L"OK" : L"missing") +
@@ -15657,11 +18554,14 @@ std::vector<GlassSetting> GlassSettings()
             GlassSetting world=SwitchSetting(L"Show mobs in this world",L"Cannot override an unknown or external server",minimapWorldMobs);
             world.press=[](){if(!MinimapHud::ready)return;minimapWorldMobs=!minimapWorldMobs;std::error_code ec;std::filesystem::create_directories(MinimapHud::Maps().WorldFolder(),ec);if(!ec){std::ofstream out(MinimapHud::Maps().WorldFolder()/L"mobs.flag");out<<minimapWorldMobs;}};rows.push_back(world);
         }
+        rows.push_back(SwitchSetting(L"Waypoints on screen",L"Off: only on the maps",waypointsOnScreen));
+        rows.push_back(SwitchSetting(L"Death point",L"Marks where you died; gone when you get there",deathPointEnabled));
+        rows.push_back(SwitchSetting(L"Nether coordinates",L"The matching place in the other dimension",netherCoords));
         rows.push_back(SwitchSetting(L"Hostile border",L"Outline hostile faces",minimapBorder));
         rows.push_back(PaletteSetting(L"Border colour",kMinimapBorders,4,minimapBorderIndex));
-        rows.push_back(ButtonSetting(L"Clear this world's map",L"Deletes all dimensions after confirmation",L"Clear",[](){if(MinimapHud::ready && MessageBoxW(overlayWindow,L"Delete this world's explored map?",L"Minimap",MB_YESNO|MB_ICONQUESTION)==IDYES)MinimapHud::Maps().ClearWorld();}));
+        rows.push_back(ButtonSetting(L"Clear this world's map",L"Deletes all dimensions after confirmation",L"Clear",[](){if(MinimapHud::ready && MessageBoxW(overlayWindow,L"Delete this world's explored map?",L"Minimap",MB_YESNO|MB_ICONQUESTION)==IDYES){MinimapHud::Maps().ClearWorld();MinimapHud::Biomes().ClearWorld();MinimapHud::Blocks().ClearWorld();}}));
         rows.push_back(ButtonSetting(L"Position and size",L"Move in the HUD editor",L"Edit HUD",[](){OpenHudEditor();}));
-        rows.push_back(InfoSetting(L"Map status",L"",[](){return MinimapHud::saveFailed?std::wstring(L"Map save failed"):MinimapHud::ready?std::wstring(L"Ready"):std::wstring(L"DLL update required / waiting");}));
+        rows.push_back(InfoSetting(L"Map status",L"",[](){return MinimapHud::hive?std::wstring(L"Off on The Hive (its rules)"):MinimapHud::saveFailed?std::wstring(L"Map save failed"):MinimapHud::ready?std::wstring(L"Ready"):std::wstring(L"DLL update required / waiting");}));
         break;
     case DetailFeature::Replay:
         rows.push_back(InfoSetting(L"Recording", L"Start any time: it also keeps the game from when you joined", []()
@@ -15710,6 +18610,9 @@ std::vector<GlassSetting> GlassSettings()
                                    []() { return std::wstring(L"0.4–0.6 s  →  0.1 s"); }));
         if (!liteStatus.empty()) rows.push_back(InfoSetting(L"Pack", liteStatus));
         break;
+    case DetailFeature::CustomInventory:
+        rows.push_back(InfoSetting(L"Pack", liteStatus.empty() ? L"Takes effect after the game reloads packs" : liteStatus));
+        break;
     case DetailFeature::LeftHand:
         rows.push_back(InfoSetting(L"View", L"Only your own first-person view changes; others still see you as usual"));
         rows.push_back(InfoSetting(L"Pack", liteStatus.empty() ? L"Takes effect after the game reloads packs" : liteStatus));
@@ -15722,6 +18625,139 @@ std::vector<GlassSetting> GlassSettings()
         rows.push_back(magic);
         if (!hitEffectCrit && !hitEffectMagic)
             rows.push_back(InfoSetting(L"Nothing shows", L"Both effects are off", nullptr, []() { return 2; }));
+        break;
+    }
+    case DetailFeature::AutoJump:
+        ToolStateRow(rows, MyClientTools::AutoJump);
+        break;
+    case DetailFeature::AutoSneak:
+        rows.push_back(ChoiceSetting(L"Mode", autoSneakToggle ? L"The sneak key: once for on, once for off" : L"", {L"Always", L"Toggle"},
+                                     []() { return autoSneakToggle ? 1 : 0; }, [](int i) { autoSneakToggle = i == 1; SaveConfig(); }));
+        if (autoSneakToggle) HiveOffRow(rows, L"Back when you leave");
+        break;
+    case DetailFeature::Schematic:
+        SchematicUi::Rows(rows);
+        break;
+    case DetailFeature::CameraTilt:
+        ToolStateRow(rows, MyClientTools::TiltOn);
+        rows.push_back(PercentSlider(L"Tilt", L"", cameraTiltWalk, 0, 100));
+        rows.push_back(PercentSlider(L"Tilt with an elytra", L"", cameraTiltElytra, 0, 100));
+        HiveOffRow(rows, L"Back when you leave");
+        break;
+    case DetailFeature::AutoSprint:
+        rows.push_back(ChoiceSetting(L"Mode", L"", {L"Hold W", L"Auto run"},
+                                     []() { return autoSprintMode; }, [](int i) { autoSprintMode = i == 1 ? 1 : 0; SaveConfig(); }));
+        if (autoSprintMode == 1)
+        {
+            rows.back().note = L"On servers this works as Hold W";
+            rows.back().warn = true;
+        }
+        break;
+    case DetailFeature::DeathCoords:
+        ToolStateRow(rows, MyClientTools::DeathChat);
+        break;
+    case DetailFeature::InventoryHud:
+        if (HudBoxOn(HudElementId::InventoryHud)) rows.push_back(SwitchSetting(L"Cell lines", L"", inventoryHudLines));
+        HudBoxSettings(rows, HudElementId::InventoryHud, inventoryHudEnabled);
+        HudColorRows(rows, HudElementId::InventoryHud, L"Default: white", HudBoxOn(HudElementId::InventoryHud));
+        break;
+    case DetailFeature::PotionEffects:
+        ToolStateRow(rows, MyClientTools::EffectsWanted);
+        rows.push_back(SwitchSetting(L"Name", L"", potionEffectsName));
+        rows.push_back(SwitchSetting(L"Time left", L"", potionEffectsTime));
+        rows.push_back(SwitchSetting(L"Red when ending", L"The last 10 seconds", potionEffectsWarn));
+        HudBoxSettings(rows, HudElementId::PotionEffects, potionEffectsEnabled);
+        HudColorRows(rows, HudElementId::PotionEffects, L"Default: white (the time grey)", HudBoxOn(HudElementId::PotionEffects));
+        break;
+    case DetailFeature::FovChanger:
+    {
+        GlassSetting s = PercentSlider(L"FOV", L"", fovValue, (int)MyClientTools::FovMin, (int)MyClientTools::FovMax);
+        s.text = []() { return std::to_wstring(fovValue) + L"\u00B0"; };
+        rows.push_back(s);
+        rows.push_back(SwitchSetting(L"Same FOV when sprinting", L"Also with a bow and under water", fovSteady));
+        break;
+    }
+    case DetailFeature::PaperDoll:
+    {
+        ToolStateRow(rows, MyClientTools::DollOn);
+        GlassSetting s;
+        s.kind = GlassRowKind::Slider;
+        s.label = L"Size";
+        s.value = []() { return (paperDollHud.scale - 0.5f) / 2.5f; };
+        s.setValue = [](float t) { paperDollHud.scale = 0.5f + std::lround(std::clamp(t, 0.0f, 1.0f) * 50) / 20.0f; };
+        s.text = []() { return std::to_wstring((int)std::lround(paperDollHud.scale * 100)) + L"%"; };
+        rows.push_back(s);
+        rows.push_back(SwitchSetting(L"Always show", L"Off: only when the game shows it", paperDollAlways));
+        rows.push_back(ButtonSetting(L"Reset position", L"", L"Reset", []() { paperDollHud = {40, 40, 1.0f}; SaveConfig(); }));
+        break;
+    }
+    case DetailFeature::FogColor:
+    {
+        ToolStateRow(rows, MyClientTools::FogOn);
+        PaletteWithPicker(rows, L"Color", L"", std::vector<COLORREF>(kHudInks, kHudInks + kHudInkCount), fogColorIndex, fogColorHsv, 330);
+        rows.push_back(PercentSlider(L"Thickness", L"100%: as far as the game's own", fogDensity, 100, 500));
+        break;
+    }
+    case DetailFeature::Freelook:
+        rows.push_back(ChoiceSetting(L"Mode", L"", {L"Hold", L"Toggle"},
+                                     []() { return freelookToggle ? 1 : 0; }, [](int i) { freelookToggle = i == 1; SaveConfig(); }));
+        HiveOffRow(rows, L"Its rules forbid it. Back when you leave");
+        break;
+    case DetailFeature::MotionBlur:
+        rows.push_back(ChoiceSetting(L"Strength", L"How long the trail stays when you turn", {L"Low", L"Normal", L"High"},
+                                     []() { return motionBlurStrength; }, [](int i) { motionBlurStrength = std::clamp(i, 0, 2); SaveConfig(); }));
+        break;
+    case DetailFeature::BlockAnimation:
+        rows.push_back(ChoiceSetting(L"Amount", L"How many pieces fly off the placed block", {L"Low", L"Normal", L"High"},
+                                     []() { return blockAnimationAmount; }, [](int i) { blockAnimationAmount = std::clamp(i, 0, 2); SaveConfig(); }));
+        rows.push_back(InfoSetting(L"View", L"Only your own placements, only on your screen; nothing is sent to the server", []() {
+            const auto state = MinecraftDataProvider::BlockAnimationState();
+            return state == 2 ? std::wstring(L"Not on this version") : std::wstring();
+        }, []() { return MinecraftDataProvider::BlockAnimationState() == 2 ? 2 : 0; }));
+        break;
+    case DetailFeature::FloatingPanels:
+    {
+        GlassSetting logo = SwitchSetting(L"Logo on chest", L"OriginX logo for a moment when a chest opens", floatPanelsLogo);
+        logo.press = []() { floatPanelsLogo = !floatPanelsLogo; if (floatPanelsEnabled) ApplyLite(); SaveConfig(); };
+        rows.push_back(logo);
+        rows.push_back(InfoSetting(L"Screens", L"Chests for now; more screens come next"));
+        rows.push_back(InfoSetting(L"Pack", liteStatus.empty() ? L"Changes after the game reloads packs" : liteStatus));
+        rows.push_back(HeaderSetting(L"Theme"));
+        static const wchar_t* const notes[] = {
+            L"The game's own grey", L"The game's grey, dark", L"Pink with cherry blossoms", L"Deep blue with bubbles",
+            L"Purple with sparkles", L"Dark red with embers", L"Pale blue with snowflakes", L"Clear, with white edges",
+            L"Black with pink and cyan light", L"Green to purple with sparkles"};
+        for (int k = 0; k < (int)FloatTheme::Id::Count; k++)
+            rows.push_back(RadioSetting(FloatTheme::Name((FloatTheme::Id)k), notes[k],
+                                        [k]() { return floatPanelsTheme == k; },
+                                        [k]() { floatPanelsTheme = k; if (floatPanelsEnabled) ApplyLite(); SaveConfig(); }));
+        break;
+    }
+    case DetailFeature::GameLanguage:
+    {
+        using namespace MyClientGameLanguage;
+        const int state = MinecraftDataProvider::GameLanguageState();
+        rows.push_back(HeaderSetting(L"Quick switch"));
+        rows.push_back(InfoSetting(L"Switches between", L"Pick a language below once; then the Switch key goes back and forth", []() {
+            const int now = Find(MinecraftDataProvider::GameLanguageCurrent()), before = Find(gameLanguagePrevious);
+            if (now < 0 || before < 0 || now == before) return std::wstring(L"\u2014");
+            return std::wstring(kLanguages[now].native) + L"  \u21C4  " + kLanguages[before].native;
+        }));
+        rows.push_back(HeaderSetting(L"All languages"));
+        if (const wchar_t* note = StateNote(state))
+            rows.push_back(InfoSetting(L"Status", note, nullptr, []() { return 2; }));
+        const bool usable = CanSwitch(state);
+        for (int k = 0; k < kLanguageCount; k++)
+        {
+            GlassSetting row = RadioSetting(kLanguages[k].native, kLanguages[k].english,
+                                            [k]() { return Find(MinecraftDataProvider::GameLanguageCurrent()) == k; },
+                                            [k]() { SwitchGameLanguage(kLanguages[k].code); });
+            row.dim = !usable;   // greyed out where the game cannot be asked (2026-11-28 review)
+            rows.push_back(row);
+        }
+        if (!usable)
+            for (auto& row : rows)
+                if (row.kind == GlassRowKind::Key) row.dim = true;
         break;
     }
     default:
@@ -15739,10 +18775,12 @@ std::vector<GlassSetting> GlassSettings()
         HudColorRows(rows, HudElementId::Combo, L"Default: white", HudBoxOn(HudElementId::Combo));
         break;
     case DetailFeature::CPS:
+        rows.push_back(SwitchSetting(L"Show \"CPS\"", L"Off: [1 - 0]", cpsLabel));
         HudBoxSettings(rows, HudElementId::CPS, cpsEnabled);
         HudColorRows(rows, HudElementId::CPS, L"Default: white", HudBoxOn(HudElementId::CPS));
         break;
     case DetailFeature::FPS:
+        if (CapeService::Owns(5)) rows.push_back(SwitchSetting(L"Real FPS", L"", fpsReal));   // moderators only
         HudBoxSettings(rows, HudElementId::FPS, fpsEnabled);
         HudColorRows(rows, HudElementId::FPS, L"Default: white", HudBoxOn(HudElementId::FPS));
         break;
@@ -15751,14 +18789,16 @@ std::vector<GlassSetting> GlassSettings()
         HudColorRows(rows, HudElementId::DayTimer, L"Default: white (the second line grey)", HudBoxOn(HudElementId::DayTimer));
         break;
     case DetailFeature::JavaChat:
-        rows.push_back(InfoSetting(Lang::T(L"JAVAチャット", L"JAVA CHAT"), Lang::T(L"HUD調整で移動できます。ワールド内の変更はタイトル画面で反映されます。", L"Move it in HUD Edit. Changes made in a world apply on the title screen."), []() {
+        rows.push_back(InfoSetting(L"Java Chat", MinecraftDataProvider::IsLiveTexturesAvailable() ? Lang::T(L"HUD調整で移動できます。", L"Move it in HUD Edit.") : Lang::T(L"この版ではタイトル画面で切り替わります", L"Changes apply on the title screen on this version"), []() {
             if (javaChatEnabled && MinecraftDataProvider::JavaChatAvailability() == 0)
                 return std::wstring(Lang::T(L"使用不可：この環境では利用できません。標準チャットを維持します。", L"Unavailable: cannot be used here. Keeping the standard chat."));
-            return !javaChatEnabled ? (MinecraftDataProvider::JavaChatReady() ? std::wstring(Lang::T(L"OFF要求済み・タイトル画面で反映", L"OFF requested, applies on the title screen")) : std::wstring(L"Off")) : MinecraftDataProvider::JavaChatReady() ?
+            return !javaChatEnabled ? (MinecraftDataProvider::JavaChatReady() ? std::wstring(Lang::T(L"OFF要求済み・反映待ち", L"OFF requested, waiting for apply")) : std::wstring(L"Off")) : MinecraftDataProvider::JavaChatReady() ?
                 std::wstring(Lang::T(L"標準欄を置換", L"Replacing the standard box")) : std::wstring(Lang::T(L"準備待ち・標準表示を維持", L"Waiting, keeping the standard display"));
         }));
-        HudBoxSettings(rows, HudElementId::JavaChat, javaChatEnabled);
-        HudColorRows(rows, HudElementId::JavaChat, L"Default: white", HudBoxOn(HudElementId::JavaChat));
+        if (MinecraftDataProvider::GameChatState() < 0) {
+            HudBoxSettings(rows, HudElementId::JavaChat, javaChatEnabled);
+            HudColorRows(rows, HudElementId::JavaChat, L"Default: white", HudBoxOn(HudElementId::JavaChat));
+        }
         break;
     case DetailFeature::PackDisplay:
         HudBoxSettings(rows, HudElementId::PackDisplay, packDisplayEnabled);
@@ -15822,12 +18862,14 @@ void FrameGenRows(std::vector<GlassSetting>& rows)
     rows.push_back(HeaderSetting(L"Frame Generation"));
     rows.push_back(EnabledSetting(DetailFeature::FrameGen, L"Frame Generation"));
     rows.back().dim = !liteEnabled;
+    rows.back().expanded = []() { return frameGenOpen; };
+    rows.back().toggleExpand = []() { frameGenOpen = !frameGenOpen; };
+    if (!frameGenOpen) return;
     GlassSetting key = KeySetting(DetailFeature::FrameGen);
     key.label = L"Frame Generation key";
-    key.indent = true;
     rows.push_back(key);
     const size_t first = rows.size();
-    rows.push_back(InfoSetting(L"State", L"Raises the FPS you see, not the game's own; adds a little input delay", []()
+    rows.push_back(InfoSetting(L"State", L"Fills the FPS up to your monitor when the game is slower; adds a little input delay then", []()
     {
         float shown = 0, game = 0;
         uint32_t state = 0;
@@ -15836,11 +18878,11 @@ void FrameGenRows(std::vector<GlassSetting>& rows)
         if (!MinecraftDataProvider::GetFrameGen(shown, state)) return std::wstring(L"Waiting (needs the updated DLL)");
         if (state == MyClientFeatures::FrameGenRunning)
         {
-            uint32_t now = 0, fits = 0;
-            const bool reach = MinecraftDataProvider::GetFrameGenReach(now, fits);
-            return std::to_wstring(std::lround(shown)) + L" FPS shown" +
-                   (MinecraftDataProvider::GetFps(game) ? L" (game " + std::to_wstring(std::lround(game)) + L")" : std::wstring()) +
-                   (reach ? L", really x" + std::to_wstring(now) : std::wstring());
+            if (!CapeService::Owns(5)) return std::wstring(L"On");   // the real numbers: moderators only (author 2026-12-22)
+            const uint32_t real = MinecraftDataProvider::FrameGenRealFps();
+            if (!MinecraftDataProvider::GetFps(game)) return std::wstring(L"On");
+            return real ? L"Real " + std::to_wstring(real) + L" FPS (game " + std::to_wstring(std::lround(game)) + L")"
+                        : L"Real " + std::to_wstring(std::lround(game)) + L" FPS";
         }
         if (state == MyClientFeatures::FrameGenPaused) return std::wstring(L"Paused (menu, loading or a hitch)");
         if (state == MyClientFeatures::FrameGenUnavailable) return std::wstring(L"Unavailable on this PC");
@@ -15853,33 +18895,11 @@ void FrameGenRows(std::vector<GlassSetting>& rows)
         if (!MinecraftDataProvider::GetFrameGen(shown, state)) return 2;
         return state == MyClientFeatures::FrameGenRunning ? 1 : state == MyClientFeatures::FrameGenUnavailable ? 3 : 2;
     }));
-    {
-        GlassSetting multiplier;
-        multiplier.kind = GlassRowKind::Slider;
-        multiplier.label = L"Multiplier";
-        multiplier.note = L"An upper limit: only as many extra frames as fit in each game frame are made";
-        const int high = (int)MyClientFeatures::FrameGenMaxMultiplier;
-        multiplier.value = [high]() { return (frameGenMultiplier - 2) / (float)(high - 2); };
-        multiplier.setValue = [high](float t) { frameGenMultiplier = std::clamp(2 + (int)std::lround(t * (high - 2)), 2, high); };
-        multiplier.text = []()
-        {
-            std::wstring text = L"x" + std::to_wstring(frameGenMultiplier);
-            uint32_t shown = 0, fits = 0;
-            if (FrameGenActive() && MinecraftDataProvider::GetFrameGenReach(shown, fits))
-                text += L"  (now x" + std::to_wstring(shown) + (fits ? L", fits x" + std::to_wstring(fits) : std::wstring()) + L")";
-            return text;
-        };
-        rows.push_back(multiplier);
-    }
     rows.push_back(ChoiceSetting(L"Method", L"Repeat only: the lightest, for testing", {L"Motion", L"Blend", L"Repeat"},
                                  []() { return frameGenMethod; }, [](int i) { frameGenMethod = i; SaveConfig(); }));
-    rows.push_back(SwitchSetting(L"Pacing", L"Spread the extra frames evenly (off: highest FPS number)", frameGenPacing));
     rows.push_back(InfoSetting(L"Note", L"Paused in menus and while loading. V-Sync is off while this is on. D3D12 only"));
     for (size_t i = first; i < rows.size(); i++)
-    {
-        rows[i].indent = true;
         rows[i].dim = !FrameGenActive();
-    }
 }
 
 void LiteSettings(std::vector<GlassSetting>& rows)
@@ -15887,6 +18907,7 @@ void LiteSettings(std::vector<GlassSetting>& rows)
     for (const LiteRow& row : LiteRows())
     {
         const int key = row.key;
+        if (LiteParentOf(key) >= 0 && !LiteOpen(LiteParentOf(key))) continue;   // under a closed arrow
         switch (row.kind)
         {
         case LiteRowKind::Header:
@@ -15905,7 +18926,11 @@ void LiteSettings(std::vector<GlassSetting>& rows)
             s.kind = GlassRowKind::Switch;
             s.label = row.label;
             s.dim = !LiteRowActive(key);
-            s.indent = key == LiteMobs || key == LiteItems || key == LiteMisc;
+            if (LiteHasChildren(key))
+            {
+                s.expanded = [key]() { return LiteOpen(key); };
+                s.toggleExpand = [key]() { liteOpen ^= 1ull << key; };
+            }
             s.on = [key]() { bool* p = LiteSwitchPtr(key); return p && *p; };
             s.press = [key]()
             {
@@ -15925,7 +18950,6 @@ void LiteSettings(std::vector<GlassSetting>& rows)
             s.kind = GlassRowKind::Slider;
             s.label = row.label;
             s.dim = !LiteRowActive(key);
-            s.indent = true;
             s.value = [key]() { const LiteSliderInfo i = LiteSlider(key); return (*i.value - i.min) / (float)(i.max - i.min); };
             s.setValue = [key](float t)
             {
@@ -16235,7 +19259,10 @@ void DrawTexPicker(HDC hdc, const GlassRowCtx& x)
         const RECT r{t.activeList.left, t.activeList.top, t.activeList.right, t.activeList.top + g.L(kTexCardH)};
         GlassBox(hdc, r, g.L(10), c.panel, c.panelA);
         const int icon = g.L(kTexCardH - 14), ix = r.left + g.L(12), iy = (r.top + r.bottom - icon) / 2;
-        DrawTexPackIcon(hdc, g, c, VanillaPackIcon(), L"Minecraft", ix, iy, icon);
+        const auto file = VanillaPackIcon();
+        static uint64_t revision = 0;
+        RefreshGameTextureCache(TexPackIcons(), revision);
+        DrawTexPackIcon(hdc, g, c, file, L"Minecraft", ix, iy, icon);
         const int nameSize = std::max(12, g.L(12.5f));
         {
             FontStyle bold(FW_BOLD);
@@ -16387,7 +19414,7 @@ GlassSetting TexPickerSetting(const std::vector<GlassSetting>& above)
     s.kind = GlassRowKind::Custom;
     float used = 0;   // everything under the rows above (Enabled, Keybind, Packs)
     for (const auto& row : above) used += GlassRowPitch(row);
-    s.pitch = std::max(240.0f, kGlassRowBottom - kGlassRowTop - used - 0.5f);
+    s.pitch = std::max(240.0f, kGlassRowBottom - GlassRowTop() - used - 0.5f);
     s.draw = [](HDC hdc, const GlassRowCtx& x) { DrawTexPicker(hdc, x); };
     s.click = [](HWND, const GlassRowCtx& x, int mx, int my, bool right) { return ClickTexPicker(x, mx, my, right); };
     return s;
@@ -16421,6 +19448,8 @@ void TextureRows(std::vector<GlassSetting>& rows)
     }
     rows.push_back(TexPickerSetting(rows));
 }
+
+#include "SchematicUi.h"
 
 // Party Auto Accept: the GameTag box with Add, then the saved players (trash to remove).
 void PartyRows(std::vector<GlassSetting>& rows)
@@ -16469,6 +19498,24 @@ void PartyRows(std::vector<GlassSetting>& rows)
     }
 }
 
+// A preset is in use when every module it stores is on or off exactly as it is now, and its places, colours and settings are
+// the ones now (after moving something, Apply puts it back).
+bool PresetInUse(const Presets::Preset& preset)
+{
+    static Presets::Preset now;   // asked for each row of each frame
+    static std::string config;
+    if (!presetNowAt || GetTickCount64() - presetNowAt > 100) { now = CapturePreset(""); config = ConfigNow(); presetNowAt = GetTickCount64(); }
+    if (!Presets::SameDetails(preset, config)) return false;
+    for (const auto& [key, on] : preset.states)
+    {
+        bool found = false;
+        for (const auto& [k, v] : now.states)
+            if (k == key) { found = true; if (v != on) return false; break; }
+        if (!found) return false;
+    }
+    return !preset.states.empty();
+}
+
 // Presets: the name box with Save, then one row per preset (Apply, Update, trash).
 void PresetRows(std::vector<GlassSetting>& rows)
 {
@@ -16477,7 +19524,7 @@ void PresetRows(std::vector<GlassSetting>& rows)
         GlassSetting s;
         s.kind = GlassRowKind::Text;
         s.label = L"New preset";
-        s.note = presetStatus.empty() ? L"Saves which modules are on. Same name = overwrite" : presetStatus;
+        s.note = presetStatus.empty() ? L"Modules on / off, places, colours and settings (not keys). Same name = overwrite" : presetStatus;
         s.text = []() { return presetNameText; };
         s.on = []() { return presetEditing; };
         s.press = []() { presetEditing = true; };
@@ -16493,7 +19540,8 @@ void PresetRows(std::vector<GlassSetting>& rows)
         s.kind = GlassRowKind::Custom;
         const std::string name = preset.name;
         s.label = Utf8ToWide(name);
-        s.note = std::to_wstring(Presets::CountOn(preset)) + L" modules on";
+        const wchar_t* const kept = preset.details.empty() ? L" modules on" : L" modules on + settings";   // the first: made before test350
+        s.note = std::to_wstring(Presets::CountOn(preset)) + kept;
         // From the right: trash, Update, Apply.
         const auto part = [](const GlassRowCtx& x, int i)
         {
@@ -16504,9 +19552,37 @@ void PresetRows(std::vector<GlassSetting>& rows)
         };
         s.draw = [name, part](HDC hdc, const GlassRowCtx& x)
         {
+            bool inUse = false;
+            for (const auto& p : presets)
+                if (p.name == name && PresetInUse(p))
+                {
+                    // In use: a blue bar at the row's left, and Apply becomes an outlined "Active" with a tick
+                    // (2026-12-17: the author found an "IN USE" tag ugly).
+                    const COLORREF accent = GlassAccent();
+                    const int bw = std::max(2, x.g.L(3));
+                    DrawRoundBox(hdc, x.row.left, x.row.top + x.g.L(8), bw - 1, x.row.bottom - x.row.top - x.g.L(16) - 1, bw / 2, accent);
+                    inUse = true;
+                    break;
+                }
             DrawGlassTrash(hdc, part(x, 0), TrashArmed(L"preset:" + Utf8ToWide(name)), x.c);
             DrawGlassSmallButton(hdc, x.g, part(x, 1), L"Update", false, x.c);
-            DrawGlassSmallButton(hdc, x.g, part(x, 2), L"Apply", true, x.c);
+            if (!inUse)
+                DrawGlassSmallButton(hdc, x.g, part(x, 2), L"Apply", true, x.c);
+            else
+            {
+                const RECT r = part(x, 2);
+                const COLORREF accent = GlassAccent();
+                GlassRingBox(hdc, r, x.g.L(8), x.c.chip, x.c.chipA, accent, 255, std::max(1, x.g.L(1)), OverlayAlpha::AllRound);
+                const std::wstring word = Lang::T(L"適用中", L"Active");
+                const int size = std::max(12, x.g.L(11));
+                FontStyle semi(FW_SEMIBOLD);
+                const int tw = TextWidth(hdc, word, size), tick = x.g.L(10), gap = x.g.L(7);
+                const int left = (r.left + r.right - tw - tick - gap) / 2, cy = (r.top + r.bottom) / 2;
+                const float t = std::max(1.5f, x.g.L(18) / 10.0f);
+                DrawLineSmooth(hdc, (float)left, cy + 0.0f, left + tick * 0.38f, cy + tick * 0.36f, t, accent);
+                DrawLineSmooth(hdc, left + tick * 0.38f, cy + tick * 0.36f, (float)(left + tick), cy - tick * 0.42f, t, accent);
+                DrawTextSimple(hdc, left + tick + gap, cy - TextMiddle(hdc, size), word, accent, size);
+            }
         };
         s.click = [name, part](HWND, const GlassRowCtx& x, int mx, int my, bool right)
         {
@@ -16523,7 +19599,7 @@ void PresetRows(std::vector<GlassSetting>& rows)
                 {
                     presets[i] = CapturePreset(name);
                     SavePresets();
-                    presetStatus = L"Updated \"" + Utf8ToWide(name) + L"\" with the modules on now.";
+                    presetStatus = L"Updated \"" + Utf8ToWide(name) + L"\" with how things are now.";
                 }
                 else if (ContainsPoint(part(x, 0), mx, my))
                 {
@@ -16551,13 +19627,19 @@ void PresetRows(std::vector<GlassSetting>& rows)
 std::vector<RECT> GlassRowRects(const GlassLayout& g, const std::vector<GlassSetting>& rows)
 {
     std::vector<RECT> rects(rows.size(), RECT{0, 0, 0, 0});
-    float y = kGlassRowTop;
+    if (!glassSidePanel) UpdateDawnColumns();   // (while drawing, DrawDawnPage has set them, maybe sliding)
+    float y = GlassRowTop(), before = 0;   // before = the rows scrolled past
+    for (int i = 0; i < glassRowScroll && i < (int)rows.size(); i++) before += GlassRowPitch(rows[i]);
+    float above = before;
     for (int i = std::max(0, glassRowScroll); i < (int)rows.size(); i++)
     {
         const float h = GlassRowPitch(rows[i]) - kGlassRowGap;
         if (y + h > kGlassRowBottom) break;
-        const float indent = rows[i].indent ? 28.0f : 0.0f;
-        rects[i] = g.R(kMainX + indent, y, kMainR - kMainX - 14 - indent, h);
+        rects[i] = g.R(glassMainX, y, glassMainR - glassMainX, h);
+        // On whole pixels counted from the page's first row, like the moving strip (SmoothScroll.h).
+        rects[i].top = g.y + g.L(GlassRowTop()) + g.L(above) - g.L(before);
+        above += GlassRowPitch(rows[i]);
+        rects[i].bottom = g.y + g.L(GlassRowTop()) + g.L(above) - g.L(before);
         y += GlassRowPitch(rows[i]);
     }
     return rects;
@@ -16568,7 +19650,7 @@ int GlassRowMaxScroll(const std::vector<GlassSetting>& rows)
 {
     float used = 0;
     int first = (int)rows.size();
-    while (first > 0 && used + GlassRowPitch(rows[first - 1]) - kGlassRowGap <= kGlassRowBottom - kGlassRowTop)
+    while (first > 0 && used + GlassRowPitch(rows[first - 1]) - kGlassRowGap <= kGlassRowBottom - GlassRowTop())
         used += GlassRowPitch(rows[--first]);
     return first;
 }
@@ -16597,9 +19679,13 @@ RECT GlassControlRect(const GlassLayout& g, const RECT& row, const GlassSetting&
     case GlassRowKind::Colors:
     {
         // slot i (the rainbow button is slot 0 when there is one). Every palette starts at the same x (the hue ring
-        // first), so the rows line up; room for 12 slots.
-        const int size = g.L(22), gap = g.L(8);
-        const int left = right - 12 * size - 11 * gap + i * (size + gap);
+        // first), so the rows line up; room for 12 slots. A longer palette (Block Outline has 14) narrows its gaps
+        // so its last swatch still ends at the row's right edge (2026-12-03: it ran past the card).
+        const int slots = (int)s.colors.size() + (s.rainbow ? 1 : 0);
+        const int size = g.L(22), span = 12 * size + 11 * g.L(8);
+        const int gap = slots > 12 ? std::max(g.L(2), (span - slots * size) / (slots - 1)) : g.L(8);
+        const int used = slots > 12 ? slots * size + (slots - 1) * gap : span;
+        const int left = right - used + i * (size + gap);
         return RECT{left, cy - size / 2, left + size, cy - size / 2 + size};
     }
     case GlassRowKind::Choice:
@@ -16629,8 +19715,8 @@ RECT GlassControlRect(const GlassLayout& g, const RECT& row, const GlassSetting&
 // The grey line under a page's title.
 std::wstring GlassPageCaption()
 {
-    if (selectedCategory == MenuCategory::Settings) return L"Menu key, colours and how the menu looks";
-    if (selectedCategory == MenuCategory::Presets) return L"Save and load every module's setup at once";
+    if (selectedCategory == MenuCategory::Settings) return HudJapanese::Note(L"Menu key, colours and how the menu looks", !Lang::English());
+    if (selectedCategory == MenuCategory::Presets) return HudJapanese::Note(L"Save and load every module's setup at once", !Lang::English());
     const std::wstring group = ModsTabOf(detailFeature) == ModsTab::Hud ? L"HUD module" : L"Module";
     if (!FeatureHasSwitch(detailFeature)) return group;
     return group + (FeatureEnabled(detailFeature) ? L"  \u00B7  On" : L"  \u00B7  Off");
@@ -16647,10 +19733,513 @@ COLORREF GlassTone(int tone, const GlassColors& c)
 {
     switch (tone)
     {
-    case 1:  return glassDark ? RGB(100,220,130) : RGB(28,140,66);
-    case 2:  return glassDark ? RGB(230,190,100) : RGB(170,110,10);
+    case 1:  return glassDark ? RGB(96,226,196) : RGB(20,130,110);    // fine: teal (2026-12-03: cool colours)
+    case 2:  return glassDark ? RGB(160,174,204) : RGB(80,94,120);    // a notice (e.g. not on this version): quiet grey-blue, not amber
     case 3:  return glassDark ? RGB(235,120,100) : RGB(190,50,40);
     default: return c.muted;
+    }
+}
+
+// The side panel (Settings, Presets, a module's settings): its box, the close button at its top right.
+RECT SidePanelRect(const GlassLayout& g, float shift = 0) { return g.R(kGlassW - kSidePanelW + shift, 0, kSidePanelW, kGlassH); }
+RECT SidePanelCloseRect(const GlassLayout& g) { return g.R(kGlassW - 54, 24, 30, 30); }
+
+extern ULONGLONG homeAnimUntil;
+int sidePanelPage = -99;          // which page the panel shows (a new one slides in)
+ULONGLONG sidePanelOpenedAt = 0;
+
+void CloseSidePanel()
+{
+    waitingForShortcut = false;
+    partyAddingPlayer = false;
+    if (selectedCategory == MenuCategory::Feature) detailFeature = DetailFeature::None;
+    selectedCategory = MenuCategory::Feature;
+    glassRowScroll = 0;
+}
+
+// A click outside the panel or on its close button closes it (back to the module list).
+bool HandleSidePanelClose(int mx, int my)
+{
+    const GlassLayout g = GetGlassLayout();
+    if (ContainsPoint(SidePanelRect(g), mx, my) && !ContainsPoint(SidePanelCloseRect(g), mx, my)) return false;
+    CloseSidePanel();
+    return true;
+}
+
+// Darker pixels in r (the module list behind an open panel). The colour key (magenta) is left alone.
+void DarkenPixels(HDC hdc, RECT r, int keepPercent)
+{
+    int width = 0, height = 0;
+    uint32_t* px = DibPixels(hdc, width, height);
+    if (!px) return;
+    r.left = std::max<LONG>(0, r.left); r.top = std::max<LONG>(0, r.top);
+    r.right = std::min<LONG>(width, r.right); r.bottom = std::min<LONG>(height, r.bottom);
+    for (int y = r.top; y < r.bottom; y++)
+        for (int x = r.left; x < r.right; x++)
+        {
+            uint32_t& p = px[(size_t)y * width + x];
+            if ((p & 0xFFFFFF) == 0xFF00FF) continue;
+            const uint32_t R = ((p >> 16) & 255) * keepPercent / 100, G = ((p >> 8) & 255) * keepPercent / 100,
+                           B = (p & 255) * keepPercent / 100;
+            p = (p & 0xFF000000u) | (std::max(1u, R) << 16) | (G << 8) | B;
+        }
+}
+
+void DrawGlassRows(HDC hdc);
+
+// The panel slides in from the right in about 0.15 s; the module list stays behind it, darker.
+// ---- A module's page inside the menu (2026-12-17 design) ----
+// The back button, "Modules / VISUAL" and the name at the top; a preview of how it looks in game on the left (HUD
+// modules: their real drawing; Block Outline: a block with the outline); the settings on the right.
+struct PreviewHud { HudElementId id; HudElement* e; bool* enabled; void (*draw)(HDC); };
+bool PreviewHudOf(DetailFeature f, PreviewHud& out)
+{
+    switch (f)
+    {
+    case DetailFeature::Keystrokes:   out = {HudElementId::Keystrokes, &keystrokesHud, &keystrokesEnabled, DrawKeystrokes}; return true;
+    case DetailFeature::Combo:        out = {HudElementId::Combo, &comboHud, &comboEnabled, DrawCombo}; return true;
+    case DetailFeature::CPS:          out = {HudElementId::CPS, &cpsHud, &cpsEnabled, DrawCPS}; return true;
+    case DetailFeature::Armor:        out = {HudElementId::Armor, &armorHud, &armorHudEnabled, DrawArmor}; return true;
+    case DetailFeature::Arrows:       out = {HudElementId::Arrows, &arrowHud, &arrowCounterEnabled, DrawArrows}; return true;
+    case DetailFeature::FPS:          out = {HudElementId::FPS, &fpsHud, &fpsEnabled, DrawFPS}; return true;
+    case DetailFeature::Resources:    out = {HudElementId::Resources, &resourceHud, &resourceCounterEnabled, DrawResources}; return true;
+    case DetailFeature::Ping:         out = {HudElementId::Ping, &pingHud, &pingEnabled, DrawPing}; return true;
+    case DetailFeature::FeatureList:  out = {HudElementId::FeatureList, &featureListHud, &featureListEnabled, DrawFeatureList}; return true;
+    case DetailFeature::DayTimer:     out = {HudElementId::DayTimer, &dayTimerHud, &dayTimerEnabled, DrawDayTimer}; return true;
+    case DetailFeature::Coordinates:  out = {HudElementId::Coordinates, &coordinatesHud, &coordinatesEnabled, DrawCoordinates}; return true;
+    case DetailFeature::PotionEffects: out = {HudElementId::PotionEffects, &potionEffectsHud, &potionEffectsEnabled, DrawPotionEffects}; return true;
+    case DetailFeature::InventoryHud: out = {HudElementId::InventoryHud, &inventoryHudPlace, &inventoryHudEnabled, DrawInventoryHud}; return true;
+    case DetailFeature::Timer:        out = {HudElementId::Timer, &timerHud, &timerEnabled, DrawTimer}; return true;
+    case DetailFeature::PackDisplay:  out = {HudElementId::PackDisplay, &packDisplayHud, &packDisplayEnabled, DrawPackDisplay}; return true;
+    case DetailFeature::BlockDetails: out = {HudElementId::BlockDetails, &blockDetailsHud, &blockDetailsEnabled, DrawBlockDetails}; return true;
+    default: return false;
+    }
+}
+bool PageHasPreview()
+{
+    if (selectedCategory != MenuCategory::Feature || detailFeature == DetailFeature::None) return false;
+    PreviewHud h{};
+    return detailFeature == DetailFeature::BlockOutline || PreviewHudOf(detailFeature, h);
+}
+constexpr float kPreviewW = 420, kPageTop = 104;
+float PreviewHeight() { return detailFeature == DetailFeature::BlockOutline ? 300.0f : 240.0f; }
+// The settings' column: right of the preview, or the whole page.
+void UpdateDawnColumns()
+{
+    glassMainX = PageHasPreview() ? kModX + kPreviewW + 16 : kModX;
+    glassMainR = kModR;
+}
+
+// Draws HUD module `h` once with its element at (x, y) at scale `scale`, shown as if switched on.
+void DrawPreviewHudAt(HDC hdc, const PreviewHud& h, int x, int y, float scale)
+{
+    const HudElement keep = *h.e;
+    const bool keepOn = *h.enabled, keepEdit = hudEditMode;
+    h.e->x = x; h.e->y = y; h.e->scale = scale;
+    *h.enabled = true;
+    hudEditMode = true;   // the HUD draws itself while the menu is open only in the editor
+    h.draw(hdc);
+    hudEditMode = keepEdit;
+    *h.enabled = keepOn;
+    *h.e = keep;
+}
+
+void DrawModulePreview(HDC hdc, const GlassLayout& g, const GlassColors& c, const RECT& box)
+{
+    // A dark sky-to-ground box behind it.
+    KeepSolid(box, g.L(12));
+    GlassBox(hdc, box, g.L(12), MixRgb(c.chip, RGB(20,40,80), 20), 255);
+    {
+        const int h = box.bottom - box.top, top = box.top + h * 58 / 100;
+        GlassBox(hdc, RECT{box.left, top, box.right, box.bottom}, g.L(12), MixRgb(c.chip, RGB(40,70,40), 22), 255,
+                 OverlayAlpha::Corners(OverlayAlpha::Square, OverlayAlpha::Round, OverlayAlpha::Square, OverlayAlpha::Round));
+    }
+    {
+        FontStyle semi(FW_SEMIBOLD);
+        const int small = std::max(12, g.L(12));
+        DrawTextSimple(hdc, box.left + g.L(14), box.top + g.L(12), Lang::T(L"ゲーム内の表示", L"In game"), c.muted, small);
+    }
+    const int cx = (box.left + box.right) / 2, cy = (box.top + box.bottom) / 2 + g.L(8);
+    if (detailFeature == DetailFeature::BlockOutline)
+    {
+        const float u = (float)g.L(80);
+        const float top[4][2] = {{0, -1}, {0.87f, -0.5f}, {0, 0}, {-0.87f, -0.5f}};
+        const float left[4][2] = {{-0.87f, -0.5f}, {0, 0}, {0, 1}, {-0.87f, 0.5f}};
+        const float right[4][2] = {{0, 0}, {0.87f, -0.5f}, {0.87f, 0.5f}, {0, 1}};
+        const auto face = [&](const float (*p)[2], COLORREF col)
+        {
+            float xs[4], ys[4];
+            for (int k = 0; k < 4; k++) { xs[k] = cx + p[k][0] * u; ys[k] = cy + p[k][1] * u; }
+            FillPolygonSmooth(hdc, xs, ys, 4, col);
+        };
+        face(top, RGB(107,171,62)); face(left, RGB(138,90,51)); face(right, RGB(110,70,40));
+        const float hex[6][2] = {{0, -1}, {0.87f, -0.5f}, {0.87f, 0.5f}, {0, 1}, {-0.87f, 0.5f}, {-0.87f, -0.5f}};
+        const COLORREF ink = BlockOutlineColor();
+        const float w = std::max(2.0f, (float)g.L(2.5f));
+        for (int k = 0; k < 6; k++)
+            DrawLineSmooth(hdc, cx + hex[k][0] * u, cy + hex[k][1] * u, cx + hex[(k + 1) % 6][0] * u, cy + hex[(k + 1) % 6][1] * u, w, ink);
+        return;
+    }
+    PreviewHud h{};
+    if (!PreviewHudOf(detailFeature, h)) return;
+    // Measure it first in a scratch picture (the HUD's size depends on its settings), then draw it centred.
+    const int sw = box.right - box.left, sh = box.bottom - box.top - g.L(36);
+    const float scale = std::clamp(g.s, 0.6f, 1.6f);
+    RECT ink{0, 0, 0, 0};
+    {
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = sw * 2; bi.bmiHeader.biHeight = -sh * 2;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = mem ? CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+        if (bmp && bits)
+        {
+            HGDIOBJ old = SelectObject(mem, bmp);
+            uint32_t* px = (uint32_t*)bits;
+            const int W = sw * 2, H = sh * 2;
+            for (int k = 0; k < W * H; k++) px[k] = 0xFF00FF;
+            HDC keepDc = smoothDc; uint32_t* keepBits = smoothBits; const int keepW = smoothW, keepH = smoothH;
+            const size_t t1 = translucentRects.size(), t2 = glassShapes.size();
+            smoothDc = mem; smoothBits = px; smoothW = W; smoothH = H;
+            DrawPreviewHudAt(mem, h, 8, 8, scale);
+            smoothDc = keepDc; smoothBits = keepBits; smoothW = keepW; smoothH = keepH;
+            translucentRects.resize(t1); glassShapes.resize(t2);
+            int l = W, t = H, r = 0, b = 0;
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++)
+                    if ((px[(size_t)y * W + x] & 0xFFFFFF) != 0xFF00FF)
+                    { l = std::min(l, x); t = std::min(t, y); r = std::max(r, x + 1); b = std::max(b, y + 1); }
+            if (r > l) ink = RECT{l, t, r, b};
+            SelectObject(mem, old);
+        }
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+    }
+    const int iw = ink.right - ink.left, ih = ink.bottom - ink.top;
+    const int x = cx - iw / 2 - (ink.left - 8), y = box.top + g.L(36) + (sh - ih) / 2 - (ink.top - 8);
+    const int saved = SaveDC(hdc);
+    IntersectClipRect(hdc, box.left + 2, box.top + 2, box.right - 2, box.bottom - 2);
+    int width = 0, height = 0;
+    const uint32_t* const bits = DibPixels(hdc, width, height);
+    const RECT inside{std::max<LONG>(0, box.left + 2), std::max<LONG>(0, box.top + 2), std::min<LONG>(width, box.right - 2), std::min<LONG>(height, box.bottom - 2)};
+    if (bits && inside.right > inside.left && inside.bottom > inside.top)
+    {
+        GdiFlush();
+        previewGround.box = inside;
+        previewGround.pixels.clear();
+        for (int row = inside.top; row < inside.bottom; row++)
+            previewGround.pixels.insert(previewGround.pixels.end(), bits + (size_t)row * width + inside.left, bits + (size_t)row * width + inside.right);
+        previewGround.on = true;
+    }
+    const bool tracking = inkTracking;
+    if (previewGround.on) inkTracking = false;
+    DrawPreviewHudAt(hdc, h, x, y, scale);
+    inkTracking = tracking;
+    previewGround.on = false;
+    RestoreDC(hdc, saved);
+}
+
+// The module page / Settings page inside the menu window.
+void DrawDawnPage(HDC hdc)
+{
+    const GlassLayout g = GetGlassLayout();
+    const GlassColors c = GlassTheme();
+    DrawListFrame(hdc, g, c);
+    UpdateDawnColumns();
+    const float t = MenuPageT(160);
+    const float shift = menuPageDir > 0 ? (1 - t) * 32 : 0;
+    const float keepX = glassMainX, keepR = glassMainR;
+    glassMainX += shift; glassMainR += shift;
+    if (PageHasPreview())
+        DrawModulePreview(hdc, g, c, g.R(kModX + shift, kPageTop, kPreviewW, PreviewHeight()));
+    glassSidePanel = true;   // no old frame
+    DrawGlassRows(hdc);
+    glassSidePanel = false;
+    glassMainX = keepX; glassMainR = keepR;
+}
+
+void DrawGlassSidePanel(HDC hdc)
+{
+    const GlassLayout g = GetGlassLayout();
+    const GlassColors c = GlassTheme();
+    const ULONGLONG now = GetTickCount64();
+    const int page = selectedCategory == MenuCategory::Settings ? -1 : selectedCategory == MenuCategory::Presets ? -2 : (int)detailFeature;
+    if (page != sidePanelPage)
+    {
+        if (sidePanelPage == -99) sidePanelOpenedAt = now;   // from the list: slide in (another page: already open)
+        sidePanelPage = page;
+    }
+    float t = std::min(1.0f, (now - sidePanelOpenedAt) / 150.0f);
+    if (t < 1) homeAnimUntil = now + 40;   // repaint about every 16 ms until it stops
+    t = 1 - (1 - t) * (1 - t) * (1 - t);
+    const float shift = (1 - t) * kSidePanelW;
+
+    DarkenPixels(hdc, RECT{g.x, g.y, g.x + g.w, g.y + g.h}, 100 - (int)(55 * t));
+
+    const RECT box = SidePanelRect(g, shift);
+    const int radius = g.L(14), rim = std::max(1, g.L(1));
+    GlassBox(hdc, box, radius, c.border, c.borderA);
+    GlassBox(hdc, RECT{box.left + rim, box.top + rim, box.right - rim, box.bottom - rim}, radius - rim, c.panel,
+             (uint8_t)std::min(255, c.panelA + 40));
+    {   // the blue line along its top, like the list's
+        const int th = std::max(2, g.L(3));
+        DrawRoundBox(hdc, box.left + radius / 2, box.top, box.right - box.left - radius - 1, th - 1, th / 2, GlassAccent());
+    }
+
+    const float keepX = glassMainX, keepR = glassMainR;
+    glassMainX += shift;
+    glassMainR += shift;
+    glassSidePanel = true;
+    if (GlassHasBack())   // a module's settings: back to the list
+    {
+        const RECT r = GlassBackRect(g);
+        GlassRingBox(hdc, r, g.L(8), c.chip, c.chipA, c.line, 255, std::max(1, g.L(0.8f)), OverlayAlpha::AllRound);
+        DrawGlassIcon(hdc, GlassIcon::Back, (r.left + r.right) / 2.0f, (r.top + r.bottom) / 2.0f, (float)g.L(12), c.icon);
+    }
+    DrawGlassRows(hdc);
+    glassSidePanel = false;
+    glassMainX = keepX;
+    glassMainR = keepR;
+
+    RECT x = SidePanelCloseRect(g);
+    OffsetRect(&x, g.L(shift), 0);
+    DrawGlassIcon(hdc, GlassIcon::Close, (x.left + x.right) / 2.0f, (x.top + x.bottom) / 2.0f, (float)g.L(18), c.muted);
+}
+
+// One row of a settings page in `row`; `first` / `last` = it begins / ends its card.
+void DrawGlassRow(HDC hdc, const GlassLayout& g, const GlassColors& c, const GlassSetting& s, const RECT& row, bool first, bool last)
+{
+    const int labelSize = std::max(12, g.L(12.5f)), noteSize = std::max(12, g.L(10)), smallSize = std::max(12, g.L(11));
+    const int mid = (row.top + row.bottom) / 2;
+    if (s.kind == GlassRowKind::Header)
+    {
+        std::wstring caps = s.label;
+        for (wchar_t& ch : caps) ch = (wchar_t)towupper(ch);
+        // Close to the card it names, away from the one above (2026-12-03 review).
+        DrawCaps(hdc, row.left + g.L(4), row.bottom - g.L(8) - TextMiddle(hdc, std::max(8, g.L(12))) * 2, caps, MixRgb(c.muted, c.text, 18),
+                 std::max(8, g.L(12)), g.L(2));
+        return;
+    }
+    const bool lit = s.lit && s.lit();
+    {
+        using namespace OverlayAlpha;
+        const RECT box = row;
+        GlassBox(hdc, box, g.L(12), c.fill, c.fillA,
+                 Corners(first ? Round : Square, first ? Round : Square, last ? Round : Square, last ? Round : Square));
+        if (!first)
+        {
+            HBRUSH line = CreateSolidBrush(c.line);
+            const RECT hair{row.left + g.L(16), row.top, row.right - g.L(16), row.top + std::max(1, g.L(1))};
+            FillRect(hdc, &hair, line);
+            DeleteObject(line);
+        }
+        if (lit)   // in use (an active texture pack): an accent bar at its left edge
+            DrawRoundBox(hdc, row.left + g.L(6), row.top + g.L(14), std::max(2, g.L(3)) - 1, row.bottom - row.top - g.L(28) - 1, g.L(1),
+                         GlassAccent());
+    }
+    const COLORREF ink = s.dim ? c.muted : c.text;
+    const COLORREF soft = c.muted;
+    // 2026-11-30 user: too much text. A row's fixed explanation is not shown (the module's page has one line
+    // under its title); notes made at run time (status, errors, counts) still are.
+    const bool showNote = !s.note.empty() && (s.warn || s.kind == GlassRowKind::Info || !HudJapanese::Known(s.note));   // an Info row's note is its content
+    int textX = row.left + g.L(16);
+    if (s.kind == GlassRowKind::Custom && s.label.empty()) textX = row.left;
+    {
+        FontStyle bold(FW_SEMIBOLD);
+        if (!showNote)
+            DrawTextSimple(hdc, textX, mid - TextMiddle(hdc, labelSize), s.label, ink, labelSize);
+        else
+            DrawTextSimple(hdc, textX, mid - g.L(15), s.label, ink, labelSize);
+    }
+    if (showNote)
+    {
+        FontStyle semi(FW_SEMIBOLD);
+        DrawTextSimple(hdc, textX, mid + g.L(1), HudJapanese::Note(s.note, !Lang::English()), soft, noteSize);
+    }
+
+    switch (s.kind)
+    {
+    case GlassRowKind::Switch:
+        DrawGlassSwitch(hdc, GlassControlRect(g, row, s, 0), s.on && s.on(), c, false);
+        if (s.toggleExpand)
+        {
+            const RECT r = GlassControlRect(g, row, s, 1);
+            const bool open = s.expanded && s.expanded();
+            GlassBox(hdc, r, g.L(10), open ? GlassAccent() : c.panel, open ? kGlassAccentAlpha : c.panelA);
+            DrawChevron(hdc, (r.left + r.right) / 2, (r.top + r.bottom) / 2, open, open ? RGB(255,255,255) : c.text, std::max(3, g.L(5)));
+        }
+        break;
+    case GlassRowKind::Slider:
+    {
+        const RECT r = GlassControlRect(g, row, s, 0);
+        const float t = std::clamp(s.value ? s.value() : 0.0f, 0.0f, 1.0f);
+        const int th = std::max(4, g.L(6)), ty = mid - th / 2, knob = g.L(20);
+        const int kx = r.left + knob / 2 + (int)std::lround(t * (r.right - r.left - knob));
+        if (s.gradient)
+        {
+            // A colour track: thicker, filled with the colours it picks (2 px strips).
+            const int gh = std::max(8, g.L(12)), gy = mid - gh / 2, w = r.right - r.left;
+            KeepSolid(RECT{r.left, gy, r.right, gy + gh});
+            for (int x = 0; x < w; x += 2)
+            {
+                HBRUSH brush = CreateSolidBrush(s.gradient(x / (float)std::max(1, w - 1)));
+                const RECT strip{r.left + x, gy, std::min((int)r.right, (int)(r.left + x + 2)), gy + gh};
+                FillRect(hdc, &strip, brush);
+                DeleteObject(brush);
+            }
+        }
+        else
+        {
+            DrawRoundBox(hdc, r.left, ty, r.right - r.left - 1, th - 1, th / 2, c.track);
+            DrawRoundBox(hdc, r.left, ty, std::max(th, (int)(kx - r.left)) - 1, th - 1, th / 2, s.dim ? c.muted : GlassAccent());
+        }
+        if (s.gradient)
+            DrawRoundBox(hdc, kx - knob / 2 - 2, mid - knob / 2 - 2, knob + 3, knob + 3, knob / 2 + 2, RGB(60,64,78));
+        DrawRoundBox(hdc, kx - knob / 2, mid - knob / 2, knob - 1, knob - 1, knob / 2, RGB(255,255,255));
+        if (s.text)
+        {
+            const std::wstring text = s.text();
+            DrawTextSimple(hdc, r.left - g.L(16) - TextWidth(hdc, text, smallSize), mid - TextMiddle(hdc, smallSize), text, ink, smallSize);
+        }
+        break;
+    }
+    case GlassRowKind::Colors:
+    {
+        const int chosen = s.chosen ? s.chosen() : -1;
+        const int off = s.rainbow ? 1 : 0, count = (int)s.colors.size();
+        for (int slot = 0; slot < count + off; slot++)
+        {
+            const int k = slot == 0 && s.rainbow ? count : slot - off;   // palette index (count = your own colour)
+            const RECT r = GlassControlRect(g, row, s, slot);
+            const int w = r.right - r.left, ring = std::max(2, g.L(1.5f));
+            const bool round = k == count || (k == 0 && s.moving);
+            const int corner = round ? w / 2 : g.L(6);
+            if (k == chosen)   // an accent ring with a light gap
+            {
+                const int gapPx = std::max(1, g.L(1.5f)), o = ring + gapPx;
+                DrawRoundBox(hdc, r.left - o, r.top - o, w + 2 * o - 1, w + 2 * o - 1, corner + o, GlassAccent());
+                DrawRoundBox(hdc, r.left - gapPx, r.top - gapPx, w + 2 * gapPx - 1, w + 2 * gapPx - 1, corner + gapPx,
+                             glassDark ? RGB(30,36,50) : RGB(252,253,255));
+            }
+            if (k == count)
+            {
+                // Your own colour: a ring of twelve hues.
+                const float cx = (r.left + r.right) / 2.0f, cy = (r.top + r.bottom) / 2.0f, outer = w / 2.0f, inner = w * 0.22f;
+                for (int q = 0; q < 12; q++)
+                {
+                    float xs[8], ys[8];
+                    const float a0 = (q * 30 - 90 - 0.5f) * 3.14159265f / 180, a1 = ((q + 1) * 30 - 90 + 0.5f) * 3.14159265f / 180;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        const float a = a0 + (a1 - a0) * k / 3;
+                        xs[k] = cx + outer * std::cos(a); ys[k] = cy + outer * std::sin(a);
+                        xs[7 - k] = cx + inner * std::cos(a); ys[7 - k] = cy + inner * std::sin(a);
+                    }
+                    FillPolygonSmooth(hdc, xs, ys, 8, HsvToRgb(GlassHsv{q * 30, 78, 96}));
+                }
+                continue;
+            }
+            // A swatch can be a glass colour of this page (the panel's tint): nudge it so it stays solid.
+            const COLORREF col = round && k == 0 ? s.moving() : s.colors[k];
+            if (k != chosen)   // a hairline so dark (or light) swatches stay visible on the panel
+                DrawRoundBox(hdc, r.left - 1, r.top - 1, w + 1, w + 1, corner + 1, MixRgb(c.fill, c.text, 22));
+            DrawRoundBox(hdc, r.left, r.top, w - 1, w - 1, corner, RGB(GetRValue(col), GetGValue(col), GetBValue(col) ^ 1));
+            KeepSolid(RECT{r.left, r.top, r.left + w, r.top + w}, corner);
+        }
+        break;
+    }
+    case GlassRowKind::Choice:
+    {
+        // One segmented control: a track, the chosen part in the accent colour, hairlines between the others.
+        const int chosen = s.chosen ? s.chosen() : -1, n = (int)s.options.size();
+        if (n == 0) break;
+        const RECT first = GlassControlRect(g, row, s, 0), lastR = GlassControlRect(g, row, s, n - 1);
+        GlassBox(hdc, RECT{first.left, first.top, lastR.right, lastR.bottom}, g.L(5), c.chip, c.chipA);
+        const int pad = std::max(2, g.L(3));
+        for (int k = 0; k < n; k++)
+        {
+            const RECT r = GlassControlRect(g, row, s, k);
+            if (k == chosen)
+                GlassBox(hdc, RECT{r.left + pad, r.top + pad, r.right - pad, r.bottom - pad}, g.L(4), GlassAccent(), kGlassAccentAlpha);
+            else if (k > 0 && k - 1 != chosen)
+            {
+                HBRUSH line = CreateSolidBrush(c.line);
+                const RECT d{r.left, r.top + g.L(9), r.left + std::max(1, g.L(1)), r.bottom - g.L(9)};
+                FillRect(hdc, &d, line);
+                DeleteObject(line);
+            }
+            FontStyle semi(k == chosen ? FW_BOLD : FW_SEMIBOLD);
+            DrawTextCentered(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, s.options[k],
+                             k == chosen ? RGB(255,255,255) : c.text, std::max(12, g.L(11)));
+        }
+        break;
+    }
+    case GlassRowKind::Key: case GlassRowKind::Button:
+    {
+        const RECT r = GlassControlRect(g, row, s, 0);
+        std::wstring caption;
+        bool waiting = false;
+        if (s.kind == GlassRowKind::Key)
+        {
+            const int* key = KeyTargetOf(s.keyOf, s.keySlot);
+            waiting = waitingForShortcut && shortcutFeature == s.keyOf && shortcutSlot == s.keySlot;
+            caption = waiting ? L"Press a key..." : KeyName(key ? *key : 0);
+        }
+        else
+            caption = s.text ? s.text() : L"";
+        DrawGlassSmallButton(hdc, g, r, caption, waiting, c);
+        break;
+    }
+    case GlassRowKind::Text:
+    {
+        const RECT r = GlassControlRect(g, row, s, 0);
+        const bool typing = s.on && s.on();
+        const int ring = std::max(1, g.L(2));
+        if (typing)
+            GlassBox(hdc, r, g.L(10), GlassAccent(), kGlassAccentAlpha);
+        GlassBox(hdc, typing ? RECT{r.left + ring, r.top + ring, r.right - ring, r.bottom - ring} : r, g.L(10) - (typing ? ring : 0),
+                 c.panel, c.panelA);
+        const std::wstring text = s.text ? s.text() : L"";
+        const bool caret = typing && (GetTickCount64() / 500) % 2;
+        DrawTextSimple(hdc, r.left + g.L(12), (r.top + r.bottom) / 2 - TextMiddle(hdc, smallSize),
+                       text.empty() && !typing ? std::wstring(L"Click to type") : text + ImeTail(typing, caret),
+                       text.empty() && !typing ? c.muted : c.text, smallSize);
+        if (typing)   // the IME's candidate list opens under the caret
+            imeAnchor = {r.left + g.L(12) + TextWidth(hdc, text + imeComposing, smallSize), r.bottom + g.L(4)};
+        if (!s.options.empty())
+            DrawGlassSmallButton(hdc, g, GlassControlRect(g, row, s, 1), s.options[0], true, c);
+        break;
+    }
+    case GlassRowKind::Radio:
+    {
+        const RECT r = GlassControlRect(g, row, s, 0);
+        const int size = r.right - r.left, ring = std::max(2, g.L(2.5f));
+        const bool on = s.on && s.on();
+        DrawRoundBox(hdc, r.left, r.top, size - 1, size - 1, size / 2, on ? GlassAccent() : c.track);
+        if (on)
+        {
+            const int dot = size / 2 - 1;
+            DrawRoundBox(hdc, r.left + (size - dot) / 2, r.top + (size - dot) / 2, dot - 1, dot - 1, dot / 2, RGB(255,255,255));
+        }
+        else
+            DrawRoundBox(hdc, r.left + ring, r.top + ring, size - 2 * ring - 1, size - 2 * ring - 1, size / 2 - ring, c.text == RGB(34,38,52) ? RGB(250,251,253) : RGB(40,44,58));
+        break;
+    }
+    case GlassRowKind::Info:
+        if (s.text)
+        {
+            const std::wstring text = HudJapanese::Note(s.text(), !Lang::English());   // a status line
+            DrawTextSimple(hdc, row.right - g.L(20) - TextWidth(hdc, text, smallSize), mid - TextMiddle(hdc, smallSize), text,
+                           GlassTone(s.tone ? s.tone() : 0, c), smallSize);
+        }
+        break;
+    case GlassRowKind::Custom:
+        if (s.draw) s.draw(hdc, GlassRowCtx{g, row, c, lit});
+        break;
+    default:
+        break;
     }
 }
 
@@ -16658,8 +20247,9 @@ void DrawGlassRows(HDC hdc)
 {
     const GlassLayout g = GetGlassLayout();
     const GlassColors c = GlassTheme();
-    DrawGlassFrame(hdc, g, c, selectedCategory == MenuCategory::Settings ? GlassRail::Settings
-                              : selectedCategory == MenuCategory::Presets ? GlassRail::Presets : GlassRail::Mods);
+    if (!glassSidePanel)
+        DrawGlassFrame(hdc, g, c, selectedCategory == MenuCategory::Settings ? GlassRail::Settings
+                                  : selectedCategory == MenuCategory::Presets ? GlassRail::Presets : GlassRail::Mods);
 
     DrawGlassTitle(hdc, g, c, GlassPageTitle(), GlassPageCaption());
 
@@ -16672,6 +20262,7 @@ void DrawGlassRows(HDC hdc)
         detailFeature = DetailFeature::Lite;
         toFrameGen = true;
     }
+    if (toFrameGen) frameGenOpen = true;   // opened for its settings: show them
 
     // Another page than last time: start at its top.
     static int shownPage = -3;
@@ -16692,241 +20283,15 @@ void DrawGlassRows(HDC hdc)
             }
     ClampGlassRowScroll(rows);
     const std::vector<RECT> rects = GlassRowRects(g, rows);
-    const int labelSize = std::max(12, g.L(12.5f)), noteSize = std::max(12, g.L(10)), smallSize = std::max(12, g.L(11));
-    // Rows sit together in groups (one card, hairlines between rows) split by the headers; an indented run (a
-    // switch's own settings) is a group of its own.
+    // Rows sit together in groups (one card, hairlines between rows) split by the headers. A switch's own settings
+    // join its card (shown under it while its arrow is open; 2026-12-20, no longer indented).
     const auto visible = [&](int k) { return k >= 0 && k < (int)rows.size() && rects[k].right > rects[k].left; };
     const auto sameGroup = [&](int a, int b)
     {
-        return visible(a) && visible(b) && rows[a].kind != GlassRowKind::Header && rows[b].kind != GlassRowKind::Header &&
-               rows[a].indent == rows[b].indent;
+        return visible(a) && visible(b) && rows[a].kind != GlassRowKind::Header && rows[b].kind != GlassRowKind::Header;
     };
     for (int i = 0; i < (int)rows.size(); i++)
-    {
-        const RECT row = rects[i];
-        if (row.right <= row.left) continue;
-        const GlassSetting& s = rows[i];
-        const int mid = (row.top + row.bottom) / 2;
-        if (s.kind == GlassRowKind::Header)
-        {
-            std::wstring caps = s.label;
-            for (wchar_t& ch : caps) ch = (wchar_t)towupper(ch);
-            DrawCaps(hdc, row.left + g.L(4), row.bottom - g.L(12) - TextMiddle(hdc, std::max(8, g.L(12))) * 2, caps, c.muted,
-                     std::max(8, g.L(12)), g.L(2));
-            continue;
-        }
-        const bool lit = s.lit && s.lit();
-        {
-            using namespace OverlayAlpha;
-            const bool first = !sameGroup(i - 1, i), last = !sameGroup(i, i + 1);
-            const RECT box{row.left, row.top + (first ? 0 : 0), row.right, row.bottom - (last ? 0 : 0)};
-            GlassBox(hdc, box, g.L(12), c.fill, c.fillA,
-                     Corners(first ? Round : Square, first ? Round : Square, last ? Round : Square, last ? Round : Square));
-            if (!first)
-            {
-                HBRUSH line = CreateSolidBrush(c.line);
-                const RECT hair{row.left + g.L(16), row.top, row.right - g.L(16), row.top + std::max(1, g.L(1))};
-                FillRect(hdc, &hair, line);
-                DeleteObject(line);
-            }
-            if (lit)   // in use (an active texture pack): an accent bar at its left edge
-                DrawRoundBox(hdc, row.left + g.L(6), row.top + g.L(14), std::max(2, g.L(3)) - 1, row.bottom - row.top - g.L(28) - 1, g.L(1),
-                             GlassAccent());
-        }
-        const COLORREF ink = s.dim ? c.muted : c.text;
-        const COLORREF soft = c.muted;
-        int textX = row.left + g.L(16);
-        if (s.kind == GlassRowKind::Custom && s.label.empty()) textX = row.left;
-        {
-            FontStyle bold(FW_BOLD);
-            if (s.note.empty())
-                DrawTextSimple(hdc, textX, mid - TextMiddle(hdc, labelSize), s.label, ink, labelSize);
-            else
-                DrawTextSimple(hdc, textX, mid - g.L(15), s.label, ink, labelSize);
-        }
-        if (!s.note.empty())
-        {
-            FontStyle semi(FW_SEMIBOLD);
-            DrawTextSimple(hdc, textX, mid + g.L(1), s.note, soft, noteSize);
-        }
-
-        switch (s.kind)
-        {
-        case GlassRowKind::Switch:
-            DrawGlassSwitch(hdc, GlassControlRect(g, row, s, 0), s.on && s.on(), c, false);
-            if (s.toggleExpand)
-            {
-                const RECT r = GlassControlRect(g, row, s, 1);
-                const bool open = s.expanded && s.expanded();
-                GlassBox(hdc, r, g.L(10), open ? GlassAccent() : c.panel, open ? kGlassAccentAlpha : c.panelA);
-                DrawChevron(hdc, (r.left + r.right) / 2, (r.top + r.bottom) / 2, open, open ? RGB(255,255,255) : c.text, std::max(3, g.L(5)));
-            }
-            break;
-        case GlassRowKind::Slider:
-        {
-            const RECT r = GlassControlRect(g, row, s, 0);
-            const float t = std::clamp(s.value ? s.value() : 0.0f, 0.0f, 1.0f);
-            const int th = std::max(4, g.L(6)), ty = mid - th / 2, knob = g.L(20);
-            const int kx = r.left + knob / 2 + (int)std::lround(t * (r.right - r.left - knob));
-            if (s.gradient)
-            {
-                // A colour track: thicker, filled with the colours it picks (2 px strips).
-                const int gh = std::max(8, g.L(12)), gy = mid - gh / 2, w = r.right - r.left;
-                for (int x = 0; x < w; x += 2)
-                {
-                    HBRUSH brush = CreateSolidBrush(s.gradient(x / (float)std::max(1, w - 1)));
-                    const RECT strip{r.left + x, gy, std::min((int)r.right, (int)(r.left + x + 2)), gy + gh};
-                    FillRect(hdc, &strip, brush);
-                    DeleteObject(brush);
-                }
-            }
-            else
-            {
-                DrawRoundBox(hdc, r.left, ty, r.right - r.left - 1, th - 1, th / 2, c.track);
-                DrawRoundBox(hdc, r.left, ty, std::max(th, (int)(kx - r.left)) - 1, th - 1, th / 2, s.dim ? c.muted : GlassAccent());
-            }
-            if (s.gradient)
-                DrawRoundBox(hdc, kx - knob / 2 - 2, mid - knob / 2 - 2, knob + 3, knob + 3, knob / 2 + 2, RGB(60,64,78));
-            DrawRoundBox(hdc, kx - knob / 2, mid - knob / 2, knob - 1, knob - 1, knob / 2, RGB(255,255,255));
-            if (s.text)
-            {
-                const std::wstring text = s.text();
-                DrawTextSimple(hdc, r.left - g.L(16) - TextWidth(hdc, text, smallSize), mid - TextMiddle(hdc, smallSize), text, ink, smallSize);
-            }
-            break;
-        }
-        case GlassRowKind::Colors:
-        {
-            const int chosen = s.chosen ? s.chosen() : -1;
-            const int off = s.rainbow ? 1 : 0, count = (int)s.colors.size();
-            for (int slot = 0; slot < count + off; slot++)
-            {
-                const int k = slot == 0 && s.rainbow ? count : slot - off;   // palette index (count = your own colour)
-                const RECT r = GlassControlRect(g, row, s, slot);
-                const int w = r.right - r.left, ring = std::max(2, g.L(1.5f));
-                if (k == chosen)   // an accent ring with a light gap
-                {
-                    const int gapPx = std::max(1, g.L(1.5f)), o = ring + gapPx;
-                    DrawRoundBox(hdc, r.left - o, r.top - o, w + 2 * o - 1, w + 2 * o - 1, k == count ? w / 2 + o : g.L(6) + o, GlassAccent());
-                    DrawRoundBox(hdc, r.left - gapPx, r.top - gapPx, w + 2 * gapPx - 1, w + 2 * gapPx - 1, k == count ? w / 2 + gapPx : g.L(6) + gapPx,
-                                 glassDark ? RGB(30,36,50) : RGB(252,253,255));
-                }
-                if (k == count)
-                {
-                    // Your own colour: a ring of twelve hues.
-                    const float cx = (r.left + r.right) / 2.0f, cy = (r.top + r.bottom) / 2.0f, outer = w / 2.0f, inner = w * 0.22f;
-                    for (int q = 0; q < 12; q++)
-                    {
-                        float xs[8], ys[8];
-                        const float a0 = (q * 30 - 90 - 0.5f) * 3.14159265f / 180, a1 = ((q + 1) * 30 - 90 + 0.5f) * 3.14159265f / 180;
-                        for (int k = 0; k < 4; k++)
-                        {
-                            const float a = a0 + (a1 - a0) * k / 3;
-                            xs[k] = cx + outer * std::cos(a); ys[k] = cy + outer * std::sin(a);
-                            xs[7 - k] = cx + inner * std::cos(a); ys[7 - k] = cy + inner * std::sin(a);
-                        }
-                        FillPolygonSmooth(hdc, xs, ys, 8, HsvToRgb(GlassHsv{q * 30, 78, 96}));
-                    }
-                    continue;
-                }
-                // A swatch can be a glass colour of this page (the panel's tint): nudge it so it stays solid.
-                const COLORREF col = s.colors[k];
-                if (k != chosen)   // a hairline so dark (or light) swatches stay visible on the panel
-                    DrawRoundBox(hdc, r.left - 1, r.top - 1, w + 1, w + 1, g.L(6) + 1, MixRgb(c.fill, c.text, 22));
-                DrawRoundBox(hdc, r.left, r.top, w - 1, w - 1, g.L(6), RGB(GetRValue(col), GetGValue(col), GetBValue(col) ^ 1));
-            }
-            break;
-        }
-        case GlassRowKind::Choice:
-        {
-            // One segmented control: a track, the chosen part in the accent colour, hairlines between the others.
-            const int chosen = s.chosen ? s.chosen() : -1, n = (int)s.options.size();
-            if (n == 0) break;
-            const RECT first = GlassControlRect(g, row, s, 0), lastR = GlassControlRect(g, row, s, n - 1);
-            GlassBox(hdc, RECT{first.left, first.top, lastR.right, lastR.bottom}, g.L(5), c.chip, c.chipA);
-            const int pad = std::max(2, g.L(3));
-            for (int k = 0; k < n; k++)
-            {
-                const RECT r = GlassControlRect(g, row, s, k);
-                if (k == chosen)
-                    GlassBox(hdc, RECT{r.left + pad, r.top + pad, r.right - pad, r.bottom - pad}, g.L(4), GlassAccent(), kGlassAccentAlpha);
-                else if (k > 0 && k - 1 != chosen)
-                {
-                    HBRUSH line = CreateSolidBrush(c.line);
-                    const RECT d{r.left, r.top + g.L(9), r.left + std::max(1, g.L(1)), r.bottom - g.L(9)};
-                    FillRect(hdc, &d, line);
-                    DeleteObject(line);
-                }
-                FontStyle semi(k == chosen ? FW_BOLD : FW_SEMIBOLD);
-                DrawTextCentered(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, s.options[k],
-                                 k == chosen ? RGB(255,255,255) : c.text, std::max(12, g.L(11)));
-            }
-            break;
-        }
-        case GlassRowKind::Key: case GlassRowKind::Button:
-        {
-            const RECT r = GlassControlRect(g, row, s, 0);
-            std::wstring caption;
-            bool waiting = false;
-            if (s.kind == GlassRowKind::Key)
-            {
-                const int* key = KeyTargetOf(s.keyOf, s.keySlot);
-                waiting = waitingForShortcut && shortcutFeature == s.keyOf && shortcutSlot == s.keySlot;
-                caption = waiting ? L"Press a key..." : KeyName(key ? *key : 0);
-            }
-            else
-                caption = s.text ? s.text() : L"";
-            DrawGlassSmallButton(hdc, g, r, caption, waiting, c);
-            break;
-        }
-        case GlassRowKind::Text:
-        {
-            const RECT r = GlassControlRect(g, row, s, 0);
-            const bool typing = s.on && s.on();
-            const int ring = std::max(1, g.L(2));
-            if (typing)
-                GlassBox(hdc, r, g.L(10), GlassAccent(), kGlassAccentAlpha);
-            GlassBox(hdc, typing ? RECT{r.left + ring, r.top + ring, r.right - ring, r.bottom - ring} : r, g.L(10) - (typing ? ring : 0),
-                     c.panel, c.panelA);
-            const std::wstring text = s.text ? s.text() : L"";
-            const bool caret = typing && (GetTickCount64() / 500) % 2;
-            DrawTextSimple(hdc, r.left + g.L(12), (r.top + r.bottom) / 2 - TextMiddle(hdc, smallSize),
-                           text.empty() && !typing ? std::wstring(L"Click to type") : text + (caret ? L"|" : L""),
-                           text.empty() && !typing ? c.muted : c.text, smallSize);
-            if (!s.options.empty())
-                DrawGlassSmallButton(hdc, g, GlassControlRect(g, row, s, 1), s.options[0], true, c);
-            break;
-        }
-        case GlassRowKind::Radio:
-        {
-            const RECT r = GlassControlRect(g, row, s, 0);
-            const int size = r.right - r.left, ring = std::max(2, g.L(2.5f));
-            const bool on = s.on && s.on();
-            DrawRoundBox(hdc, r.left, r.top, size - 1, size - 1, size / 2, on ? GlassAccent() : c.track);
-            if (on)
-            {
-                const int dot = size / 2 - 1;
-                DrawRoundBox(hdc, r.left + (size - dot) / 2, r.top + (size - dot) / 2, dot - 1, dot - 1, dot / 2, RGB(255,255,255));
-            }
-            else
-                DrawRoundBox(hdc, r.left + ring, r.top + ring, size - 2 * ring - 1, size - 2 * ring - 1, size / 2 - ring, c.text == RGB(34,38,52) ? RGB(250,251,253) : RGB(40,44,58));
-            break;
-        }
-        case GlassRowKind::Info:
-            if (s.text)
-            {
-                const std::wstring text = s.text();
-                DrawTextSimple(hdc, row.right - g.L(20) - TextWidth(hdc, text, smallSize), mid - TextMiddle(hdc, smallSize), text,
-                               GlassTone(s.tone ? s.tone() : 0, c), smallSize);
-            }
-            break;
-        case GlassRowKind::Custom:
-            if (s.draw) s.draw(hdc, GlassRowCtx{g, row, c, lit});
-            break;
-        default:
-            break;
-        }
-    }
+        if (visible(i)) DrawGlassRow(hdc, g, c, rows[i], rects[i], !sameGroup(i - 1, i), !sameGroup(i, i + 1));
 
     // Scrollbar, when some rows are out of view.
     const int maxScroll = GlassRowMaxScroll(rows);
@@ -16934,7 +20299,7 @@ void DrawGlassRows(HDC hdc)
     {
         int shown = 0;
         for (const RECT& r : rects) shown += r.right > r.left;
-        DrawGlassScrollbar(hdc, g, c, kGlassRowTop, kGlassRowBottom - kGlassRowTop, glassRowScroll, maxScroll + shown, shown);
+        DrawGlassScrollbar(hdc, g, c, GlassRowTop(), kGlassRowBottom - GlassRowTop(), glassRowScroll, maxScroll + shown, shown);
     }
 }
 
@@ -16964,10 +20329,377 @@ void DragGlassSlider(int mx, bool done)
     }
 }
 
+// ---- Smooth scrolling (SmoothScroll.h; design 2026-12-22) ----
+// Everything a running scroll needs: the page's rows (tops and heights in pixels from the content's top), the
+// strip they are drawn into once each, and the finished picture around them.
+struct ScrollStrip
+{
+    int left = 0, width = 0, height = 0;                 // columns of the window; the content's height
+    std::vector<float> tops, bottoms;                    // per row: its scroll offset, and the view's bottom when it is first
+    std::vector<int> drawAt, drawH;                      // per row: where it sits in the strip
+    std::vector<char> ready;
+    std::vector<GlassSetting> rows;                      // Rows
+    std::vector<OverlayAlpha::Kept> kept;   // pictures in the rows (KeepSolid), in strip rows
+    std::vector<uint32_t> px, picture;
+    int viewW = 0, viewH = 0;
+    int page = 0;
+    bool valid = false;
+    int frames = 0;
+    double paintMs = 0, worstMs = 0, worstGap = 0, startMs = 0, last = 0;   // for hud-menu.log
+} scrollStrip;
+
+int MenuScrollPageId() { return (int)selectedCategory << 16 | (int)detailFeature; }
+int MenuScrollTarget() { return menuScroll.page == ScrollPage::List ? featureScrollRow : glassRowScroll; }
+
+void StopMenuScroll()
+{
+    menuScroll.page = ScrollPage::None;
+    menuScroll.spring = {};
+    scrollStrip = ScrollStrip{};
+}
+
+// A whole menu frame is being drawn while the list moves (a click, a toast, not drawn in the game): the module
+// list draws itself where it is; a settings page is shown where it is going.
+void MenuScrollFullFrame()
+{
+    const double now = ToastClockMs();
+    scrollStrip.valid = false;
+    menuScroll.spring.Step(MenuScrollTarget(), now - menuScroll.at);
+    menuScroll.at = now;
+    if (menuScroll.page == ScrollPage::Rows || !menuScroll.spring.moving) StopMenuScroll();
+}
+
+double MonitorFrameMs()
+{
+    MONITORINFOEXW monitor{};
+    monitor.cbSize = sizeof(monitor);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (GetMonitorInfoW(MonitorFromWindow(overlayWindow, MONITOR_DEFAULTTONEAREST), &monitor) &&
+        EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+        return 1000.0 / std::clamp((int)mode.dmDisplayFrequency, 60, 240);
+    return 1000.0 / 60;
+}
+
+bool UpdateListHover(int mx, int my);
+// The wheel moved the shown page by `by` rows. True = it scrolls there (no whole menu frame is needed).
+bool ScrollMenu(ScrollPage page, int by)
+{
+    if (by == 0) return true;
+    const int id = MenuScrollPageId();
+    if (MenuScrolling() && (menuScroll.page != page || scrollStrip.page != id)) StopMenuScroll();
+    int& row = page == ScrollPage::List ? featureScrollRow : glassRowScroll;
+    const int from = row;
+    row += by;
+    if (page == ScrollPage::List) ClampListScroll();
+    else ClampGlassRowScroll(GlassSettings());
+    if (row == from) return true;
+    if (!menuAnimation) { StopMenuScroll(); return false; }
+    if (!MenuScrolling())
+    {
+        menuScroll.page = page;
+        menuScroll.spring.Rest(from);
+        menuScroll.at = menuScroll.next = ToastClockMs();
+        menuScroll.period = MonitorFrameMs();
+        scrollStrip.page = id;
+        modsHover = -1;
+    }
+    menuScroll.spring.moving = true;
+    return true;
+}
+
+// Measures the page's rows and takes the finished picture around them.
+bool PrepareScrollStrip(const GlassLayout& g, int w, int h)
+{
+    ScrollStrip& t = scrollStrip;
+    t.kept.clear(); t.tops.clear(); t.bottoms.clear(); t.drawAt.clear(); t.drawH.clear(); t.rows.clear();
+    float right = kModR, x = kModX;
+    const auto at = [&](float y) { return (int)std::lround(y * g.s); };
+    if (menuScroll.page == ScrollPage::List)
+    {
+        const int rows = ListRowCount(), pinned = ListPinnedCount();
+        const int split = pinned > 0 && pinned < (int)GlassFeatures().size() ? (pinned + kListCols - 1) / kListCols : rows;
+        for (int k = 0; k < rows; k++)
+        {
+            t.tops.push_back((float)at(k * kTilePitch));
+            t.bottoms.push_back((ListViewBottom() - kModTop) * g.s);
+            t.drawAt.push_back(at(k * kTilePitch + (k >= split ? kPinGap : 0)));
+            t.drawH.push_back(g.L(kTileH));
+        }
+    }
+    else
+    {
+        t.rows = GlassSettings();
+        UpdateDawnColumns();
+        x = glassMainX; right = glassMainR;
+        const float room = kGlassRowBottom - GlassRowTop();
+        float y = 0;
+        for (size_t k = 0; k < t.rows.size(); k++)
+        {
+            float bottom = 0;
+            for (size_t n = k; n < t.rows.size() && bottom + GlassRowPitch(t.rows[n]) - kGlassRowGap <= room; n++) bottom += GlassRowPitch(t.rows[n]);
+            t.tops.push_back((float)at(y));
+            t.bottoms.push_back((float)(at(y + bottom) - at(y)));
+            t.drawAt.push_back(at(y));
+            y += GlassRowPitch(t.rows[k]);
+            t.drawH.push_back(at(y) - t.drawAt.back());
+        }
+    }
+    if (t.tops.empty()) return false;
+    const int edge = g.L(2);
+    t.left = std::max(0, g.x + g.L(x) - edge);
+    t.width = std::min(w, g.x + g.L(right) + edge) - t.left;
+    t.height = t.drawAt.back() + t.drawH.back();
+    if (t.width <= 0 || t.height <= 0 || t.height > 60000) return false;
+    const COLORREF p = GlassTheme().panel;
+    const uint32_t panel = 0xFF000000u | (uint32_t)GetRValue(p) << 16 | (uint32_t)GetGValue(p) << 8 | GetBValue(p);
+    t.px.assign((size_t)t.width * t.height, panel);
+    t.ready.assign(t.tops.size(), 0);
+    if (menuScroll.page == ScrollPage::List)
+        for (size_t k = 1; k < t.drawAt.size(); k++)   // the hairline under the pinned ones
+            if (t.drawAt[k] - t.drawAt[k - 1] > g.L(kTilePitch) + 1)
+            {
+                const COLORREF l = GlassTheme().line;
+                const uint32_t ink = 0xFF000000u | (uint32_t)GetRValue(l) << 16 | (uint32_t)GetGValue(l) << 8 | GetBValue(l);
+                const int line = t.drawAt[k] - g.L((kTileGap + kPinGap) / 2);
+                for (int y = line; y < line + std::max(1, g.L(1)); y++)
+                    std::fill_n(t.px.data() + (size_t)y * t.width + edge, std::max(0, t.width - 2 * edge), ink);
+            }
+    const uint32_t* now = MyClientHudFrame::Pixels(hudFrame.Data());   // only the HUD writes it
+    if (MenuVeiled())
+    {
+        if (menuSolid.size() != (size_t)w * h) return false;
+        now = menuSolid.data();
+    }
+    t.picture.assign(now, now + (size_t)w * h);
+    t.viewW = w; t.viewH = h;
+    t.valid = true;
+    // At rest the whole rows on screen are in that picture already: only the ones coming in are drawn. On a settings
+    // page the first and last shown have a cut card's round corners, so they are drawn again.
+    const int first = (int)menuScroll.spring.x;
+    if (first == menuScroll.spring.x && menuScroll.spring.v == 0 && GetTickCount64() >= switchAnimUntil)
+    {
+        const bool list = menuScroll.page == ScrollPage::List;
+        const int top = g.y + g.L(list ? kModTop : GlassRowTop()), count = (int)t.tops.size();
+        int end = first;
+        while (end < count && t.drawAt[end] + t.drawH[end] - (int)t.tops[first] <= (int)std::lround(t.bottoms[first])) end++;
+        for (int k = first + (list ? 0 : 1); k < end - (list ? 0 : 1); k++)
+        {
+            const int y0 = top + t.drawAt[k] - (int)t.tops[first];
+            if (y0 < 0 || y0 + t.drawH[k] > h) continue;
+            for (int y = 0; y < t.drawH[k]; y++)
+                std::copy_n(t.picture.data() + (size_t)(y0 + y) * w + t.left, t.width, t.px.data() + (size_t)(t.drawAt[k] + y) * t.width);
+            t.ready[k] = 1;
+            for (auto r : menuKept)
+                if (r.top >= y0 && r.bottom <= y0 + t.drawH[k] && r.left >= t.left)
+                {
+                    r.top += t.drawAt[k] - y0; r.bottom += t.drawAt[k] - y0;
+                    t.kept.push_back(r);
+                }
+        }
+    }
+    return true;
+}
+
+// Draws row k of the page into the strip, finished like the whole menu's picture (round corners, text edges).
+void DrawScrollStripRow(const GlassLayout& g, const GlassColors& c, int k)
+{
+    ScrollStrip& t = scrollStrip;
+    if (k < 0 || k >= (int)t.ready.size() || t.ready[k]) return;
+    t.ready[k] = 1;
+    static HDC dc = nullptr;
+    static HBITMAP bitmap = nullptr;
+    static uint32_t* bits = nullptr;
+    static int w = 0, h = 0;
+    const int height = t.drawH[k];
+    if (!dc) dc = CreateCompatibleDC(nullptr);
+    if (!bitmap || w != t.viewW || h < height)
+    {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = t.viewW;
+        info.bmiHeader.biHeight = -std::max(height, h);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* pixels = nullptr;
+        HBITMAP made = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        if (!made) return;
+        SelectObject(dc, made);
+        if (bitmap) DeleteObject(bitmap);
+        bitmap = made; bits = static_cast<uint32_t*>(pixels);
+        h = std::max(height, h); w = t.viewW;
+    }
+    // Drawn with the menu's own code, on this small picture instead of the window's.
+    const HDC keepDc = smoothDc;
+    uint32_t* const keepBits = smoothBits;
+    const int keepW = smoothW, keepH = smoothH;
+    std::vector<OverlayAlpha::Translucent> rects;
+    std::vector<OverlayAlpha::Glass> shapes;
+    std::vector<OverlayAlpha::Ink> inks;
+    std::vector<OverlayAlpha::Kept> kept;
+    rects.swap(translucentRects); shapes.swap(glassShapes); inks.swap(textInks); kept.swap(menuKept);
+    smoothDc = dc; smoothBits = bits; smoothW = w; smoothH = height;
+    scrollStripDrawing = true;
+    GlassBox(dc, RECT{0, 0, w, height}, 0, c.panel, 255);
+    GlassLayout at = g;   // the row at the top of the small picture
+    at.y = 0;
+    if (menuScroll.page == ScrollPage::List)
+    {
+        const std::vector<DetailFeature> list = GlassFeatures();
+        const int pinned = ListPinnedCount();
+        for (int pos = 0; pos < (int)list.size(); pos++)
+            if (ListRowOf(pos, pinned) == k)
+                DrawModTile(dc, at, c, ListTileRectAt(at, pos, 0), list[pos], false);
+    }
+    else
+    {
+        const auto card = [&](int n) { return n >= 0 && n < (int)t.rows.size() && t.rows[n].kind != GlassRowKind::Header; };
+        const RECT row = at.R(glassMainX, 0, glassMainR - glassMainX, GlassRowPitch(t.rows[k]) - kGlassRowGap);
+        const bool side = glassSidePanel;
+        glassSidePanel = true;
+        DrawGlassRow(dc, at, c, t.rows[k], RECT{row.left, 0, row.right, height}, !card(k - 1), !card(k + 1));
+        glassSidePanel = side;
+    }
+    GdiFlush();
+    OverlayAlpha::Convert(bits, w, height, translucentRects);
+    OverlayAlpha::SoftenInk(bits, w, height, translucentRects, textInks);
+    OverlayAlpha::SmoothGlass(bits, w, height, glassShapes);
+    scrollStripDrawing = false;
+    smoothDc = keepDc; smoothBits = keepBits; smoothW = keepW; smoothH = keepH;
+    rects.swap(translucentRects); shapes.swap(glassShapes); inks.swap(textInks); kept.swap(menuKept);
+    for (auto& r : kept) { r.top += t.drawAt[k]; r.bottom += t.drawAt[k]; t.kept.push_back(r); }
+    for (int y = 0; y < height && t.drawAt[k] + y < t.height; y++)
+        std::copy_n(bits + (size_t)y * w + t.left, t.width, t.px.data() + (size_t)(t.drawAt[k] + y) * t.width);
+}
+
+// The view of the scrolling page in window rows: where its first row starts and, now, where it is cut.
+void MenuScrollView(const GlassLayout& g, int& top, int& bottom)
+{
+    top = g.y + g.L(menuScroll.page == ScrollPage::List ? kModTop : GlassRowTop());
+    bottom = top + (int)std::lround(SmoothScroll::At(scrollStrip.bottoms, menuScroll.spring.x));
+}
+
+// A click at window row `my` while a settings page still moves: how far the row seen there is from where it will be.
+int MenuScrollClickShift(const GlassLayout& g, int my)
+{
+    if (menuScroll.page != ScrollPage::Rows || !scrollStrip.valid) return 0;
+    int top = 0, bottom = 0;
+    MenuScrollView(g, top, bottom);
+    if (my < top || my >= bottom) return 0;
+    return (int)std::lround(SmoothScroll::At(scrollStrip.tops, menuScroll.spring.x) - SmoothScroll::At(scrollStrip.tops, glassRowScroll));
+}
+
+// One frame of the scroll, straight into the picture the game shows. False = a whole menu frame is needed.
+bool DrawMenuScrollFrame(int w, int h)
+{
+    ScrollStrip& t = scrollStrip;
+    const double start = ToastClockMs();
+    const GlassColors c = GlassTheme();
+    const bool list = menuScroll.page == ScrollPage::List;
+    if (c.panelA != 255 || t.page != MenuScrollPageId() || !(list ? GlassModsShown() : GlassContentShown()) ||
+        MenuOpenMs() < MenuMotion::OpenDoneMs(kListRows, kListCols) || MenuPageT(160) < 1)
+        return false;
+    const GlassLayout g = GetGlassLayout();
+    const bool fresh = !t.valid || t.viewW != w || t.viewH != h;
+    if (fresh && !PrepareScrollStrip(g, w, h)) return false;
+
+    if (!fresh) menuScroll.spring.Step(MenuScrollTarget(), start - menuScroll.at);
+    const double x = menuScroll.spring.x, offset = SmoothScroll::At(t.tops, x);
+    int top = 0, bottom = 0;
+    MenuScrollView(g, top, bottom);
+    // Rows cut by the edges fade out over a band: the list's own bands, or on a settings page (whole rows at rest,
+    // nothing between them) bands that grow with the speed and are gone when it stands.
+    const double go = std::min(1.0, std::fabs(menuScroll.spring.v) / 4);
+    const double over = list ? g.L(kModTop - kTilesTop) : g.L(10) * go, under = list ? g.L(kListBottomFade) : g.L(12) * go;
+    const int bandTop = std::max(0, top - g.L(list ? kModTop - kTilesTop : 10));
+    const int bandBottom = std::min(h, g.y + g.L(list ? kListBottom + 4 : kGlassRowBottom + 12));
+    const double endFade = list ? bottom : bottom + under;
+    const auto keep = [&](int y)
+    {
+        const double m = y + 0.5;
+        if (m < top) return over > 0 ? (int)(256 * std::clamp((m - (top - over)) / over, 0.0, 1.0)) : 0;
+        if (m >= endFade) return 0;
+        return under > 0 ? (int)(256 * std::min(1.0, (endFade - m) / under)) : 256;
+    };
+    const double from = offset - over, to = offset + (endFade - top);
+    for (int k = 0; k < (int)t.ready.size(); k++)
+        if (t.drawAt[k] + t.drawH[k] >= from && t.drawAt[k] <= to + 1) DrawScrollStripRow(g, c, k);
+
+    const auto solid = [](COLORREF v) { return 0xFF000000u | (uint32_t)GetRValue(v) << 16 | (uint32_t)GetGValue(v) << 8 | GetBValue(v); };
+    const uint32_t panel = solid(c.panel);
+    SmoothScroll::Blit(t.picture.data(), w, t.left, bandTop, bandBottom, t.px.data(), t.width, t.height, offset + (bandTop - top), panel, keep);
+
+    // The scrollbar's thumb.
+    {
+        const int count = (int)t.tops.size();
+        const int last = list ? count - ListShownRows() : GlassRowMaxScroll(t.rows);
+        const RECT bar = list ? g.R(kGlassW - 12, kModTop, 3, kListBottom - kModTop)
+                              : g.R(glassMainR + 16, GlassRowTop(), 3, kGlassRowBottom - GlassRowTop());
+        const int full = bar.bottom - bar.top, wide = list ? std::max(2, g.L(3)) : (int)(bar.right - bar.left);
+        int shown = list ? ListShownRows() : 0;
+        if (!list)
+            for (float y = 0; glassRowScroll + shown < count; shown++)
+                if ((y += GlassRowPitch(t.rows[glassRowScroll + shown])) - kGlassRowGap > kGlassRowBottom - GlassRowTop()) break;
+        const int total = list ? count : last + shown;
+        const double thumb = std::max(g.L(24), full * shown / std::max(1, total)), y0 = bar.top + (full - thumb) * x / std::max(1, last);
+        const uint32_t ink = solid(list ? MixRgb(c.muted, c.panel, 40) : MixRgb(c.panel, c.text, 28));
+        for (int y = std::max(0, (int)bar.top); y < std::min(h, (int)bar.bottom); y++)
+        {
+            const double cover = std::clamp(std::min(y + 1.0, y0 + thumb) - std::max((double)y, y0), 0.0, 1.0);
+            std::fill_n(t.picture.data() + (size_t)y * w + bar.left - 1, wide + 2, panel);
+            std::fill_n(t.picture.data() + (size_t)y * w + bar.left, wide, SmoothScroll::Mix(panel, ink, (uint32_t)(cover * 256)));
+        }
+    }
+    const uint32_t* send = t.picture.data();
+    if (MenuVeiled())
+    {
+        static std::vector<uint32_t> veiled;
+        if (veiled.size() != t.picture.size()) veiled.resize(t.picture.size());
+        const size_t off = (size_t)bandTop * w, n = (size_t)std::max(0, bandBottom - bandTop) * w;
+        std::copy_n(t.picture.data() + off, n, veiled.data() + off);
+        const RECT& r = menuVeilRect;
+        std::vector<OverlayAlpha::Kept> kept;   // the page's own beside the moving rows, and the rows' where they are now
+        for (const auto& k : menuKept) if (k.right <= t.left || k.left >= t.left + t.width) kept.push_back(k);
+        const int moved = top - (int)std::lround(offset);
+        for (auto k : t.kept)
+        {
+            k.top = std::max(k.top + moved, top); k.bottom = std::min(k.bottom + moved, bottom);
+            if (k.bottom > k.top) kept.push_back(k);
+        }
+        OverlayAlpha::Veil(veiled.data(), w, h, r.left, bandTop, r.right, bandBottom, MenuSurfaces(), MenuBackdropDim(), kept);
+        send = veiled.data();
+    }
+    MyClientHudFrame::Write(hudFrame.Data(), send, (uint32_t)w, (uint32_t)h, (uint32_t)bandTop, (uint32_t)bandBottom, GetTickCount64());
+
+    const double end = ToastClockMs();
+    if (fresh) t.startMs = end - start;
+    else { t.paintMs += end - start; t.worstMs = std::max(t.worstMs, end - start); t.worstGap = std::max(t.worstGap, start - t.last); t.frames++; }
+    t.last = start;
+    menuScroll.at = fresh ? end : start;   // the time spent drawing the rows the first time is not part of the motion
+    if (!menuScroll.spring.moving)
+    {
+        // test333 diagnostics: how even the scroll was (hud-menu.log).
+        static int lines = 0;
+        if (t.frames > 0 && lines++ < 60)
+        {
+            char line[200];
+            std::snprintf(line, sizeof line, "Menu scroll (test333): %s, %d frames, %.1f ms each (worst %.1f), longest gap %.1f ms, monitor %.1f ms, first frame %.1f ms",
+                          list ? "modules" : "settings", t.frames, t.paintMs / t.frames, t.worstMs, t.worstGap, menuScroll.period, t.startMs);
+            MenuDiag(line);
+        }
+        StopMenuScroll();   // the menu's own frame (50 ms at most) draws the page at rest
+        POINT cursor{};
+        if (list && GetCursorPos(&cursor) && ScreenToClient(overlayWindow, &cursor)) UpdateListHover(cursor.x, cursor.y);
+    }
+    return true;
+}
+
 // Mouse on a row page (window coordinates). `right`: right button (resets a key).
 void HandleGlassRowsClick(HWND hwnd, int mx, int my, bool right)
 {
     const GlassLayout g = GetGlassLayout();
+    my += MenuScrollClickShift(g, my);   // the row seen there, even while the page still moves
     if (!right)
         partyAddingPlayer = false;   // a click anywhere ends typing; the GameTag box turns it back on
     if (!right && HandleGlassFrameClick(g, mx, my))
@@ -17125,21 +20857,10 @@ void UpdateGlassBlur(bool show)
         shown = false;
         return;
     }
-    // Behind the panel, or behind the home screen's card.
-    RECT box{};
-    int radius = 0;
-    if (selectedCategory == MenuCategory::Home)
-    {
-        const HomeLayout l = GetHomeLayout();
-        box = HomeCardRect(l);
-        radius = (int)std::lround(22 * l.s);
-    }
-    else
-    {
-        const GlassLayout g = GetGlassLayout();
-        box = RECT{g.x, g.y, g.x + g.w, g.y + g.h};
-        radius = g.L(kPanelRadius);
-    }
+    // Behind the panel (the home screen has no panel: its veil does the job).
+    const GlassLayout g = GetGlassLayout();
+    const RECT box{g.x, g.y, g.x + g.w, g.y + g.h};
+    const int radius = g.L(kPanelRadius);
     const int bw = box.right - box.left, bh = box.bottom - box.top;
     POINT o{0, 0};
     ClientToScreen(overlayWindow, &o);
@@ -17163,154 +20884,177 @@ COLORREF ChipGroupColor(ChipGroup group)
     }
 }
 
+// The art under the home screen (premultiplied, the DIB's size). Its still parts (HomeArt::Layers) are made ahead on
+// a worker while the menu is closed (homeLayers.Prepare in the main loop, HomeArtCache.h) and again only when the
+// window, the accent or the button under the mouse changes; each frame then only redraws the strip around the beam
+// (it grows for 0.6 s when the home screen opens, its streaks flow up and the motes rise; author's pick 2026-12-04).
+// homeUnderlay points at it while the home screen is drawn this frame.
+std::vector<uint32_t> homeArt;
+const uint32_t* homeUnderlay = nullptr;
+uint64_t homeArtVersion = 0;
+ULONGLONG homeAnimUntil = 0;   // the home screen is moving: the menu repaints about every 16 ms
+HomeArt::LayerCache homeLayers;
+HomeArt::AnimClock homeClock;   // OpenMenu restarts it: every G open grows the beam again
+
+const uint32_t* HomeArtFor(const HomeArt::Params& p)
+{
+    const ULONGLONG now = GetTickCount64();
+    bool all = false, first = false;
+    const float t = homeClock.Seconds(now, first);
+    const HomeArt::Layers& layers = homeLayers.Get(p, all);
+    HomeArt::Frame(homeArt, layers, p, t, all || first);
+    homeArtVersion++;
+    homeAnimUntil = now + 40;
+    return homeArt.data();
+}
+
+COLORREF HomeInk(uint32_t mock)   // a mock-up colour in the accent's hue
+{
+    const uint32_t v = HomeArt::TintRgb(mock, HomeArtParams().accent);
+    return RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+}
+
 void DrawHomeChips(HDC hdc)
 {
     const HomeLayout l = GetHomeLayout();
     const std::vector<HomeChip> chips = HomeChips(hdc);
-    const int textSize = std::max(12, (int)std::lround(10 * l.s));
-    FontStyle semi(FW_SEMIBOLD);
+    const int textSize = std::max(12, (int)std::lround(13.4f * l.s));
+    FontStyle medium(FW_MEDIUM);
     for (size_t i = 0; i < chips.size(); i++)
     {
         const HomeChip& c = chips[i];
         const RECT& r = c.rect;
         const bool hover = (int)i == homeChipHover;
-        GlassBox(hdc, r, (r.bottom - r.top) / 2, hover ? kHomeHoverFill : kHomeChipFill, hover ? kHomeHoverAlpha : kHomeChipAlpha);
+        const int mid = (r.top + r.bottom) / 2;
+        const COLORREF ink = hover ? RGB(255,255,255) : HomeInk(0xCFEFF5);
         if (c.more)
         {
-            DrawTextCentered(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, L"+" + std::to_wstring(c.more), RGB(230,236,248), textSize);
+            DrawTextSimple(hdc, r.left, mid - TextMiddle(hdc, textSize), L"+" + std::to_wstring(c.more), ink, textSize);
             continue;
         }
-        const int dot = std::max(4, (int)std::lround(5 * l.s)), mid = (r.top + r.bottom) / 2;
-        DrawRoundBox(hdc, r.left + (int)std::lround(10 * l.s), mid - dot / 2, dot - 1, dot - 1, dot / 2, kHomeAccent);
-        DrawTextSimple(hdc, r.left + (int)std::lround(20 * l.s), mid - TextMiddle(hdc, textSize), FeatureTitle(c.feature), RGB(230,236,248), textSize);
+        const int dot = std::max(4, (int)std::lround(5 * l.s));
+        DrawBox(hdc, r.left, mid - dot / 2, dot, dot, HomeInk(0xA8F7FF));
+        DrawTextSimple(hdc, r.left + (int)std::lround(13 * l.s), mid - TextMiddle(hdc, textSize), FeatureTitle(c.feature), ink, textSize);
     }
 }
 
-// The OriginX orbit round the home head: a tilted ellipse, its far half drawn before the head (faint) and its near
-// half after it, with the four-pointed star travelling along it once every 9 seconds.
-void DrawHomeOrbit(HDC hdc, const HomeLayout& l, float cx, float cy, bool front)
-{
-    const float rx = 92 * l.s, ry = 20 * l.s, tilt = -0.22f, pi = 3.14159265f, ct = std::cos(tilt), st = std::sin(tilt);
-    const auto at = [&](float t, float& x, float& y)
-    {
-        const float ex = rx * std::cos(t), ey = ry * std::sin(t);
-        x = cx + ex * ct - ey * st;
-        y = cy + ex * st + ey * ct;
-    };
-    std::vector<float> xs, ys;
-    for (int i = 0; i <= 40; i++)
-    {
-        float x, y;
-        at((front ? 0.0f : pi) + pi * i / 40, x, y);
-        xs.push_back(x);
-        ys.push_back(y);
-    }
-    HomeStroke(hdc, xs, ys, false, std::max(1.2f, (front ? 2.0f : 1.4f) * l.s), front ? kHomeAccent : RGB(42,72,130));
-    const float t = std::fmod(GetTickCount64() / 1000.0f * 2 * pi / 9.0f, 2 * pi);
-    if ((t < pi) == front)
-    {
-        float x, y;
-        at(t, x, y);
-        DrawBrandStar(hdc, x, y, (front ? 16.0f : 10.0f) * l.s, front ? RGB(226,244,255) : RGB(60,96,170));
-    }
-}
-
-// Good morning / afternoon / evening, by the PC's clock.
-std::wstring HomeGreeting()
-{
-    SYSTEMTIME t{};
-    GetLocalTime(&t);
-    return t.wHour >= 5 && t.wHour < 12 ? L"Good morning" : t.wHour >= 12 && t.wHour < 18 ? L"Good afternoon" : L"Good evening";
-}
+// The home screen (2026-12-03 design, docs/superpowers/specs/2026-12-03-home-beacon-design.md): over the game, a
+// dark veil, a beacon and its beam (HomeArt, put under this picture by OverlayAlpha::Underlay), four buttons
+// beside the beam, "OriginX · N modules on" at the top left, the switched-on modules at the bottom left and
+// "G or Esc to close" at the bottom right. All in the menu's accent colour.
+constexpr COLORREF kHomeBase = RGB(3,9,18);   // see-through under the text (the art shows there)
 
 void DrawHome(HDC hdc)
 {
     const HomeLayout l = GetHomeLayout();
-    RECT full{0, 0, (LONG)(l.cx * 2), (LONG)(l.cy * 2)};
-    {
-        HBRUSH dim = CreateSolidBrush(kHomeDim);
-        FillRect(hdc, &full, dim);
-        DeleteObject(dim);
-    }
-    const auto rgb = [](COLORREF c) { return (uint32_t)((GetRValue(c) << 16) | (GetGValue(c) << 8) | GetBValue(c)); };
-    translucentRects.push_back({full.left, full.top, full.right, full.bottom, rgb(kHomeDim), kHomeDimAlpha});
     const auto S = [&](float u) { return (int)std::lround(u * l.s); };
-
-    // The card: a soft shadow, a light rim, dark glass (the game behind it is blurred by the blur window).
-    const RECT card = HomeCardRect(l);
-    const int radius = S(22);
-    for (int k = 0; k < 10; k++)
     {
-        const float f = (k + 1) / 10.0f;
-        const int grow = S(1.6f * (10 - k)), drop = S(12);
-        GlassBox(hdc, RECT{card.left - grow, card.top - grow / 2 + drop, card.right + grow, card.bottom + grow + drop}, radius + grow,
-                 RGB(0,0,1 + k), (uint8_t)std::clamp(kHomeDimAlpha + (int)(70 * f * f), 1, 255));   // over the dim, so darker than it
+        int width = 0, height = 0;
+        DibPixels(hdc, width, height);
+        RECT full{0, 0, std::max(width, (int)std::lround(l.cx * 2)), std::max(height, (int)std::lround(l.cy * 2))};
+        HBRUSH base = CreateSolidBrush(kHomeBase);
+        FillRect(hdc, &full, base);
+        DeleteObject(base);
+        const uint32_t rgb = ((uint32_t)GetRValue(kHomeBase) << 16) | ((uint32_t)GetGValue(kHomeBase) << 8) | GetBValue(kHomeBase);
+        translucentRects.push_back({full.left, full.top, full.right, full.bottom, rgb, 0});
+        HomeArt::Params p = HomeArtParams();
+        for (int i = 0; i < 4; i++) if (homeHover == kHomeTileItems[i]) p.hover = i;
+        if (width == p.w && height == p.h) homeUnderlay = HomeArtFor(p);
     }
-    GlassBox(hdc, card, radius, kHomeRim, kHomeRimAlpha);
-    const int rim = std::max(1, S(1));
-    GlassBox(hdc, RECT{card.left + rim, card.top + rim, card.right - rim, card.bottom - rim}, radius - rim, kHomeCard, kHomeCardAlpha);
+    const bool was = inkTracking;
+    inkTracking = true;   // the base is see-through: so are the text's soft edges
 
-    // The head looks at the mouse; a ring of the accent colour behind it.
-    const float hx = (card.left + card.right) / 2.0f, hy = card.top + kHomeHeadY * l.s;
-    float yaw = 0, pitch = 0;
-    HeadAngles(l, hx, hy, yaw, pitch);
-    const float bob = 2.0f * l.s * std::sin(GetTickCount64() / 1000.0f * 1.6f);
-    DrawHomeOrbit(hdc, l, hx, hy + 22 * l.s, false);
-    DrawHead3D(hdc, hx, hy + bob, kHomeHead * l.s, yaw, pitch);
-    DrawHomeOrbit(hdc, l, hx, hy + 22 * l.s, true);
-
+    // Top left: the mark, the name and how many modules are on.
     {
-        FontStyle bold(FW_BOLD);
-        const int size = std::max(16, S(19));
-        DrawTextCentered(hdc, card.left, card.top + S(134), card.right - card.left, S(26), HomeGreeting(), RGB(242,246,252), size);
-    }
-    int on = 0;
-    for (int i = 0; i < kFeatureCount; i++) on += FeatureEnabled(kFeatureList[i]) && FeatureHasSwitch(kFeatureList[i]);
-    {
-        FontStyle semi(FW_SEMIBOLD);
-        DrawTextCentered(hdc, card.left, card.top + S(162), card.right - card.left, S(18),
-                         L"OriginX  \u00B7  " + std::to_wstring(on) + (on == 1 ? L" module on" : L" modules on"), RGB(154,164,186), std::max(12, S(11)));
-    }
-
-    // The four buttons.
-    static const wchar_t* const names[4] = { L"Modules", L"Closet", L"HUD layout", L"Settings" };
-    static const wchar_t* const captions[4] = { L"Switch and set up", L"Skins on this PC", L"Move the HUD", L"Keys and look" };
-    for (int i = 0; i < 4; i++)
-    {
-        const RECT r = HomeTileRect(l, i);
-        const bool hover = homeHover == kHomeTileItems[i];
-        if (hover)
-            GlassRingBox(hdc, r, S(14), kHomeHoverFill, kHomeHoverAlpha, kHomeAccent, 220, std::max(1, S(1)), OverlayAlpha::AllRound);
-        else
-            GlassBox(hdc, r, S(14), kHomeFill, kHomeFillAlpha);
-        const int mid = (r.top + r.bottom) / 2;
-        const RECT ic{r.left + S(14), mid - S(16), r.left + S(46), mid + S(16)};
-        GlassBox(hdc, ic, S(10), kHomeIconFill, kHomeIconAlpha);
-        const float ix = (ic.left + ic.right) / 2.0f, iy = (float)mid, u = (float)S(18);
-        const COLORREF iconInk = RGB(110,170,255);
-        switch (kHomeTileItems[i])
-        {
-        case HomeItem::Mods:     DrawGlassIcon(hdc, GlassIcon::Puzzle, ix, iy, u, iconInk); break;
-        case HomeItem::Settings: DrawHomeIcon(hdc, HomeItem::Settings, ix, iy, u * 1.1f, iconInk); break;
-        case HomeItem::Closet:   DrawHomeIcon(hdc, HomeItem::Closet, ix, iy - u * 0.1f, u, iconInk); break;
-        default:                 DrawHomeIcon(hdc, HomeItem::Hud, ix, iy, u, iconInk); break;
-        }
-        {
-            FontStyle bold(FW_BOLD);
-            DrawTextSimple(hdc, ic.right + S(12), mid - S(15), names[i], RGB(242,246,252), std::max(12, S(13)));
-        }
+        const int x = S(kHomeEdge), mid = S(80), logo = std::max(14, S(17.6f));
+        if (!DrawLogo(hdc, x, mid - logo / 2, logo))
+            DrawBrandStar(hdc, x + logo / 2.0f, (float)mid, (float)logo, HomeInk(0xA8F7FF));
+        const int size = std::max(12, S(15.4f));
+        int tx = x + logo + S(9.6f);
         {
             FontStyle semi(FW_SEMIBOLD);
-            DrawTextSimple(hdc, ic.right + S(12), mid + S(3), captions[i], RGB(146,156,178), std::max(12, S(10)));
+            DrawTextSimple(hdc, tx, mid - TextMiddle(hdc, size), L"OriginX", HomeInk(0xCFEFF5), size);
+            tx += TextWidth(hdc, L"OriginX", size) + S(9.6f);
+        }
+        int on = 0;
+        for (int i = 0; i < kFeatureCount; i++) on += FeatureEnabled(kFeatureList[i]) && FeatureHasSwitch(kFeatureList[i]);
+        FontStyle regular(FW_NORMAL);
+        DrawTextSimple(hdc, tx, mid - TextMiddle(hdc, size), L"·", RGB(111,152,160), size);
+        tx += TextWidth(hdc, L"·", size) + S(9.6f);
+        const int dot = std::max(4, S(5));
+        DrawBox(hdc, tx, mid - dot / 2, dot, dot, HomeInk(0xA8F7FF));
+        tx += dot + S(9.6f);
+        DrawTextSimple(hdc, tx, mid - TextMiddle(hdc, size), std::to_wstring(on) + (on == 1 ? L" module on" : L" modules on"), HomeInk(0x8FC9D2), size);
+    }
+
+    // The four buttons: the frames are in the art; here the icons and the titles (no captions since 2026-12-09).
+    {
+        static const wchar_t* const names[4] = { L"Modules", L"Closet", L"HUD layout", L"Settings" };
+        const HomeArt::Params p = HomeArtParams();
+        const int titleSize = std::max(14, S(25));
+        for (int i = 0; i < 4; i++)
+        {
+            const HomeArt::Box ic = HomeArt::IconBox(p, i);
+            const bool hover = homeHover == kHomeTileItems[i], right = i % 2;
+            const float ix = ic.x + ic.w / 2, iy = ic.y + ic.h / 2, u = 17.6f * l.s;
+            const COLORREF iconInk = hover ? RGB(255,255,255) : HomeInk(0x9FE6EE);
+            switch (kHomeTileItems[i])
+            {
+            case HomeItem::Mods:     DrawGlassIcon(hdc, GlassIcon::Puzzle, ix, iy, u, iconInk); break;
+            case HomeItem::Settings: DrawHomeIcon(hdc, HomeItem::Settings, ix, iy, u * 1.1f, iconInk); break;
+            case HomeItem::Closet:   DrawHomeIcon(hdc, HomeItem::Closet, ix, iy - u * 0.1f, u, iconInk); break;
+            default:                 DrawHomeIcon(hdc, HomeItem::Hud, ix, iy, u, iconInk); break;
+            }
+            {
+                FontStyle weight(hover ? FW_BOLD : FW_MEDIUM);
+                const int w = TextWidth(hdc, names[i], titleSize);
+                const int x = right ? (int)std::lround(ic.x + ic.w) + S(11.2f) : (int)std::lround(ic.x) - S(11.2f) - w;
+                DrawTextSimple(hdc, x, (int)std::lround(iy) - TextMiddle(hdc, titleSize), names[i], hover ? RGB(255,255,255) : RGB(236,243,247), titleSize);   // white (2026-12-09, author): blue frames, white names
+            }
         }
     }
 
     DrawHomeChips(hdc);
 
-    const int hint = std::max(12, S(11));
-    FontStyle semi(FW_SEMIBOLD);
-    DrawTextCentered(hdc, (int)(l.cx - 200 * l.s), (int)(l.cy * 2 - 40 * l.s), (int)(400 * l.s), hint + 6,
-                     L"G or Esc to close", RGB(200,208,224), hint);
+    // Bottom right: G or Esc to close, the keys as key caps.
+    {
+        const int size = std::max(12, S(13.4f)), keySize = std::max(11, S(11.5f));
+        const int mid = (int)std::lround(l.cy * 2) - S(kHomeChipsMid), capH = std::max(keySize + 8, S(20.8f));
+        const COLORREF capLine = MixRgb(kHomeBase, HomeInk(0xA8F7FF), 40), text = HomeInk(0xBFE3EA);
+        struct Part { const wchar_t* t; bool key; };
+        const Part parts[] = {{L"G", true}, {L"or", false}, {L"Esc", true}, {L"to close", false}};
+        int total = 0;
+        std::vector<int> widths;
+        for (const Part& part : parts)
+        {
+            FontStyle weight(part.key ? FW_BOLD : FW_NORMAL);
+            const int w = part.key ? std::max(capH + S(1), TextWidth(hdc, part.t, keySize) + S(12.8f)) : TextWidth(hdc, part.t, size);
+            widths.push_back(w);
+            total += w;
+        }
+        total += S(8) * 3;
+        int x = (int)std::lround(l.cx * 2) - S(kHomeEdge) - total;
+        for (size_t k = 0; k < 4; k++)
+        {
+            const Part& part = parts[k];
+            const int w = widths[k];
+            if (part.key)
+            {
+                const int top = mid - capH / 2, edge = std::max(1, S(0.8f)), bottom = std::max(2, S(2.4f));
+                DrawBox(hdc, x, top, w, capH, capLine);
+                DrawBox(hdc, x + edge, top + edge, w - 2 * edge, capH - edge - bottom, kHomeBase);
+                FontStyle bold(FW_BOLD);
+                DrawTextCentered(hdc, x, top, w, capH - bottom + edge, part.t, HomeInk(0xE8FAFF), keySize);
+            }
+            else
+            {
+                FontStyle regular(FW_NORMAL);
+                DrawTextSimple(hdc, x, mid - TextMiddle(hdc, size), part.t, text, size);
+            }
+            x += w + S(8);
+        }
+    }
+    inkTracking = was;
 }
 
 void OpenHomeItem(HomeItem item);   // defined with OpenMenu / OpenHudEditor below
@@ -17326,22 +21070,22 @@ int closetTab = 0; // Independent Closet sections: skins / capes.
 bool closetAskingCape = false;
 const std::vector<uint8_t>& ClosetCapePixels(uint32_t id)
 {
-    static std::vector<uint8_t> images[7];
-    static bool loaded[7] = {};
+    static std::vector<uint8_t> images[CapeLibrary::MaxId + 1];
+    static bool loaded[CapeLibrary::MaxId + 1] = {};
     static std::mutex loading;   // the Closet (UI thread) and CapeService (its own thread) both ask (review I4)
     std::lock_guard lock(loading);
-    if (id > 0 && id <= 6 && !loaded[id]) {
+    if (id > 0 && id <= CapeLibrary::MaxId && !loaded[id]) {
         loaded[id] = true;
         CapeLibrary::Load(id, images[id]);
     }
-    return images[id <= 6 ? id : 0];
+    return images[id <= CapeLibrary::MaxId ? id : 0];
 }
 
 // --- OriginX capes between OriginX users (docs/superpowers/specs/2026-11-12-capes-design.md) -----------------
 // A thread here talks to the Worker with the launcher's login key (account.json, kept in memory only): which capes
 // this account may wear (/launcher/status), which cape you wear (/capes/register) and the capes of the players in
 // your world (/capes/lookup). The game DLL lists the players and puts the capes on, in your game only (CapeChannel.h).
-// The cape pictures go to %LOCALAPPDATA%\MyClient\capes\<id>.rgba (512x256 RGBA) for the DLL.
+// The cape pictures go to %LOCALAPPDATA%\MyClient\capes\<id>.rgba (MyClientSkin::CapeWidth x CapeHeight RGBA) for the DLL.
 namespace CapeService {
 std::mutex mutex;
 std::vector<uint32_t> owned{2};   // capes this account may wear (Standard until the Worker says more)
@@ -17361,31 +21105,25 @@ void WritePictures()
     const auto folder = Folder() / L"capes";
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
-    for (uint32_t id = 1; id <= 6; ++id) {
+    for (uint32_t id = 1; id <= CapeLibrary::MaxId; ++id) {
         const auto& pixels = ClosetCapePixels(id);
         if (pixels.size() != MyClientSkin::CapeBytes) continue;
         const auto file = folder / (std::to_wstring(id) + L".rgba");
-        if (std::filesystem::file_size(file, ec) == pixels.size() && !ec) continue;
+        if (std::filesystem::file_size(file, ec) == pixels.size() && !ec) {
+            std::ifstream old(file, std::ios::binary);
+            if (old && std::equal(pixels.begin(), pixels.end(), std::istreambuf_iterator<char>(old),
+                                  std::istreambuf_iterator<char>{},
+                                  [](uint8_t pixel, char saved) { return pixel == static_cast<uint8_t>(saved); })) continue;
+        }
         const auto temp = folder / (std::to_wstring(id) + L".tmp");
-        { std::ofstream out(temp, std::ios::binary | std::ios::trunc); out.write(reinterpret_cast<const char*>(pixels.data()), pixels.size()); }
-        MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING);
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(pixels.data()), pixels.size());
+        out.close();
+        if (!out || !MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING))
+            std::filesystem::remove(temp, ec);
     }
-    // Cape HD (docs/superpowers/specs/2026-11-19-cape-hd-render-design.md): the original 2048x1024 PNGs, unchanged,
-    // for the DLL, which loads them as game textures (capes\hd\<id>.png).
-    const auto hd = folder / L"hd";
-    std::filesystem::create_directories(hd, ec);
-    for (uint32_t id = 1; id <= 6; ++id) {
-        HRSRC found = FindResourceW(nullptr, MAKEINTRESOURCEW(100 + id), MAKEINTRESOURCEW(10));   // RT_RCDATA
-        HGLOBAL loaded = found ? LoadResource(nullptr, found) : nullptr;
-        const void* bytes = loaded ? LockResource(loaded) : nullptr;
-        const DWORD size = found ? SizeofResource(nullptr, found) : 0;
-        if (!bytes || !size) continue;
-        const auto file = hd / (std::to_wstring(id) + L".png");
-        if (std::filesystem::file_size(file, ec) == size && !ec) continue;
-        const auto temp = hd / (std::to_wstring(id) + L".tmp");
-        { std::ofstream out(temp, std::ios::binary | std::ios::trunc); out.write(static_cast<const char*>(bytes), size); }
-        MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING);
-    }
+    // The HD board spike's capes\hd\<id>.png (r58-test72..75) is no longer used: remove it.
+    std::filesystem::remove_all(folder / L"hd", ec);
 }
 
 void Run()
@@ -17515,6 +21253,27 @@ void Start() { static bool started = false; if (started) return; started = true;
 // never had OriginX Marks on its stack (the name colour showed, the icon did not). The launcher's MemberGate only
 // starts the game for a logged-in member (spec §1), so a saved login is enough to want the pack from the start.
 // A status answer that says "not a member" (or a 401) still turns it off.
+bool FloatPackWanted() { return false; }   // Floating Panels hidden for now (author 2026-12-15); the pack is removed
+// The pack's options; the logo is the HUD's own picture (RCDATA 3, assets/logo-mark.png), read once.
+FloatPack::Options FloatOptions()
+{
+    static std::string logo;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        HMODULE module = GetModuleHandleW(nullptr);
+        if (HRSRC res = FindResourceW(module, MAKEINTRESOURCEW(3), MAKEINTRESOURCEW(10)))   // 10 = RT_RCDATA
+            if (HGLOBAL mem = LoadResource(module, res))
+                if (const void* data = LockResource(mem))
+                    logo.assign(static_cast<const char*>(data), SizeofResource(module, res));
+    }
+    FloatPack::Options o;
+    o.theme = FloatTheme::Clamp(floatPanelsTheme);
+    o.logo = floatPanelsLogo;
+    o.logoPng = logo;
+    return o;
+}
 bool MarksPackWanted() {
     static ULONGLONG checkedAt = 0;
     static bool haveToken = false;
@@ -17530,41 +21289,58 @@ int closetScroll = 0;                   // in rows
 std::wstring closetStatus;              // the line under the buttons (empty = the hint)
 std::wstring closetWearing;             // name of the last skin asked for
 ULONGLONG closetAskedAt = 0;            // when it was asked for (0 = no answer awaited)
+std::function<void()> closetNext;       // the pick clicked while the game was still changing into the last one
 MinecraftDataProvider::SkinRequestState closetShown = MinecraftDataProvider::SkinRequestState::None;
 
 // Panel units (GlassLayout, 1100 x 600): the grid of skins right of the "now wearing" card.
-constexpr int kClosetCols = 5, kClosetRows = 3;
-constexpr float kClosetTileW = 100, kClosetTileH = 128, kClosetGap = 12, kClosetGridX = kMainX + 248, kClosetGridY = 160;
+constexpr int kClosetCols = 5, kClosetRows = 3;   // 5 columns: the whole window (2026-12-16)
+// Tile height 120 (was 128, 2026-11-30): three rows and the skin card end at 544, inside the 560-high panel (they ran past
+// its bottom edge).
+// The Skins page uses the whole window like the module list (2026-12-16): no sidebar.
+constexpr float kClosetX = kModX, kClosetR = kGlassW - 24;
+constexpr float kClosetTileW = 100, kClosetTileH = 120, kClosetGap = 12, kClosetGridX = kClosetX + 248, kClosetGridY = 160;
 RECT ClosetTileRect(const GlassLayout& g, int slot)   // slot = visible position 0 .. cols*rows-1
 {
     return g.R(kClosetGridX + (slot % kClosetCols) * (kClosetTileW + kClosetGap),
                kClosetGridY + (slot / kClosetCols) * (kClosetTileH + kClosetGap), kClosetTileW, kClosetTileH);
 }
-RECT ClosetFolderRect(const GlassLayout& g) { return g.R(kMainR - 110, kChipY - 2, 110, 34); }
-RECT ClosetRefreshRect(const GlassLayout& g) { return g.R(kMainR - 110 - 8 - 84, kChipY - 2, 84, 34); }
+constexpr float kClosetButtonsR = kGlassW - 28;   // the title row's buttons end at the window's right edge
+RECT ClosetFolderRect(const GlassLayout& g) { return g.R(kClosetButtonsR - 110, kChipY, 110, 34); }
+RECT ClosetRefreshRect(const GlassLayout& g) { return g.R(kClosetButtonsR - 110 - 8 - 84, kChipY, 84, 34); }
 // Takes the Closet's skin off: the game's own skin again, and it is no longer put back on in every world.
-RECT ClosetOwnRect(const GlassLayout& g) { return g.R(kMainR - 110 - 8 - 84 - 8 - 96, kChipY - 2, 96, 34); }
-RECT ClosetTabRect(const GlassLayout& g, int tab) { return g.R(kMainX + tab * 94, 114, 86, 30); }
+RECT ClosetOwnRect(const GlassLayout& g) { return g.R(kClosetButtonsR - 110 - 8 - 84 - 8 - 96, kChipY, 96, 34); }
+RECT ClosetTabRect(const GlassLayout& g, int tab) { return g.R(kClosetX + tab * 94, 76, 86, 30); }
 // Left to right: None (0, your own cape), Standard (2), Founding (1), Supporter (3), Creator (4), Moderator (5),
-// Nebula (6). Drawing and hit testing use the same row constrained to the panel's content area.
-RECT ClosetCapeRect(const GlassLayout& g, int cape)
+// Nebula (6), then the role capes the account owns. Drawing and click handling share the same row.
+struct ClosetCapeRow {
+    bool partner = CapeService::Owns(7);
+    bool developer = CapeService::Owns(8);
+    bool Shows(uint32_t id) const { return id < 7 || (id == 7 ? partner : developer); }
+};
+RECT ClosetCapeRect(const GlassLayout& g, int cape, const ClosetCapeRow& row)
 {
-    const auto card = ClosetLayout::CapeCard(kMainX, kMainR, cape);
-    return g.R(card.x, 160, card.width, 250);
+    const int position = cape == 8 && !row.partner ? 7 : cape;
+    const auto card = ClosetLayout::CapeGrid(kClosetX, kClosetR, ClosetLayout::CapeGridTop, ClosetLayout::CapeSlot(position));
+    return g.R(card.x, card.y, card.width, card.height);
 }
 RECT ClosetVisibilityRect(const GlassLayout& g, int row) {
-    return g.R(kMainX + 40, 424 + row * 36, kMainR - kMainX - 80, 30);
+    return g.R(kClosetX + 40, ClosetLayout::VisibilityTop + row * 36, kClosetR - kClosetX - 80, 30);
 }
 void DrawClosetTabs(HDC hdc, const GlassLayout& g, const GlassColors& c)
 {
     for (int i = 0; i < 2; ++i) {
         const RECT r = ClosetTabRect(g, i);
-        GlassBox(hdc, r, g.L(5), closetTab == i ? GlassAccent() : c.chip, closetTab == i ? kGlassAccentAlpha : c.chipA);
+        // The chosen one like the other selections (deep blue, accent ring); solid accent is for actions (2026-12-03).
+        if (closetTab == i)
+            GlassRingBox(hdc, r, g.L(9), c.sel, c.selA, GlassAccent(), kGlassAccentAlpha, std::max(1, g.L(1)), OverlayAlpha::AllRound);
+        else
+            GlassBox(hdc, r, g.L(9), c.chip, c.chipA);
+        FontStyle weight(closetTab == i ? FW_BOLD : FW_SEMIBOLD);
         DrawTextCentered(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top,
-            i ? Lang::T(L"マント", L"Cape") : Lang::T(L"スキン", L"Skin"), closetTab == i ? RGB(255,255,255) : c.text, std::max(12, g.L(12)));
+            i ? L"Cape" : L"Skin", closetTab == i ? RGB(255,255,255) : c.icon, std::max(12, g.L(12)));
     }
     const std::wstring note = closetStatus.empty() ? (closetTab ? Lang::T(L"マントを選んで試着できます。", L"Choose a cape to try it on.") : Lang::T(L"スキンを選んで着替えられます。", L"Choose a skin to change into it.")) : closetStatus;
-    const RECT area = g.R(kMainX + 202, 114, kMainR - kMainX - 202, 30);
+    const RECT area = g.R(kClosetX + 202, 76, kClosetR - kClosetX - 202, 30);
     const int saved = SaveDC(hdc);
     if (saved) {
         IntersectClipRect(hdc, area.left, area.top, area.right, area.bottom);
@@ -17615,6 +21391,7 @@ void DrawSkinDoll(HDC hdc, const std::vector<uint32_t>& doll, int x, int y, int 
                 HBRUSH b = CreateSolidBrush(rgb);
                 RECT r{x + i * cell, y + j * cell, x + (i + run) * cell, y + (j + 1) * cell};
                 FillRect(hdc, &r, b);
+                KeepSolid(r);
                 DeleteObject(b);
             }
             i += run;
@@ -17628,8 +21405,8 @@ float closetYaw = kClosetYaw, closetPitch = kClosetPitch;
 bool closetSpinning = false;
 POINT closetSpinFrom{};
 float closetSpinYaw = 0, closetSpinPitch = 0;
-RECT ClosetCardRect(const GlassLayout& g) { return g.R(kMainX, kClosetGridY, 230, 3 * kClosetTileH + 2 * kClosetGap); }
-RECT ClosetModelRect(const GlassLayout& g) { return g.R(kMainX + 10, kClosetGridY + 14, 230 - 20, 3 * kClosetTileH + 2 * kClosetGap - 14 - 92); }
+RECT ClosetCardRect(const GlassLayout& g) { return g.R(kClosetX, kClosetGridY, 230, 3 * kClosetTileH + 2 * kClosetGap); }
+RECT ClosetModelRect(const GlassLayout& g) { return g.R(kClosetX + 10, kClosetGridY + 14, 230 - 20, 3 * kClosetTileH + 2 * kClosetGap - 14 - 92); }
 
 // The whole player (SkinModel's boxes, both layers) inside `area`, turned by yaw / pitch, lit like the home
 // head. Software ray casting with 2x2 samples per pixel; a ray only tests the boxes whose screen box it is in.
@@ -17780,6 +21557,10 @@ void DrawSkin3D(HDC hdc, const RECT& area, const std::vector<uint8_t>& skin, uin
             if (c == RGB(255,0,255) || c == colors.border || c == colors.panel || c == colors.fill || c == GlassAccent() || c == kHudClear)
                 c = RGB(GetRValue(c), GetGValue(c) ^ 1, GetBValue(c));
             px[(size_t)py * width + pxl] = ((uint32_t)GetRValue(c) << 16) | ((uint32_t)GetGValue(c) << 8) | GetBValue(c);
+            if (!menuKept.empty() && menuKept.back().top == (int)py && menuKept.back().bottom == (int)py + 1 && menuKept.back().right == (int)pxl)
+                menuKept.back().right++;
+            else
+                KeepSolid(RECT{(LONG)pxl, (LONG)py, (LONG)pxl + 1, (LONG)py + 1});
         }
 }
 
@@ -17820,7 +21601,7 @@ bool ClosetResetSpin(int mx, int my)
 }
 
 // Follows the game's answer to the last pick; true when the shown status changed (redraw).
-bool PollClosetAnswer()
+bool FollowClosetAnswer()
 {
     using State = MinecraftDataProvider::SkinRequestState;
     if (!closetAskedAt) return false;
@@ -17855,7 +21636,7 @@ bool PollClosetAnswer()
         text = closetWearing.empty() ? L"Your own skin comes back when you join a world."
                                      : L"\"" + closetWearing + L"\" will be worn when you join a world.";
         break;
-    default: closetAskedAt = 0; return false;
+    default: closetAskedAt = 0; closetNext = nullptr; return false;   // the game is gone
     }
     if (closetAskingCape) {
         if (state == State::Saved) text = Lang::T(L"マントの選択を保存しました。モデルの反映を待っています。", L"Saved the cape choice. Waiting for the model to update.");
@@ -17868,25 +21649,99 @@ bool PollClosetAnswer()
     closetStatus = text;
     return true;
 }
+// The game changes into one pick at a time (it makes the new look before it takes the old one off, test341). The last
+// one clicked meanwhile is asked for as soon as it has answered, also when the menu is closed by then.
+bool PollClosetAnswer()
+{
+    const bool changed = FollowClosetAnswer();
+    if (closetAskedAt || !closetNext) return changed;
+    std::exchange(closetNext, nullptr)();
+    return true;
+}
+bool WaitsForCloset(MinecraftDataProvider::SkinRequestState state, std::function<void()> pick)
+{
+    if (state != MinecraftDataProvider::SkinRequestState::Failed || !closetAskedAt) return false;
+    closetNext = std::move(pick);
+    return true;
+}
+
+// The outside of a cape (classic pixels x 1..10, y 1..16: the face seen from behind) at full detail, averaged
+// down to w x h. r58-test77 (author: the Closet's capes looked wrong): the card showed the inside (x 12..21), dark on
+// most capes, one sample per classic pixel. Kept per cape and size.
+void DrawClosetCapeFace(HDC hdc, uint32_t id, const std::vector<uint8_t>& pixels, int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0 || id > CapeLibrary::MaxId) return;
+    struct Cached { int w = 0, h = 0; std::vector<uint32_t> bgra; };
+    static Cached cache[CapeLibrary::MaxId + 1];
+    Cached& c = cache[id];
+    const GlassColors theme = GlassTheme();
+    if (c.w != w || c.h != h || c.bgra.empty()) {
+        const uint32_t f = MyClientSkin::CapeWidth / MyClientSkin::ClassicCapeWidth;
+        const uint32_t sx0 = 1 * f, sy0 = 1 * f, sw = 10 * f, sh = 16 * f;
+        c.w = w; c.h = h;
+        c.bgra.assign(static_cast<size_t>(w) * h, 0);
+        for (int ty = 0; ty < h; ++ty)
+            for (int tx = 0; tx < w; ++tx) {
+                const uint32_t ax = sx0 + tx * sw / w, bx = std::max(ax + 1, sx0 + (tx + 1) * sw / w);
+                const uint32_t ay = sy0 + ty * sh / h, by = std::max(ay + 1, sy0 + (ty + 1) * sh / h);
+                uint64_t r = 0, g = 0, b = 0, a = 0, n = 0;
+                for (uint32_t yy = ay; yy < by; ++yy)
+                    for (uint32_t xx = ax; xx < bx; ++xx) {
+                        const uint8_t* p = &pixels[(static_cast<size_t>(yy) * MyClientSkin::CapeWidth + xx) * 4];
+                        r += p[0] * p[3]; g += p[1] * p[3]; b += p[2] * p[3]; a += p[3]; ++n;
+                    }
+                uint32_t v = 0;   // 0 = leave the card as it is
+                if (a * 2 >= n * 255) {
+                    COLORREF rgb = RGB(static_cast<BYTE>(r / a), static_cast<BYTE>(g / a), static_cast<BYTE>(b / a));
+                    // The same colours DrawSkinDoll avoids (the overlay's key and the glass colours).
+                    if (rgb == RGB(255,0,255) || rgb == theme.border || rgb == theme.panel || rgb == theme.fill || rgb == GlassAccent())
+                        rgb = RGB(GetRValue(rgb), GetGValue(rgb) ^ 1, GetBValue(rgb));
+                    v = 0xff000000u | (uint32_t(GetRValue(rgb)) << 16) | (uint32_t(GetGValue(rgb)) << 8) | GetBValue(rgb);
+                }
+                c.bgra[static_cast<size_t>(ty) * w + tx] = v;
+            }
+    }
+    // Opaque runs only, so transparent parts keep the card behind them.
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    for (int ty = 0; ty < h; ++ty)
+        for (int tx = 0; tx < w;) {
+            if (!(c.bgra[static_cast<size_t>(ty) * w + tx] >> 24)) { ++tx; continue; }
+            int run = 1;
+            while (tx + run < w && (c.bgra[static_cast<size_t>(ty) * w + tx + run] >> 24)) ++run;
+            info.bmiHeader.biWidth = run;
+            info.bmiHeader.biHeight = -1;
+            SetDIBitsToDevice(hdc, x + tx, y + ty, run, 1, 0, 0, 0, 1, &c.bgra[static_cast<size_t>(ty) * w + tx], &info, DIB_RGB_COLORS);
+            KeepSolid(RECT{x + tx, y + ty, x + tx + run, y + ty + 1});
+            tx += run;
+        }
+}
+
+void DrawClosetChrome(HDC hdc, const GlassLayout& g, const GlassColors& c);
 
 void DrawClosetCapes(HDC hdc)
 {
     const GlassLayout g = GetGlassLayout();
     const GlassColors c = GlassTheme();
-    DrawGlassFrame(hdc, g, c, GlassRail::Closet);
-    DrawGlassTitle(hdc, g, c, L"Closet", L"");
+    DrawClosetChrome(hdc, g, c);
     DrawClosetTabs(hdc, g, c);
     const uint32_t selectedCape = MinecraftDataProvider::CapeChoice();
+    const ClosetCapeRow row;
     {
         // "None": no OriginX cape (your account's own cape, if it has one). A cape-shaped outline with a soft cross,
         // in the cards' own colours, where the others show their cape.
-        const RECT r = ClosetCapeRect(g, 0);
+        const RECT r = ClosetCapeRect(g, 0, row);
         const bool selected = selectedCape == 0;
         GlassRingBox(hdc, r, g.L(12), c.fill, c.fillA, selected ? GlassAccent() : c.line,
             selected ? kGlassAccentAlpha : 255, std::max(1, g.L(1)));
-        const int cell = std::max(1, g.L(7));
+        const int cell = std::max(1, std::min(g.L(5), static_cast<int>(r.right - r.left) / 10));
         const int w = cell * 10, h = cell * 16;
-        const int x = (r.left + r.right) / 2 - w / 2, y = r.top + g.L(28);
+        const int x = (r.left + r.right) / 2 - w / 2, y = r.top + g.L(10);
         const COLORREF ink = selected ? GlassAccent() : c.muted;
         HPEN outline = CreatePen(PS_DOT, 1, ink);
         HGDIOBJ oldPen = SelectObject(hdc, outline);
@@ -17901,29 +21756,22 @@ void DrawClosetCapes(HDC hdc)
         SelectObject(hdc, oldPen);
         DeleteObject(cross);
         DeleteObject(outline);
-        DrawTextCentered(hdc, r.left, r.top + g.L(180), r.right - r.left, g.L(28), Lang::T(L"なし", L"no"), c.text, std::max(14, g.L(18)));
-        DrawTextCentered(hdc, r.left, r.top + g.L(215), r.right - r.left, g.L(24), selected ? Lang::T(L"選択中", L"Selected") : Lang::T(L"マントを外す", L"Remove cape"),
+        DrawTextCentered(hdc, r.left, y + cell * 16 + g.L(6), r.right - r.left, g.L(14), Lang::T(L"なし", L"no"), c.text, std::max(10, g.L(14)));
+        DrawTextCentered(hdc, r.left, y + cell * 16 + g.L(20), r.right - r.left, g.L(14), selected ? Lang::T(L"選択中", L"Selected") : Lang::T(L"マントを外す", L"Remove cape"),
                          selected ? GlassAccent() : c.muted, std::max(12, g.L(12)));
     }
-    for (uint32_t id = 1; id <= 6; ++id) {
-        const RECT r = ClosetCapeRect(g, id);
+    for (uint32_t id = 1; id <= CapeLibrary::MaxId; ++id) {
+        if (!row.Shows(id)) continue;
+        const RECT r = ClosetCapeRect(g, id, row);
         const bool locked = !CapeService::Owns(id);
         const bool selected = id == selectedCape;
         GlassRingBox(hdc, r, g.L(12), c.fill, c.fillA, selected ? GlassAccent() : c.line,
             selected ? kGlassAccentAlpha : 255, std::max(1, g.L(1)));
         const auto& pixels = ClosetCapePixels(id);
-        const int cell = std::max(1, g.L(7));
-        const int x = (r.left + r.right) / 2 - cell * 5, y = r.top + g.L(28);
+        const int cell = std::max(1, std::min(g.L(5), static_cast<int>(r.right - r.left) / 10));
+        const int x = (r.left + r.right) / 2 - cell * 5, y = r.top + g.L(10);
         if (pixels.size() == MyClientSkin::CapeBytes) {
-            std::vector<uint32_t> doll(16 * 32);
-            for (int py = 0; py < 16; ++py)
-                for (int px = 0; px < 10; ++px) {
-                    // The cape is MyClientSkin::CapeWidth wide (HD since v3): the middle of each classic pixel.
-                    const uint32_t f = MyClientSkin::CapeWidth / MyClientSkin::ClassicCapeWidth;
-                    const auto* p = &pixels[(((py + 1) * f + f / 2) * MyClientSkin::CapeWidth + (px + 12) * f + f / 2) * 4];
-                    if (p[3] >= 128) doll[(py + 1) * 16 + px + 3] = 0xff000000u | (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
-                }
-            DrawSkinDoll(hdc, doll, x - cell * 3, y - cell, cell);
+            DrawClosetCapeFace(hdc, id, pixels, x, y, cell * 10, cell * 16);
             if (locked) {
                 // Not owned: the same tall cross as the None card, over the cape.
                 HPEN cross = CreatePen(PS_SOLID, std::max(2, cell / 3), c.muted);
@@ -17934,9 +21782,9 @@ void DrawClosetCapes(HDC hdc)
                 SelectObject(hdc, oldPen);
                 DeleteObject(cross);
             }
-        } else DrawTextCentered(hdc, r.left, y, r.right - r.left, g.L(160), Lang::T(L"画像を読み込めませんでした", L"Could not load the image"), c.muted, std::max(12, g.L(11)));
-        DrawTextCentered(hdc, r.left, r.top + g.L(180), r.right - r.left, g.L(28), CapeLibrary::Name(id), c.text, std::max(14, g.L(18)));
-        DrawTextCentered(hdc, r.left, r.top + g.L(215), r.right - r.left, g.L(24),
+        } else DrawTextCentered(hdc, r.left, y, r.right - r.left, cell * 16, Lang::T(L"画像を読み込めませんでした", L"Could not load the image"), c.muted, std::max(12, g.L(11)));
+        DrawTextCentered(hdc, r.left, y + cell * 16 + g.L(6), r.right - r.left, g.L(14), CapeLibrary::Name(id), c.text, std::max(10, g.L(14)));
+        DrawTextCentered(hdc, r.left, y + cell * 16 + g.L(20), r.right - r.left, g.L(14),
                          locked ? Lang::T(L"未所持", L"Not owned") : selected ? Lang::T(L"選択中", L"Selected") : Lang::T(L"クリックして着る", L"Click to wear"), selected && !locked ? GlassAccent() : c.muted, std::max(12, g.L(12)));
     }
     const wchar_t* labels[] = { Lang::T(L"自分のマントを見せない", L"Hide my cape"), Lang::T(L"自分のアイコンを見せない", L"Hide my icon"), Lang::T(L"他の人のアイコンを表示", L"Show others' icons") };
@@ -17947,7 +21795,14 @@ void DrawClosetCapes(HDC hdc)
         const RECT toggle{r.right - g.L(42), r.top + g.L(3), r.right, r.top + g.L(25)};
         DrawGlassSwitch(hdc, toggle, (visibility & (1u << row)) != 0, c, false);
     }
-    DrawTextSimple(hdc, g.x + g.L(kMainX + 40), g.y + g.L(548), Lang::T(L"OriginX のマントは、OriginX を使っている人どうしにだけ見えます。", L"OriginX capes are only visible between people using OriginX."), c.muted, std::max(12, g.L(12)));
+    DrawTextSimple(hdc, g.x + g.L(kClosetX + 40), g.y + g.L(548), Lang::T(L"OriginX のマントは、OriginX を使っている人どうしにだけ見えます。", L"OriginX capes are only visible between people using OriginX."), c.muted, std::max(12, g.L(12)));
+}
+
+// The Skins page's window: the module list's frame, "/ SKINS" after the mark, the bottom bar.
+void DrawClosetChrome(HDC hdc, const GlassLayout& g, const GlassColors& c)
+{
+    DrawListFrame(hdc, g, c);
+    DrawDawnTitle(hdc, g, c, Lang::T(L"スキン", L"Skins"));
 }
 
 void DrawCloset(HDC hdc)
@@ -17956,10 +21811,9 @@ void DrawCloset(HDC hdc)
     if (!closetScanned) ScanClosetSkins();
     const GlassLayout g = GetGlassLayout();
     const GlassColors c = GlassTheme();
-    DrawGlassFrame(hdc, g, c, GlassRail::Closet);
+    DrawClosetChrome(hdc, g, c);
 
-    // Top row: the title, Refresh and Open folder.
-    DrawGlassTitle(hdc, g, c, L"Closet", L"");
+    // Top row: Refresh and Open folder.
     DrawClosetTabs(hdc, g, c);
     const int buttonText = std::max(12, g.L(11));
     for (int k = 0; k < 3; k++)
@@ -18028,7 +21882,8 @@ void DrawCloset(HDC hdc)
     }
 
     // The skins: worn one in blue, like a switched-on module.
-    const int cell = std::max(2, (int)std::lround(3.2f * g.s)), nameSize = std::max(9, g.L(13));
+    // The doll is 32 whole-pixel cells high: as many pixels per cell as fit above the name at this size.
+    const int cell = std::max(2, (g.L(kClosetTileH) - g.L(23)) / 32), nameSize = std::max(9, g.L(13));
     for (int slot = 0; slot < kClosetCols * kClosetRows; slot++)
     {
         const int index = closetScroll * kClosetCols + slot;
@@ -18038,12 +21893,13 @@ void DrawCloset(HDC hdc)
         const bool worn = !skin.empty() && e.w == w && e.h == h && e.rgba == skin;
         GlassRingBox(hdc, r, g.L(12), c.fill, c.fillA, worn ? GlassAccent() : c.line, worn ? kGlassAccentAlpha : 255,
                      std::max(1, worn ? g.L(1.5f) : g.L(1)));
-        DrawSkinDoll(hdc, e.doll, (r.left + r.right) / 2 - 8 * cell, r.top + g.L(8), cell);
+        const int dollTop = r.top + std::max(g.L(4), static_cast<int>(r.bottom - g.L(19) - r.top - 32 * cell) / 2);   // centred above the name
+        DrawSkinDoll(hdc, e.doll, (r.left + r.right) / 2 - 8 * cell, dollTop, cell);
         const int tileW = r.right - r.left;
         std::wstring name = e.name;
         while (name.size() > 1 && TextWidth(hdc, name, nameSize) > tileW - g.L(10)) name.pop_back();
         if (name.size() < e.name.size() && name.size() > 1) { name.pop_back(); name += L"\u2026"; }
-        DrawTextCentered(hdc, r.left, r.bottom - g.L(22), tileW, g.L(16), name, worn ? GlassAccent() : c.text, nameSize);
+        DrawTextCentered(hdc, r.left, r.bottom - g.L(19), tileW, g.L(16), name, worn ? GlassAccent() : c.text, nameSize);
     }
 
     // Scrollbar, when some rows are out of view (like the Mods page's).
@@ -18055,9 +21911,11 @@ void DrawCloset(HDC hdc)
 void AskClosetSkin(const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, bool slim, const std::wstring& name)
 {
     closetAskingCape = false;
+    closetWearing = name;
+    const std::wstring asked = name.empty() ? L"Putting your own skin back..." : L"Putting on \"" + name + L"\"...";
     using State = MinecraftDataProvider::SkinRequestState;
     const State state = MinecraftDataProvider::RequestSkin(rgba, w, h, slim, WideToUtf8(name));
-    closetWearing = name;
+    if (WaitsForCloset(state, [=] { AskClosetSkin(rgba, w, h, slim, name); })) { closetStatus = asked; return; }
     closetAskedAt = 0;
     closetShown = State::None;
     switch (state)
@@ -18065,7 +21923,7 @@ void AskClosetSkin(const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, boo
     case State::Waiting:
         closetAskedAt = GetTickCount64();
         closetShown = State::Waiting;
-        closetStatus = name.empty() ? L"Putting your own skin back..." : L"Putting on \"" + name + L"\"...";
+        closetStatus = asked;
         break;
     case State::NoGame: closetStatus = L"Start Minecraft first."; break;
     case State::OldDll: closetStatus = L"Update the OriginX game DLL to switch skins."; break;
@@ -18073,11 +21931,28 @@ void AskClosetSkin(const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, boo
     }
 }
 
+// Asks the game for a cape (0 = none) and shows that it was asked.
+void AskClosetCape(uint32_t cape)
+{
+    const auto& pixels = ClosetCapePixels(cape);
+    if (cape && pixels.empty()) { closetStatus = Lang::T(L"マントの画像を読み込めませんでした。", L"Could not load the cape image."); return; }
+    closetAskingCape = true;
+    closetWearing = CapeLibrary::Name(cape);
+    const std::wstring asked = Lang::T(L"マントを変更しています…", L"Changing the cape…");
+    using State = MinecraftDataProvider::SkinRequestState;
+    const State answer = MinecraftDataProvider::RequestCape(cape, pixels);
+    if (WaitsForCloset(answer, [cape] { AskClosetCape(cape); })) { closetStatus = asked; return; }
+    closetShown = answer;
+    closetAskedAt = answer == State::Waiting ? GetTickCount64() : 0;
+    closetStatus = answer == State::Waiting ? asked : answer == State::OldDll ?
+        Lang::T(L"マント対応版のOriginXへ更新してください。", L"Update to an OriginX version that supports capes.") : answer == State::NoGame ? Lang::T(L"Minecraftを起動してください。", L"Start Minecraft.") : Lang::T(L"マントを変更できませんでした。", L"Could not change the cape.");
+}
+
 // Mouse on the Closet page (window coordinates).
 void HandleClosetClick(int mx, int my)
 {
     const GlassLayout g = GetGlassLayout();
-    if (HandleGlassFrameClick(g, mx, my)) return;
+    if (HandleListBarClick(g, mx, my)) return;   // no sidebar any more (2026-12-16)
     for (int tab = 0; tab < 2; ++tab)
         if (ContainsPoint(ClosetTabRect(g, tab), mx, my)) { closetTab = tab; closetStatus.clear(); return; }
     if (closetTab == 1) {
@@ -18089,7 +21964,10 @@ void HandleClosetClick(int mx, int my)
             return;
         }
         uint32_t cape = 99;   // nothing clicked
-        for (uint32_t id = 0; id <= 6; ++id) if (ContainsPoint(ClosetCapeRect(g, id), mx, my)) cape = id;
+        const ClosetCapeRow cards;
+        for (uint32_t id = 0; id <= CapeLibrary::MaxId; ++id)
+            if (cards.Shows(id) && ContainsPoint(ClosetCapeRect(g, id, cards), mx, my)) cape = id;
+        if (cape >= 7 && cape <= CapeLibrary::MaxId && !CapeService::Owns(cape)) return;
         if (cape >= 1 && cape <= 6 && !CapeService::Owns(cape)) {
             closetStatus = cape >= 5 ? Lang::T(L"このマントは、moderator の人だけのマントです。", L"This cape is for moderators only.") :
                 cape == 4 ? Lang::T(L"Creator のマントは、クリエイターの人だけのマントです。", L"The Creator cape is for creators only.") :
@@ -18097,18 +21975,7 @@ void HandleClosetClick(int mx, int my)
             ShellExecuteW(nullptr, L"open", L"https://originx.originx-client.workers.dev/support/", nullptr, nullptr, SW_SHOWNORMAL);
             return;
         }
-        if (cape <= 6) {
-            const auto& pixels = ClosetCapePixels(cape);
-            if (cape && pixels.empty()) { closetStatus = Lang::T(L"マントの画像を読み込めませんでした。", L"Could not load the cape image."); return; }
-            using State = MinecraftDataProvider::SkinRequestState;
-            const State answer = MinecraftDataProvider::RequestCape(cape, pixels);
-            closetAskingCape = true;
-            closetWearing = CapeLibrary::Name(cape);
-            closetShown = answer;
-            closetAskedAt = answer == State::Waiting ? GetTickCount64() : 0;
-            closetStatus = answer == State::Waiting ? Lang::T(L"マントを変更しています…", L"Changing the cape…") : answer == State::OldDll ?
-                Lang::T(L"マント対応版のOriginXへ更新してください。", L"Update to an OriginX version that supports capes.") : answer == State::NoGame ? Lang::T(L"Minecraftを起動してください。", L"Start Minecraft.") : Lang::T(L"マントを変更できませんでした。", L"Could not change the cape.");
-        }
+        if (cape <= CapeLibrary::MaxId) AskClosetCape(cape);
         return;
     }
     if (ContainsPoint(ClosetRefreshRect(g), mx, my)) { ScanClosetSkins(); closetStatus.clear(); return; }
@@ -18138,6 +22005,8 @@ void DrawMenu(HDC hdc)
 {
     // Text on a glass page is noted for OverlayAlpha::SoftenInk (every return below ends the scope).
     struct InkScope { explicit InkScope(bool on) { inkTracking = on; } ~InkScope() { inkTracking = false; } } inkScope(GlassPageShown());
+    menuVeilRect = RECT{};   // set again when the panel is drawn
+    menuKept.clear();
     if (hudEditMode)
     {
         menuDrawing = false;   // the real in-game HUD is shown and edited here
@@ -18157,6 +22026,7 @@ void DrawMenu(HDC hdc)
     if (GlassModsShown())
     {
         menuDrawing = false;   // the glass panel, in window coordinates
+        sidePanelPage = -99;   // no panel: the next one slides in again
         DrawGlassMods(hdc);
         return;
     }
@@ -18170,8 +22040,9 @@ void DrawMenu(HDC hdc)
 
     if (GlassContentShown())
     {
-        menuDrawing = false;   // Settings, Presets, a module's page: rows, in window coordinates
-        DrawGlassRows(hdc);
+        menuDrawing = false;   // Settings, Presets, a module's page: in the menu window (2026-12-17)
+        modsHover = -1;
+        DrawDawnPage(hdc);
         return;
     }
 
@@ -18337,6 +22208,9 @@ void ActivateOverlay()
     if (!overlayWindow)
         return;
 
+    overlayFocus = true;
+    CloakOverlay(false);
+
     LONG_PTR style =
         GetWindowLongPtrW(
             overlayWindow,
@@ -18397,12 +22271,128 @@ void ActivateOverlay()
 }
 
 
+// Another app is in front: the overlay leaves the top of everything and sits right above the game window, so the
+// app covers the HUD and the menu just as it covers the game, and both still show where the game shows (2026-11-22
+// author request; before, the overlay was hidden, and with it the in-game HUD, whose picture it paints).
+// Called every tick while lowered: windows put between the game and the overlay later are stepped over again.
+void KeepOverlayAboveGame()
+{
+    if (!overlayWindow || !minecraftWindow) return;
+    const auto topmost = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; };
+    const auto ours = [](HWND h) { return h == overlayWindow || (catcherWindow && h == catcherWindow) || (blurWindow && h == blurWindow); };
+    // Our shown windows, bottom to top: the catcher (the menu put away takes the click back, MenuPark.h), the blur
+    // behind the panel (kept, so going behind the app does not change the picture), the overlay.
+    HWND stack[3]{};
+    int n = 0;
+    if (catcherWindow && IsWindowVisible(catcherWindow)) stack[n++] = catcherWindow;
+    if (blurWindow && IsWindowVisible(blurWindow)) stack[n++] = blurWindow;
+    stack[n++] = overlayWindow;
+    // In place when exactly these, in this order, sit right above the game, under any other shown window.
+    HWND otherAbove = nullptr;   // nearest shown window above the game that is not ours
+    int seen = 0;
+    bool inOrder = true;
+    for (HWND h = GetWindow(minecraftWindow, GW_HWNDPREV); h && !otherAbove; h = GetWindow(h, GW_HWNDPREV))
+    {
+        if (!IsWindowVisible(h)) continue;
+        if (!ours(h)) otherAbove = h;
+        else if (seen < n && h == stack[seen]) ++seen;
+        else inOrder = false;
+    }
+    // A topmost game (some fullscreen modes) keeps ours in the topmost band, else they would go under the game.
+    const bool gameTopmost = topmost(minecraftWindow);
+    bool sameBand = true;
+    for (int i = 0; i < n; ++i) sameBand = sameBand && topmost(stack[i]) == gameTopmost;
+    if (inOrder && seen == n && sameBand) return;   // already in place
+    // The overlay right under the window above the game (when that one is in the other band, the game is the top
+    // of its band), then each of the others right under the one placed before it.
+    HWND after = (otherAbove && topmost(otherAbove) == gameTopmost) ? otherAbove : (gameTopmost ? HWND_TOPMOST : HWND_TOP);
+    for (int i = n - 1; i >= 0; --i)
+    {
+        if (topmost(stack[i]) != gameTopmost)
+            SetWindowPos(stack[i], gameTopmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        SetWindowPos(stack[i], after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        after = stack[i];
+    }
+}
+
+// Back in front: the catcher and the blur go back on top of everything, right under the overlay.
+void RaiseOverlayHelpers()
+{
+    for (HWND h : {catcherWindow, blurWindow})
+    {
+        if (!h || !IsWindowVisible(h)) continue;
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(h, overlayWindow, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+// The menu put away behind another app: it keeps its picture (no redraw, blur and catcher stay; 2026-12-09 author
+// report: the visible redraw flickered), lets go of the focus, and waits for a click on it or on the game area.
+void ParkMenu()
+{
+    menuParked = true;
+    if (!overlayWindow) return;
+    SetWindowLongPtrW(overlayWindow, GWL_EXSTYLE, GetWindowLongPtrW(overlayWindow, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
+    ReleaseCapture();
+}
+
+// A click on the put-away menu (or on the game area around it): the menu comes back in front with the focus and
+// the cursor; the click itself does nothing else (MenuPark::TakeWakeClick). The game comes back in front first
+// (2026-12-10 author report, test227: the menu came back but the other app stayed over the game, so closing the
+// menu showed that app), the same order as switching back to the game with the taskbar or Alt+Tab.
+// The first visible window of another process stacked above the game and overlapping it, or null.
+HWND WindowCoveringGame(HWND game)
+{
+    RECT gameRect{};
+    if (!GetWindowRect(game, &gameRect)) return nullptr;
+    const DWORD self = GetCurrentProcessId();
+    for (HWND w = GetWindow(game, GW_HWNDPREV); w; w = GetWindow(w, GW_HWNDPREV)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        RECT r{}, overlap{};
+        if (pid == self || !IsWindowVisible(w) || IsIconic(w) || !GetWindowRect(w, &r)) continue;
+        if (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) continue;   // only normal windows can be restacked
+        if (IntersectRect(&overlap, &r, &gameRect)) return w;
+    }
+    return nullptr;
+}
+void WakeParkedMenu()
+{
+    if (!overlayWindow) return;
+    menuParked = false;
+    overlayLowered = false;
+    UpdateOverlayClickThrough();
+    const HWND before = GetForegroundWindow();
+    if (minecraftWindow) {
+        ForceForeground(minecraftWindow);
+        // Windows may refuse SetForegroundWindow (foreground lock) without a word, which left the other app over
+        // the game (test228, author 2026-12-11). Restacking needs no foreground rights: put Minecraft above the
+        // other normal windows anyway.
+        SetWindowPos(minecraftWindow, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    ActivateOverlay();
+    RaiseOverlayHelpers();
+    InvalidateRect(overlayWindow, nullptr, FALSE);
+    char cls[64] = "-";
+    if (const HWND above = minecraftWindow ? WindowCoveringGame(minecraftWindow) : nullptr)
+        GetClassNameA(above, cls, sizeof cls);
+    const HWND after = GetForegroundWindow();
+    char line[256];
+    std::snprintf(line, sizeof line, "Menu wake: foreground before=%s after=%s; covering the game: %s",
+                  before == minecraftWindow ? "game" : before == overlayWindow ? "overlay" : before ? "other" : "none",
+                  after == minecraftWindow ? "game" : after == overlayWindow ? "overlay" : after ? "other" : "none", cls);
+    MenuDiag(line);
+}
+
+
 // backToGame = false: another app is in front; leave the focus and the cursor with it (giving the focus back
 // to Minecraft made the game take the mouse for its camera while that app covered it).
 void DeactivateOverlay(bool backToGame)
 {
     if (!overlayWindow)
         return;
+
+    overlayFocus = false;
 
     if (catcherWindow)
     {
@@ -18442,19 +22432,24 @@ void DeactivateOverlay(bool backToGame)
 }
 
 
+// What the menu showed when it was last closed: G opens it there again (2026-12-22 author request; its scroll,
+// tab and search are kept too). A fresh start of the client opens the module list.
+MenuPlace::Last<MenuCategory, DetailFeature> menuPlace{MenuCategory::Feature, DetailFeature::None};
+void NoteMenuPlace() { menuPlace.Note(menuOpen, hudEditMode, replaysOpen, selectedCategory, detailFeature); }
+
 void OpenMenu()
 {
+    StopMenuScroll();
     menuOpen = true;
+    menuOpenedAt = GetTickCount64();
     menuParked = false;
     hudEditMode = false;
 
-    selectedCategory =
-        MenuCategory::Home;
+    selectedCategory = menuPlace.category;   // no home screen (2026-12-16 design)
     homeHover = HomeItem::None;
     homeChipHover = -1;
 
-    detailFeature =
-        DetailFeature::None;
+    detailFeature = menuPlace.detail;
 
     selectedHud =
         HudElementId::None;
@@ -18465,13 +22460,49 @@ void OpenMenu()
     waitingForShortcut = false;
     partyAddingPlayer = false;
 
+    homeClock.Restart();   // the beam grows again, however soon after the last close
     MinecraftDataProvider::SetHudMenuOpen(true);   // before the focus moves (see TrackGameScreens in the DLL)
     ActivateOverlay();
 }
 
 
+// ---- Schematic's list of materials by its key ----
+// A module, a command line or a tool that was given the same key keeps it.
+bool MaterialsKeyTaken()
+{
+    const int vk = schematicMaterialsKey;
+    for (int i = 0; i < kFeatureCount; i++)
+        if (const int* other = GetShortcutPtr(kFeatureList[i]); other && *other == vk) return true;
+    for (const auto& line : commandHotkeys)
+        if (commandHotkeysEnabled && line.key == vk) return true;
+    return timerEnabled && (timerStartKey == vk || timerResetKey == vk);
+}
+namespace SchematicUi {
+bool HasMaterials() { return schematicEnabled && !shown.empty(); }
+void OpenMaterials()
+{
+    const auto before = menuPlace;   // G opens the menu where it was, not here
+    menuPlace.category = MenuCategory::Feature;
+    menuPlace.detail = DetailFeature::Schematic;
+    OpenMenu();
+    menuPlace = before;
+    materialsOpen = openedByKey = true;
+    materialScroll = 0;
+}
+// The menu closes: was it only opened for the list?
+bool LeaveMaterials()
+{
+    const bool only = std::exchange(openedByKey, false) && detailFeature == DetailFeature::Schematic && MaterialsShown();
+    if (only) materialsOpen = false;
+    return only;
+}
+}
+
+
 void OpenHudEditor()
 {
+    NoteMenuPlace();
+    StopMenuScroll();
     menuOpen = true;
     menuParked = false;
     hudEditMode = true;
@@ -18504,7 +22535,7 @@ void OpenHomeItem(HomeItem item)
     case HomeItem::Mods:
         selectedCategory = MenuCategory::Feature;
         featureFilter = 0;
-        featureScrollRow = 0;
+        featureScrollRow = 0; StopMenuScroll();
         detailFeature = DetailFeature::None;
         modsTab = pinnedFeatures.empty() ? ModsTab::Visual : ModsTab::Quick;
         break;
@@ -18516,8 +22547,78 @@ void OpenHomeItem(HomeItem item)
 }
 
 
+// A text box of the menu has the keyboard (typed keys and Japanese input go to it, G does not close the menu).
+bool TypingInMenu()
+{
+    return menuOpen &&
+           (searchActive || nickEditing || commandHotkeyEditing >= 0 || presetEditing || partyAddingPlayer || SchematicUi::Typing() ||
+            (replaysOpen && (replaySearching || !replayRenaming.empty())));
+}
+
+// The text of the box being typed in: the box WM_CHAR types into. Null when there is none.
+std::wstring* TypedText()
+{
+    if (WaypointTyping()) return &WaypointHud::editName;
+    if (!TypingInMenu()) return nullptr;
+    if (replaysOpen && !replayRenaming.empty()) return &replayRenameText;
+    if (replaysOpen && replaySearching) return &replaySearchText;
+    if (presetEditing) return &presetNameText;
+    if (SchematicUi::Typing()) return SchematicUi::box == SchematicUi::Box::Search ? &SchematicUi::search : &SchematicUi::typed;
+    if (commandHotkeyEditing >= 0) return commandHotkeyEditing < kCommandHotkeyCount ? &commandHotkeys[commandHotkeyEditing].text : nullptr;
+    if (nickEditing) return &nickText;
+    return searchActive ? &searchQuery : &partyInput;
+}
+
+// Ctrl+V, Ctrl+C and Ctrl+X in whichever box is being typed in (the author, 2026-12-23: only the command box took a paste).
+// The boxes have no selection, so copy and cut take the whole text. What is pasted or cut goes through the box as keys.
+bool ClipboardKey(HWND hwnd, wchar_t key)
+{
+    constexpr wchar_t kCopy = 0x03, kPaste = 0x16, kCut = 0x18;
+    if (key != kCopy && key != kPaste && key != kCut) return false;
+    std::wstring* const text = TypedText();
+    if (!text) return false;
+    if (key == kPaste)
+    {
+        std::string pasted;
+        if (ShareUi::ReadClipboard(pasted))
+            for (wchar_t c : MyClientIme::Typed(Utf8ToWide(pasted)).substr(0, 255)) SendMessageW(hwnd, WM_CHAR, c, 1);
+    }
+    else if (!text->empty() && ShareUi::CopyToClipboard(WideToUtf8(*text)) && key == kCut)
+        for (size_t left = text->size(); left > 0 && !text->empty(); left--) SendMessageW(hwnd, WM_CHAR, L'\b', 1);
+    return true;
+}
+
+// Throws away the text being converted: the box it was for stopped taking text.
+void ImeCancel(HWND hwnd)
+{
+    if (hwnd)
+        if (HIMC himc = ImmGetContext(hwnd))
+        {
+            ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(hwnd, himc);
+        }
+    imeComposing.clear();
+}
+
+// The IME's candidate list (and its own conversion window, which the HUD hides) at the caret of the box typed in.
+void ImePlace(HWND hwnd)
+{
+    if (imeAnchor.x < 0) return;
+    if (HIMC himc = ImmGetContext(hwnd))
+    {
+        COMPOSITIONFORM composition{CFS_POINT, imeAnchor, {}};
+        ImmSetCompositionWindow(himc, &composition);
+        CANDIDATEFORM candidates{0, CFS_CANDIDATEPOS, imeAnchor, {}};
+        ImmSetCandidateWindow(himc, &candidates);
+        ImmReleaseContext(hwnd, himc);
+    }
+}
+
 void CloseMenu(bool backToGame)
 {
+    if (!SchematicUi::LeaveMaterials()) NoteMenuPlace();
+    StopMenuScroll();
+    ImeCancel(overlayWindow);
     menuOpen = false;
     menuParked = false;
     UpdateGlassBlur(false);
@@ -18527,6 +22628,7 @@ void CloseMenu(bool backToGame)
     searchActive = false;
     presetEditing = false;
     StopCommandHotkeyEditing();
+    SchematicUi::StopTyping();
     if (nickEditing)
     {
         nickEditing = false;
@@ -18607,32 +22709,47 @@ void ForwardKeyFromReplayBar(int vk)
     replayBarSuspendUntil = GetTickCount64() + 400;
 }
 
-void CloseWorldMap(bool focus=true){if(!MinimapHud::open)return;MinimapHud::open=false;MinimapHud::dragging=false;ReleaseCapture();if(!menuOpen){DeactivateOverlay(focus);MinecraftDataProvider::SetHudMenuOpen(false);}InvalidateRect(overlayWindow,nullptr,FALSE);}
+void CloseWorldMap(bool focus=true){if(!MinimapHud::open)return;MinimapHud::open=false;MinimapHud::dragging=false;WaypointHud::editing=-1;WaypointHud::popup=false;ReleaseCapture();if(!menuOpen){DeactivateOverlay(focus);MinecraftDataProvider::SetHudMenuOpen(false);}InvalidateRect(overlayWindow,nullptr,FALSE);}
 // usable: the game is in front and free; blocked: something in the game takes over (a game screen, typing, an
 // export). Going to another app does not close the map: it stays open, and the game is not paused meanwhile
 // (the HUD menu flag stays set), until M or Esc (r57-test11 request).
 void PollWorldMap(bool usable,bool blocked){
  static bool previous=false;bool down=shortcuts.minimap>0 && IsKeyDown(shortcuts.minimap);
  if(MinimapHud::open && (!minimapEnabled || !MinimapHud::ready || blocked || menuOpen || hideAllUi))CloseWorldMap(usable);
- if(usable && !menuOpen && !waitingForShortcut && down && !previous && minimapEnabled && MinimapHud::ready){
+ if(usable && !menuOpen && !waitingForShortcut && !WaypointTyping() && down && !previous && minimapEnabled && MinimapHud::ready){
   if(MinimapHud::open)CloseWorldMap();else{MinimapHud::open=true;MinimapHud::worldView={MinimapHud::snapshot.x,MinimapHud::snapshot.z,2,0};replayBarMode=false;MinecraftDataProvider::SetHudMenuOpen(true);ActivateOverlay();}
  }
  previous=down;
  // Drag and wheel (r57 request: only the area around you could be seen). Read here, not from window messages,
  // which do not always reach the overlay while the game has the mouse (the replay bar had the same problem).
- static bool held=false; static POINT last{};
+ static bool held=false, ignoreDrag=false; static POINT last{};
  const int wheel=worldMapWheelDelta.exchange(0);
  if(!MinimapHud::open || !overlayWindow){held=false;return;}
  POINT p{};RECT area{};
  if(!GetCursorPos(&p) || !ScreenToClient(overlayWindow,&p) || !GetClientRect(overlayWindow,&area))return;
  const bool left=(GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0 && usable;
  bool changed=false;
- if(left && held && (p.x!=last.x || p.y!=last.y)){MinimapHud::worldView=MyClientMap::PanBy(MinimapHud::worldView,p.x-last.x,p.y-last.y);changed=true;}
+ {const RECT b=WorldMapChunksButton(area.right);
+  if(left && !held && PtInRect(&b,p)){worldMapChunks=!worldMapChunks;SaveConfig();held=true;last=p;InvalidateRect(overlayWindow,nullptr,FALSE);return;}}
+ {const RECT c=WorldMapCloseButton(area.right);
+  if(left && !held && PtInRect(&c,p)){MapDiag("World map: closed with the X button");held=true;CloseWorldMap();return;}}
+ {const RECT b=WorldMapBiomesButton(area.right);
+  if(left && !held && WaypointHud::Allowed() && PtInRect(&b,p)){worldMapBiomes=!worldMapBiomes;MapDiag("Biomes: view %s",worldMapBiomes?"on":"off");SaveConfig();held=true;last=p;InvalidateRect(overlayWindow,nullptr,FALSE);return;}}
+ {static bool rightHeld=false;const bool right=(GetAsyncKeyState(VK_RBUTTON)&0x8000)!=0 && usable;
+  if(right && !rightHeld){WaypointHud::WorldRightClick(area.right,area.bottom,p);ForceForeground(overlayWindow);SetFocus(overlayWindow);InvalidateRect(overlayWindow,nullptr,FALSE);}
+  rightHeld=right;}
+ // 2026-12-09 author report (no letters reached the name box): a click on the map lands on the catcher behind the
+ // see-through overlay; the overlay takes the keyboard back, as the menu does, so typed letters reach the editor.
+ if(left && !held && WaypointHud::WorldClick(area.right,area.bottom,p)){held=true;last=p;ignoreDrag=true;ForceForeground(overlayWindow);SetFocus(overlayWindow);InvalidateRect(overlayWindow,nullptr,FALSE);return;}
+ if(!left)ignoreDrag=false;
+ if(left && held && !ignoreDrag && (p.x!=last.x || p.y!=last.y)){MinimapHud::worldView=MyClientMap::PanBy(MinimapHud::worldView,p.x-last.x,p.y-last.y);changed=true;}
  held=left;last=p;
  if(wheel){
   MinimapHud::worldView=MyClientMap::ZoomAt(MinimapHud::worldView,p.x-area.right/2.0,p.y-area.bottom/2.0,std::pow(1.25,wheel/120.0),0.25,16);
   changed=true;
  }
+ static bool systemShown=false;const bool shownNow=SystemCursorVisible();
+ if(shownNow!=systemShown){systemShown=shownNow;changed=true;}
  if(changed || MinimapHud::cursor.x!=p.x || MinimapHud::cursor.y!=p.y){MinimapHud::cursor=p;InvalidateRect(overlayWindow,nullptr,FALSE);}
 }
 
@@ -18791,6 +22908,17 @@ LRESULT CALLBACK WindowProc(
     WPARAM wParam,
     LPARAM lParam)
 {
+    // The press that brings the put-away menu back, and its release, do nothing on the menu (MenuPark.h).
+    if (menuOpen && MenuPark::TakeWakeClick(msg, menuParked, parkedWakeRelease))
+    {
+        if (MenuPark::IsPress(msg)) WakeParkedMenu();
+        return 0;
+    }
+    // Clicks, drags and keys can change the menu: the next frame draws it whole (a bare mouse move does not).
+    const bool fullPaintBefore = fullPaintWanted;   // a scroll of a list puts it back (below)
+    if (RepaintPolicy::WantsFullFrame(msg, wParam))
+        fullPaintWanted = true;
+
     switch (msg)
     {
     case WM_ERASEBKGND:
@@ -18799,6 +22927,23 @@ LRESULT CALLBACK WindowProc(
 
     case WM_PAINT:
     {
+        const double paintStart = ToastClockMs();
+        ++overlayPaints;
+        // Diagnostics: each paint while a toast bar moves with the menu open, by kind and time (ToastPaintStats.h).
+        static ToastPaintStats::Stats toastPaintStats;
+        struct ToastPaintNote {
+            bool watching = menuOpen && !toasts.empty();
+            double start = ToastClockMs();
+            ToastPaintStats::Kind kind = fullPaintWanted ? ToastPaintStats::Kind::FullAsked
+                                         : toastOnlyPaint ? ToastPaintStats::Kind::FullRefused : ToastPaintStats::Kind::FullOther;
+            std::string refusal;
+            ~ToastPaintNote()
+            {
+                const std::string line = toastPaintStats.Note(watching, kind, start, ToastClockMs(), refusal);
+                if (!line.empty()) ToastDiag(line);
+            }
+        } toastPaintNote;
+
         PAINTSTRUCT ps;
 
         HDC dc =
@@ -18860,6 +23005,81 @@ LRESULT CALLBACK WindowProc(
                 oldBitmap = (HBITMAP)SelectObject(back, dib);
         }
 
+        // Scrolling the module list or a settings page: only its rows move (SmoothScroll.h).
+        static bool afterScroll = false;
+        if (MenuScrolling())
+        {
+            const MyClientHudFrame::Header* frame = hudFrame.Data();
+            if (!fullPaintWanted && toasts.empty() && inGameDrawing && overlayMenuInput && shownValid && w == bufferW && h == bufferH &&
+                frame && (int)frame->width == w && (int)frame->height == h && HealthWarningAlpha() == 0 && MenuBackdropFade() == 255 &&
+                !WorldMapOpen() && !ReplayPlayer::Active() && InGameDrawingUsable(w, h) && DrawMenuScrollFrame(w, h))
+            {
+                afterScroll = true;   // the picture in the game is no longer `shown`: the next whole frame sends it all
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            MenuScrollFullFrame();
+        }
+
+        // Toast-only frame (menu open, only a toast bar moving). 2026-12-09 author report: the bar stuttered with the
+        // menu open, as each of its steps drew and finished the whole menu again (about 70 ms at 1080p measured here).
+        // The last full frame keeps its picture before the toasts (`noToastRaw`) and what it noted for the finishing
+        // steps; here only the toasts' rows are put back, drawn and finished, and only those rows go to the game.
+        static std::vector<uint32_t> noToastRaw;
+        static std::vector<OverlayAlpha::Translucent> keptTranslucent;
+        static std::vector<OverlayAlpha::Ink> keptInks;
+        static std::vector<OverlayAlpha::Glass> keptGlass;
+        static bool keptValid = false, keptHomeArt = false;
+        const bool toastOnly = toastOnlyPaint && !fullPaintWanted;
+        toastOnlyPaint = false;
+        fullPaintWanted = false;
+        if (toastOnly && keptValid && !afterScroll && back && dib && bits && menuOpen && inGameDrawing && overlayMenuInput && shownValid &&
+            noToastRaw.size() == (size_t)bufferW * bufferH && shown.size() == noToastRaw.size() && w == bufferW && h == bufferH &&
+            !(keptHomeArt && homeArt.size() != noToastRaw.size()) && HealthWarningAlpha() == 0 && MenuBackdropFade() == 255 && hudFrame.Data())
+        {
+            toastPaintNote.kind = ToastPaintStats::Kind::ToastOnly;
+            int top = 0, bottom = 0;
+            ToastBand(bufferH, top, bottom);
+            const int rows = bottom - top;
+            const size_t off = (size_t)top * bufferW, n = (size_t)rows * bufferW;
+            if (rows > 0)
+            {
+                std::memcpy(bits + off, noToastRaw.data() + off, n * sizeof(uint32_t));
+                smoothDc = back; smoothBits = bits; smoothW = bufferW; smoothH = bufferH;
+                DrawToasts(back, w, h);
+                GdiFlush();
+                std::memcpy(shown.data() + off, bits + off, n * sizeof(uint32_t));
+                // The window keeps the colour-keyed picture (at alpha 1/255, for the mouse), as a full frame does.
+                BitBlt(dc, 0, top, w, rows, back, 0, top, SRCCOPY);
+                std::vector<OverlayAlpha::Translucent> t = keptTranslucent;
+                std::vector<OverlayAlpha::Ink> inks = keptInks;
+                std::vector<OverlayAlpha::Glass> glass = keptGlass;
+                for (auto& x : t) { x.top -= top; x.bottom -= top; }
+                for (auto& x : inks) { x.top -= top; x.bottom -= top; }
+                for (auto& x : glass) { x.top -= top; x.bottom -= top; }
+                OverlayAlpha::Convert(bits + off, bufferW, rows, t);
+                OverlayAlpha::SoftenInk(bits + off, bufferW, rows, t, inks);
+                OverlayAlpha::SmoothGlass(bits + off, bufferW, rows, glass);
+                if (keptHomeArt) OverlayAlpha::Underlay(bits + off, bufferW, rows, homeArt.data() + off);
+                FinishMenuRows(bits, bufferW, bufferH, top, bottom, MenuBackdropDim(), 255);
+                MyClientHudFrame::Write(hudFrame.Data(), bits, (uint32_t)w, (uint32_t)h, (uint32_t)top, (uint32_t)bottom, GetTickCount64());
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        if (toastOnly)
+        {
+            // why the toast-only frame could not be drawn (diagnostics above)
+            const bool sizes = noToastRaw.size() == (size_t)bufferW * bufferH && shown.size() == noToastRaw.size() && w == bufferW &&
+                               h == bufferH && !(keptHomeArt && homeArt.size() != noToastRaw.size());
+            char why[192];
+            std::snprintf(why, sizeof why, "kept=%d buffer=%d menu=%d inGame=%d menuInput=%d shown=%d sizes=%d health=%d frame=%d",
+                          keptValid ? 1 : 0, back && dib && bits ? 1 : 0, menuOpen ? 1 : 0, inGameDrawing ? 1 : 0, overlayMenuInput ? 1 : 0,
+                          shownValid ? 1 : 0, sizes ? 1 : 0, HealthWarningAlpha() == 0 ? 1 : 0, hudFrame.Data() ? 1 : 0);
+            toastPaintNote.refusal = why;
+        }
+        keptValid = false;
+
         if (back && dib && bits)
         {
             HBRUSH bg =
@@ -18879,10 +23099,13 @@ LRESULT CALLBACK WindowProc(
             translucentRects.clear();
             glassShapes.clear();
             textInks.clear();
+            homeUnderlay = nullptr;
+            javaChatLineAlpha.fill(0);
 
             if (hideAllUi && !menuOpen)
             {
                 // F1: nothing of this HUD on the screen (the magenta fill above is the transparent colour).
+                MyClientCursorSprite::Hide(CursorSprite());   // nor Shulker Preview's popup, which the DLL draws
             }
             else
             {
@@ -18893,11 +23116,14 @@ LRESULT CALLBACK WindowProc(
             }
             DrawHud(back);
             DrawDebugScreen(back, w, h);
-            DrawToasts(back, w, h);
             if (!menuOpen)
             {
                 DrawShulkerHover(back, w, h);
                 DrawItemCounter(back, w, h);
+            }
+            else
+            {
+                MyClientCursorSprite::Hide(CursorSprite());   // the DLL's popup must not sit on the menu
             }
             DrawReplayMarkers(back, w, h);
             DrawHomeReplaysButton(back);
@@ -18910,8 +23136,24 @@ LRESULT CALLBACK WindowProc(
             DrawWorldMap(back,w,h);
             DrawReplayTimeline(back, w, h);   // above the menu: the menu is how the mouse reaches it
             if (!menuOpen) DrawReplayEditor(back, w, h);
+            // The menu's picture without the toasts, for the toast-only frames in between (see above).
+            if (menuOpen && !toasts.empty())
+            {
+                GdiFlush();
+                noToastRaw.assign(bits, bits + (size_t)bufferW * bufferH);
+                keptTranslucent = translucentRects;
+                keptInks = textInks;
+                keptGlass = glassShapes;
+                keptHomeArt = homeUnderlay != nullptr;
+                keptValid = true;   // until this frame turns out not to go to the game (below)
             }
-            UpdateGlassBlur(menuOpen && !menuParked && (GlassPageShown() || (selectedCategory == MenuCategory::Home && !replaysOpen && !hudEditMode)));
+            // Above the menu (2026-12-06 author report): a module switched from the menu showed its toast
+            // half hidden under the panel on a small window. Last, so the picture above has none.
+            DrawToasts(back, w, h);
+            }
+            // No Windows blur while the menu is drawn into the game: it would blur the game's frame, menu and all.
+            UpdateGlassBlur(menuOpen && GlassPageShown() &&
+                            !InGameDrawingUsable(w, h));
 
             GdiFlush();
 
@@ -18947,6 +23189,19 @@ LRESULT CALLBACK WindowProc(
                     dirty = RECT{left, top, right + 1, bottom + 1};
                 }
             }
+            if (afterScroll)
+            {
+                afterScroll = false;
+                same = false;
+                dirty = RECT{0, 0, w, h};
+            }
+            // The fade changes post-conversion alpha even when the GDI pixels are identical.
+            static decltype(javaChatLineAlpha) shownChatAlpha{};
+            if (javaChatLineAlpha != shownChatAlpha) {
+                shownChatAlpha = javaChatLineAlpha;
+                same = false;
+                dirty = RECT{0, 0, w, h};
+            }
             // Health Warning: the glow is added after Convert (not in `shown`), so a change of it alone sends it all.
             const uint8_t healthGlow = overlayAlphaError ? 0 : HealthWarningAlpha();
             static uint8_t shownHealthGlow = 0;
@@ -18958,6 +23213,34 @@ LRESULT CALLBACK WindowProc(
                 same = false;
                 dirty = RECT{0, 0, w, h};
             }
+            // The home screen's art is put under the picture after Convert (not in `shown`): a new one sends it all.
+            static uint64_t shownHomeArt = 0;
+            if (homeUnderlay && homeArtVersion != shownHomeArt)
+            {
+                shownHomeArt = homeArtVersion;
+                same = false;
+                dirty = RECT{0, 0, w, h};
+            }
+            // The open menu's darkened game and its fade-in are put on after Convert (not in `shown`): a change sends it all.
+            const uint8_t backdropDim = overlayAlphaError ? 0 : MenuBackdropDim();
+            const uint8_t backdropFade = backdropDim ? MenuBackdropFade() : 255;
+            static uint8_t shownBackdropDim = 0, shownBackdropFade = 255;
+            static int shownOpacity = 100;
+            const int opacityNow = MenuVeiled() ? menuOpacity : 100;
+            if (backdropDim != shownBackdropDim || backdropFade != shownBackdropFade || opacityNow != shownOpacity)
+            {
+                shownOpacity = opacityNow;
+                shownBackdropDim = backdropDim;
+                shownBackdropFade = backdropFade;
+                same = false;
+                dirty = RECT{0, 0, w, h};
+            }
+            const auto addBackdrop = [&]() { FinishMenuRows(bits, bufferW, bufferH, 0, bufferH, backdropDim, backdropFade); };
+            const auto addHomeArt = [&]()
+            {
+                if (homeUnderlay && homeArt.size() == (size_t)bufferW * bufferH)
+                    OverlayAlpha::Underlay(bits, bufferW, bufferH, homeUnderlay);
+            };
             const auto addHealthGlow = [&]()
             {
                 if (healthGlow)
@@ -18976,22 +23259,15 @@ LRESULT CALLBACK WindowProc(
             if (composite)
             {
                 MyClientHudFrame::Header* frame = hudFrame.Data();
-                if (!inGameDrawing || !same || !shownValid)
+                // G menu open (2026-11-27 author request: OBS's game capture showed the HUD but not the menu): the
+                // menu goes into the game's frame too. The window keeps the same keyed picture at alpha 1/255:
+                // invisible, but the mouse lands on the menu's pixels exactly as before, and see-through pixels
+                // still fall to the catcher.
+                const bool menuInput = menuOpen;
+                const bool changed = !inGameDrawing || !same || !shownValid;
+                const bool modeChanged = !inGameDrawing || overlayMenuInput != menuInput;
+                if (modeChanged || (menuInput && changed))
                 {
-                    shown.assign(bits, bits + count);
-                    shownValid = true;
-                    OverlayAlpha::Convert(bits, bufferW, bufferH, translucentRects);
-                    OverlayAlpha::SoftenInk(bits, bufferW, bufferH, translucentRects, textInks);
-                    OverlayAlpha::SmoothGlass(bits, bufferW, bufferH, glassShapes);
-                    addHealthGlow();
-                    const RECT rows = inGameDrawing ? dirty : RECT{0, 0, w, h};
-                    MyClientHudFrame::Write(frame, bits, (uint32_t)w, (uint32_t)h, (uint32_t)rows.top, (uint32_t)rows.bottom, GetTickCount64());
-                }
-                else
-                    frame->hudAt = GetTickCount64();   // unchanged picture: keep it alive
-                if (!inGameDrawing)
-                {
-                    // Blank the window once (colour key everywhere) and leave it alone while in game drawing.
                     const bool relayered = alphaActive;
                     if (alphaActive)
                     {
@@ -19001,22 +23277,68 @@ LRESULT CALLBACK WindowProc(
                     }
                     // After a relayer the paint DC still belongs to the old surface: draw on a fresh one.
                     HDC out = relayered ? GetDC(hwnd) : dc;
-                    HBRUSH key = CreateSolidBrush(RGB(255,0,255));
-                    FillRect(out ? out : dc, &r, key);
-                    DeleteObject(key);
+                    if (menuInput)
+                    {
+                        // Before Convert below: `back` still holds the colour-keyed GDI picture.
+                        const RECT area = (modeChanged || relayered) ? r : dirty;
+                        BitBlt(out ? out : dc, area.left, area.top, area.right - area.left, area.bottom - area.top,
+                               back, area.left, area.top, SRCCOPY);
+                    }
+                    else
+                    {
+                        // Blank the window once (colour key everywhere) and leave it alone while in game drawing.
+                        HBRUSH key = CreateSolidBrush(RGB(255,0,255));
+                        FillRect(out ? out : dc, &r, key);
+                        DeleteObject(key);
+                    }
                     if (relayered && out) ReleaseDC(hwnd, out);
-                    ShowKeyedPicture(hwnd);
-                    inGameDrawing = true;
+                    if (modeChanged || relayered)
+                    {
+                        overlayKeyHidden = false;
+                        SetLayeredWindowAttributes(hwnd, RGB(255,0,255), menuInput ? 1 : 255,
+                                                   menuInput ? (LWA_COLORKEY | LWA_ALPHA) : LWA_COLORKEY);
+                    }
+                    overlayMenuInput = menuInput;
                 }
+                CloakOverlay(OverlayCloak::Hide(true, menuInput || overlayFocus));   // after the window was blanked, or holds the menu
+                if (changed)
+                {
+                    // Only the rows that go to the game are finished (test334): a switch changes one tile, and finishing
+                    // the whole picture for it was most of the click's time. The glow needs the whole picture.
+                    const bool all = !inGameDrawing || !shownValid || shown.size() != count || healthGlow;
+                    const RECT rows = inGameDrawing ? dirty : RECT{0, 0, w, h};
+                    const int top = all ? 0 : std::clamp((int)rows.top, 0, bufferH), bottom = all ? bufferH : std::clamp((int)rows.bottom, top, bufferH);
+                    const size_t off = (size_t)top * bufferW, n = (size_t)(bottom - top) * bufferW;
+                    if (all) shown.assign(bits, bits + count);
+                    else std::copy_n(bits + off, n, shown.data() + off);
+                    shownValid = true;
+                    OverlayAlpha::Finish(bits, bufferW, bufferH, top, bottom, translucentRects, textInks, glassShapes);
+                    if (homeUnderlay && homeArt.size() == count) OverlayAlpha::Underlay(bits + off, bufferW, bottom - top, homeUnderlay + off);
+                    addHealthGlow();
+                    FinishMenuRows(bits, bufferW, bufferH, top, bottom, backdropDim, backdropFade);
+                    MyClientHudFrame::Write(frame, bits, (uint32_t)w, (uint32_t)h, (uint32_t)rows.top, (uint32_t)rows.bottom, GetTickCount64());
+                    if (menuOpen) NoteMenuFrame(paintStart, ToastClockMs());
+                    else if (menuSpeed.frames) WriteMenuSpeed();
+                }
+                else
+                    frame->hudAt = GetTickCount64();   // unchanged picture: keep it alive
+                inGameDrawing = true;
                 EndPaint(hwnd, &ps);
                 return 0;
             }
+            keptValid = false;   // the toast-only frames work on the in-game picture only
+            CloakOverlay(false);
             if (inGameDrawing)
             {
                 // Back to the window (menu opened, editor, left the world, DLL gone): stop the game drawing
                 // the old picture and repaint everything here.
                 if (hudFrame.Data()) hudFrame.Data()->hudAt = 0;
                 inGameDrawing = false;
+                if (overlayMenuInput)   // the window held the menu at alpha 1/255: make it visible again
+                {
+                    overlayMenuInput = false;
+                    SetLayeredWindowAttributes(hwnd, RGB(255,0,255), 255, LWA_COLORKEY);
+                }
                 shownValid = false;
                 same = false;
                 dirty = RECT{0, 0, w, h};
@@ -19047,7 +23369,9 @@ LRESULT CALLBACK WindowProc(
                     OverlayAlpha::Convert(bits, bufferW, bufferH, translucentRects);
                     OverlayAlpha::SoftenInk(bits, bufferW, bufferH, translucentRects, textInks);
                     OverlayAlpha::SmoothGlass(bits, bufferW, bufferH, glassShapes);
+                    addHomeArt();
                     addHealthGlow();
+                    addBackdrop();
                     RECT wr{};
                     GetWindowRect(hwnd, &wr);
                     POINT dst{wr.left, wr.top}, src{0, 0};
@@ -19099,14 +23423,14 @@ LRESULT CALLBACK WindowProc(
 
 
     case WM_NCHITTEST:
-        if (!menuOpen && !replayBarMode && !MinimapHud::open)
+        if (overlayLowered || (!menuOpen && !replayBarMode && !MinimapHud::open))
             return HTTRANSPARENT;
 
         return HTCLIENT;
 
 
     case WM_KEYDOWN:
-        if(MinimapHud::open){if(wParam==VK_ESCAPE && !(lParam&(1<<30)))CloseWorldMap();return 0;}
+        if(MinimapHud::open){if(wParam==VK_ESCAPE && !(lParam&(1<<30))){if(WaypointHud::Escape())InvalidateRect(hwnd,nullptr,FALSE);else CloseWorldMap();}return 0;}
         if (!menuOpen && replayBarMode)
         {
             if (replayEditorOpen && wParam == VK_DELETE && !ExportRunning()) { EditorDeleteSelected(); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
@@ -19155,6 +23479,13 @@ LRESULT CALLBACK WindowProc(
             const int vk = (int)wParam;
             if (vk == VK_RETURN) { presetEditing = false; SavePresetFromBox(); InvalidateRect(hwnd, nullptr, FALSE); }
             else if (vk == VK_ESCAPE) { presetEditing = false; InvalidateRect(hwnd, nullptr, FALSE); }
+            return 0;
+        }
+
+        if (menuOpen && SchematicUi::Typing())
+        {
+            SchematicUi::KeyDown((int)wParam);
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
 
@@ -19213,25 +23544,12 @@ LRESULT CALLBACK WindowProc(
             int vk =
                 (int)wParam;
 
-            if (vk == VK_ESCAPE)
-            {
-                waitingForShortcut = false;
-
-                InvalidateRect(
-                    hwnd,
-                    nullptr,
-                    FALSE
-                );
-
-                return 0;
-            }
-
-            // Menu Open's key: any key but Esc (Delete / Backspace put G back); it then stops being a module's key.
+            // Esc / Delete / Backspace clear the key ("None"; the menu key goes back to G). Clicking elsewhere cancels.
+            // Menu Open's key may be any other key; it then stops being a module's key.
             const bool settingMenuKey = shortcutFeature == DetailFeature::MenuOpen;
 
-            if (vk != 0 &&
-                !settingMenuKey &&
-                IsReservedShortcut(vk))
+            vk = KeyCapture::Result(vk, settingMenuKey, vk != 0 && IsReservedShortcut(vk));
+            if (vk < 0)
             {
                 MessageBeep(
                     MB_ICONWARNING
@@ -19248,10 +23566,11 @@ LRESULT CALLBACK WindowProc(
                     shortcutFeature != DetailFeature::None ? shortcutSlot : -1
                 );
 
-            if (target &&
-                (vk == VK_DELETE || vk == VK_BACK))
+            if (!target)   // nothing to set: stop waiting, as Esc did before
             {
-                vk = settingMenuKey ? 'G' : 0;   // clear: "None" (the menu key: back to G)
+                waitingForShortcut = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
             }
 
             if (target)
@@ -19279,18 +23598,38 @@ LRESULT CALLBACK WindowProc(
             return 0;
         }
 
-        // ESC: a module's settings -> the module list -> the home screen -> closed.
+        // The list of materials: its key and Esc close it when the key opened it; Esc goes back to the page otherwise.
+        // (Bit 30: the key is still held from opening it.)
+        if (menuOpen && !hudEditMode && !replaysOpen && detailFeature == DetailFeature::Schematic && SchematicUi::MaterialsShown())
+        {
+            const bool esc = (int)wParam == VK_ESCAPE;
+            const bool key = schematicMaterialsKey && (int)wParam == schematicMaterialsKey && !(lParam & (1 << 30));
+            if (esc || key)
+            {
+                if (key) materialsKeyDown = true;   // the press that closes the list must not open it again
+                if (SchematicUi::openedByKey) CloseMenu();
+                else SchematicUi::materialsOpen = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
+
+        // ESC: a module's settings, Presets, Settings or the Closet -> the module list -> closed (no home screen
+        // since 2026-12-16).
         if (menuOpen && !hudEditMode && !replaysOpen && (int)wParam == VK_ESCAPE)
         {
-            if (selectedCategory == MenuCategory::Home)
-                CloseMenu();
-            else if (selectedCategory == MenuCategory::Feature && detailFeature != DetailFeature::None)
-                detailFeature = DetailFeature::None;
-            else
+            if (selectedCategory == MenuCategory::Feature && detailFeature != DetailFeature::None)
             {
-                selectedCategory = MenuCategory::Home;
-                homeHover = HomeItem::None;
+                detailFeature = DetailFeature::None;
+                NoteMenuPageChange(-1);
             }
+            else if (selectedCategory != MenuCategory::Feature && selectedCategory != MenuCategory::Home)
+            {
+                selectedCategory = MenuCategory::Feature;
+                NoteMenuPageChange();
+            }
+            else
+                CloseMenu();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -19298,7 +23637,46 @@ LRESULT CALLBACK WindowProc(
         break;
 
 
+    // Japanese input (ImeText.h). Windows' own conversion window would open at the overlay's top-left (the screen's)
+    // and keep the text: the HUD draws the text being converted in the box and types the confirmed word into it.
+    case WM_IME_SETCONTEXT:
+        lParam &= ~ISC_SHOWUICOMPOSITIONWINDOW;
+        break;
+    case WM_IME_STARTCOMPOSITION:
+        if (!TypingInMenu() && !WaypointTyping()) ImeCancel(hwnd);
+        else ImePlace(hwnd);
+        return 0;
+    case WM_IME_COMPOSITION:
+    {
+        if (!TypingInMenu() && !WaypointTyping()) { ImeCancel(hwnd); return 0; }
+        HIMC himc = ImmGetContext(hwnd);
+        if (!himc) break;
+        const auto read = [&](DWORD kind) {
+            std::wstring text;
+            const LONG bytes = ImmGetCompositionStringW(himc, kind, nullptr, 0);
+            if (bytes > 0)
+            {
+                text.resize(static_cast<size_t>(bytes) / sizeof(wchar_t));
+                ImmGetCompositionStringW(himc, kind, text.data(), static_cast<DWORD>(bytes));
+            }
+            return text;
+        };
+        const std::wstring result = (lParam & GCS_RESULTSTR) ? read(GCS_RESULTSTR) : std::wstring();
+        imeComposing = (lParam & GCS_COMPSTR) ? read(GCS_COMPSTR) : std::wstring();
+        ImmReleaseContext(hwnd, himc);
+        for (wchar_t c : MyClientIme::Typed(result)) SendMessageW(hwnd, WM_CHAR, c, 1);   // as if typed
+        ImePlace(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_IME_ENDCOMPOSITION:
+        imeComposing.clear();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+
     case WM_CHAR:
+        if (ClipboardKey(hwnd, (wchar_t)wParam)) { InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        if (MinimapHud::open && WaypointHud::Char((wchar_t)wParam)) { InvalidateRect(hwnd, nullptr, FALSE); return 0; }
         if (menuOpen && replaysOpen && (replaySearching || !replayRenaming.empty()))
         {
             std::wstring& text = replayRenaming.empty() ? replaySearchText : replayRenameText;
@@ -19319,6 +23697,13 @@ LRESULT CALLBACK WindowProc(
             return 0;
         }
 
+        if (menuOpen && SchematicUi::Typing())
+        {
+            SchematicUi::Char((wchar_t)wParam);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
         if (menuOpen && commandHotkeyEditing >= 0 && commandHotkeyEditing < kCommandHotkeyCount)
         {
             const wchar_t c = (wchar_t)wParam;
@@ -19327,19 +23712,6 @@ LRESULT CALLBACK WindowProc(
             if (c == L'\b')
             {
                 if (!text.empty()) text.pop_back();
-            }
-            else if (c == 0x16 && OpenClipboard(hwnd))   // Ctrl+V
-            {
-                if (HANDLE data = GetClipboardData(CF_UNICODETEXT))
-                {
-                    if (const wchar_t* pasted = static_cast<const wchar_t*>(GlobalLock(data)))
-                    {
-                        for (const wchar_t* p = pasted; *p && text.size() < kMax; p++)
-                            if (*p >= 32 && *p != 127) text.push_back(*p);
-                        GlobalUnlock(data);
-                    }
-                }
-                CloseClipboard();
             }
             else if (c >= 32 && c != 127 && text.size() < kMax)
                 text.push_back(c);
@@ -19384,7 +23756,7 @@ LRESULT CALLBACK WindowProc(
                 searchQuery.push_back(c);
             }
 
-            featureScrollRow = 0;
+            featureScrollRow = 0; StopMenuScroll();
 
             InvalidateRect(
                 hwnd,
@@ -19450,6 +23822,7 @@ LRESULT CALLBACK WindowProc(
 
 
     case WM_LBUTTONDOWN:
+        if (menuOpen) menuSpeed.clickAt = ToastClockMs();
         if(MinimapHud::open)return 0;   // dragging is read in PollWorldMap
 
     {
@@ -19466,8 +23839,11 @@ LRESULT CALLBACK WindowProc(
             return 0;
         }
 
+        ImeCancel(hwnd);   // a click ends the box being typed in: its unconverted text goes too
+        imeAnchor = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) + 20};   // until a box says where its caret is
         presetEditing = false;   // a click anywhere ends typing; the name box turns it back on
         StopCommandHotkeyEditing();   // ...the same for a Command Hotkeys line (its box turns it back on)
+        SchematicUi::StopTyping();    // ...and for the Schematic page's boxes
         if (nickEditing)
         {
             // A click anywhere ends the edit; the Nick box re-enables it when it is the target.
@@ -19512,6 +23888,12 @@ LRESULT CALLBACK WindowProc(
 
                 HudElement* e =
                     GetHudElement(hit);
+
+                if (hit == HudElementId::PotionEffects)   // picked up where it is seen
+                {
+                    e->x = effectsHudShown.x;
+                    e->y = effectsHudShown.y;
+                }
 
                 if (e)
                 {
@@ -19685,7 +24067,7 @@ LRESULT CALLBACK WindowProc(
                 DetailFeature::None;
 
             featureFilter = i;
-            featureScrollRow = 0;
+            featureScrollRow = 0; StopMenuScroll();
 
             waitingForShortcut = false;
             partyAddingPlayer = false;
@@ -20538,10 +24920,21 @@ LRESULT CALLBACK WindowProc(
             {
                 homeHover = item;
                 homeChipHover = chip;
+                fullPaintWanted = true;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         }
+
+        if (menuOpen && GlassModsShown() && !MenuScrolling() && UpdateListHover((short)LOWORD(lParam), (short)HIWORD(lParam)))
+        {
+            fullPaintWanted = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+
+        // A drag ending without a button down still moves something: the whole menu.
+        if (liteSliderDrag >= 0 || closetSpinning || glassSliderDrag >= 0 || (hudEditMode && draggingHud != HudElementId::None))
+            fullPaintWanted = true;
 
         if (liteSliderDrag >= 0)
         {
@@ -20666,7 +25059,7 @@ LRESULT CALLBACK WindowProc(
 
 
     case WM_MOUSEWHEEL:
-        if(MinimapHud::open){MinimapHud::worldView.zoom=std::clamp(MinimapHud::worldView.zoom*(GET_WHEEL_DELTA_WPARAM(wParam)>0?2.0:0.5),1.0,8.0);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
+        if(MinimapHud::open){MinimapHud::worldView.zoom=std::clamp(MinimapHud::worldView.zoom*(GET_WHEEL_DELTA_WPARAM(wParam)>0?2.0:0.5),0.25,16.0);InvalidateRect(hwnd,nullptr,FALSE);return 0;}
 
     {
         if (menuOpen && !hudEditMode && replaysOpen)
@@ -20678,23 +25071,24 @@ LRESULT CALLBACK WindowProc(
 
         if (menuOpen && GlassContentShown())
         {
-            if (selectedCategory == MenuCategory::Feature && detailFeature == DetailFeature::Textures)
+            if (selectedCategory == MenuCategory::Feature && (detailFeature == DetailFeature::Textures || detailFeature == DetailFeature::Schematic))
             {
-                // The Textures page: the wheel scrolls the list under the mouse (Available or Active).
+                // The Textures and Schematic pages: the wheel scrolls the list under the mouse.
                 POINT at{(int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam)};
                 ScreenToClient(hwnd, &at);
                 const GlassLayout g = GetGlassLayout();
                 const std::vector<GlassSetting> rows = GlassSettings();
                 const std::vector<RECT> rects = GlassRowRects(g, rows);
+                const auto wheel = detailFeature == DetailFeature::Schematic ? &SchematicUi::Wheel : &WheelTexPicker;
                 if (!rows.empty() && rows.back().pitch > 0 &&
-                    WheelTexPicker(g, rects.back(), at.x, at.y, GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? 1 : -1))
+                    wheel(g, rects.back(), at.x, at.y, GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? 1 : -1))
                 {
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
             }
-            glassRowScroll -= GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? 1 : -1;
-            ClampGlassRowScroll(GlassSettings());
+            if (ScrollMenu(ScrollPage::Rows, menuWheel.Rows(GET_WHEEL_DELTA_WPARAM(wParam))))
+                fullPaintWanted = fullPaintBefore;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -20713,10 +25107,8 @@ LRESULT CALLBACK WindowProc(
             detailFeature ==
                 DetailFeature::None)
         {
-            featureScrollRow -=
-                GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? 1 : -1;
-
-            ClampGlassScroll();
+            if (ScrollMenu(ScrollPage::List, menuWheel.Rows(GET_WHEEL_DELTA_WPARAM(wParam))))
+                fullPaintWanted = fullPaintBefore;
 
             InvalidateRect(
                 hwnd,
@@ -20809,7 +25201,7 @@ LRESULT CALLBACK WindowProc(
                 std::clamp(
                     e->scale,
                     0.5f,
-                    2.5f
+                    selectedHud == HudElementId::PaperDoll ? 3.0f : 2.5f
                 );
 
             SaveConfig();
@@ -20826,10 +25218,11 @@ LRESULT CALLBACK WindowProc(
 
 
     case WM_DESTROY:
-        MinimapHud::Maps().Flush();
+        MinimapHud::FlushAll();
         hiveFetcher.Stop();   // its worker is joined before the HUD goes (2026-11-20)
 
         ApplyProcessTweaks(true);   // the game's process gets Windows' defaults back
+        if (!MinecraftDataProvider::IsGameRunning()) RemoveClientPacks();   // test306
         PostQuitMessage(0);
         return 0;
     }
@@ -20851,6 +25244,37 @@ LRESULT CALLBACK CatcherProc(
     WPARAM wParam,
     LPARAM lParam)
 {
+    // 2026-11-20 author report: with the menu open, a click on the game area outside the menu left the menu
+    // dead until it was closed and opened again. A press on the catcher (the game area around the menu) gives
+    // the focus back to the menu instead of leaving it wherever the click put it.
+    // HUD editor (2026-11-20 author report: elements without a background box could not be grabbed): the overlay's
+    // colour key lets a click on a see-through pixel of an element fall through to this window. Hand the press and
+    // the release to the overlay at the same point, so the editor hit-tests the element's rectangle as drawn.
+    if (menuOpen && MenuPark::TakeWakeClick(msg, menuParked, parkedWakeRelease))
+    {
+        if (MenuPark::IsPress(msg)) WakeParkedMenu();
+        return 0;
+    }
+    if (hudEditMode && overlayWindow &&
+        (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP))
+    {
+        POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        MapWindowPoints(hwnd, overlayWindow, &p, 1);
+        if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)
+        {
+            ForceForeground(overlayWindow);
+            SetFocus(overlayWindow);
+        }
+        SendMessageW(overlayWindow, msg, wParam, MAKELPARAM(p.x, p.y));
+        return 0;
+    }
+    if (((menuOpen && !menuParked) || MinimapHud::open) &&
+        (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN))
+    {
+        ForceForeground(overlayWindow);
+        SetFocus(overlayWindow);
+        return 0;
+    }
     return DefWindowProcW(
         hwnd,
         msg,
@@ -20873,7 +25297,7 @@ void CreateOverlay()
         instance;
 
     wc.lpszClassName =
-        L"MyClientOverlay";
+        MyClientPresentation::OverlayClass;
 
     wc.hIcon =
         LoadIconW(
@@ -20898,7 +25322,7 @@ void CreateOverlay()
             WS_EX_TOOLWINDOW |
             WS_EX_NOACTIVATE,
 
-            L"MyClientOverlay",
+            MyClientPresentation::OverlayClass,
             L"OriginX",
             WS_POPUP,
 
@@ -20927,6 +25351,13 @@ void CreateOverlay()
         SW_SHOWNOACTIVATE
     );
 
+    // Every key press, whichever window has the keyboard, posts a WM_INPUT here and so ends the main loop's wait
+    // at once (2026-12-09 author request: G opens the menu as fast as it can). The keys still go to the game.
+    {
+        RAWINPUTDEVICE keyboard{0x01, 0x06, RIDEV_INPUTSINK, overlayWindow};   // generic desktop, keyboard
+        RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard));   // refused: the keys are read every 16 ms as before
+    }
+
     CreateBlurWindow(instance);
     CapeService::Start();   // OriginX capes between OriginX users (Worker + CapeChannel)
 
@@ -20940,7 +25371,7 @@ void CreateOverlay()
         instance;
 
     cc.lpszClassName =
-        L"MyClientInputCatcher";
+        MyClientPresentation::CatcherClass;
 
     cc.hCursor =
         LoadCursor(
@@ -20964,7 +25395,7 @@ void CreateOverlay()
             WS_EX_NOACTIVATE |
             WS_EX_TOPMOST,
 
-            L"MyClientInputCatcher",
+            MyClientPresentation::CatcherClass,
             L"MyClientInput",
             WS_POPUP,
 
@@ -21051,12 +25482,13 @@ int WINAPI WinMain(
     bool prevArrows = false;
     bool prevFPS = false;
     bool prevBlockOutline = false;
-    bool prevExtra[33] = {};
+    bool prevExtra[49] = {};
 
 
     bool previousLeft = false;
     bool previousRight = false;
     bool providerInitialized = false;
+    HudSession::Identity gameIdentity;
 
 
     while (true)
@@ -21089,6 +25521,23 @@ int WINAPI WinMain(
 
         minecraftWindow =
             FindMinecraft();
+
+        DWORD observedPid = 0;
+        if (minecraftWindow) GetWindowThreadProcessId(minecraftWindow, &observedPid);
+        const bool gameChangedThisTick = gameIdentity.Observe(observedPid);
+        if (gameChangedThisTick) {
+            CloseMenu(false);
+            CloseWorldMap(false);
+            ReleaseCapture();
+            ReplayPlayer::Stop();
+            homeReplayInput.Reset();
+            replayBarMode = false;
+            hideAllUi = false;
+            previousGState = true; // a held key belongs to the previous game until released
+            providerInitialized = false;
+            MinecraftDataProvider::Shutdown();
+            hasPreviousRect = false;
+        }
 
         const bool nextHomeBrand = HomeBrandWanted();
         const ULONGLONG brandNow = GetTickCount64();
@@ -21143,18 +25592,26 @@ int WINAPI WinMain(
         MinecraftDataProvider::Tick(
             minecraftWindow
         );
+        TickShulkerSprite();
 
         PollReplayJoin();
         if (PollClosetAnswer() && menuOpen && overlayWindow)
             InvalidateRect(overlayWindow, nullptr, FALSE);
 
 
-        RECT mr;
-
-        GetWindowRect(
-            minecraftWindow,
-            &mr
-        );
+        // The overlay covers the game's client area (what the game draws), not its title bar and borders. 2026-11-28
+        // author report (test115): in a window the G menu's chips reacted only on their upper half. With in-game drawing
+        // the DLL draws the overlay's picture over the game's back buffer (the client area), so an overlay the size of
+        // the whole window was shrunk and moved down by the title bar there, while the mouse still hit it where the
+        // window had it. Same size and place: the picture is seen exactly where it takes the mouse.
+        RECT mr{};
+        RECT gameClient{};
+        POINT gameOrigin{0, 0};
+        if (GetClientRect(minecraftWindow, &gameClient) && gameClient.right > 0 && gameClient.bottom > 0 &&
+            ClientToScreen(minecraftWindow, &gameOrigin))
+            mr = RECT{gameOrigin.x, gameOrigin.y, gameOrigin.x + gameClient.right, gameOrigin.y + gameClient.bottom};
+        else
+            GetWindowRect(minecraftWindow, &mr);   // minimized: no client area
 
 
         // The overlay is topmost, so hide it whenever Minecraft is not the active
@@ -21185,15 +25642,29 @@ int WINAPI WinMain(
             else if (inactiveSince == 0)
                 inactiveSince = GetTickCount64();
 
-            // With the menu open the other app is put in front on purpose (a click or Alt+Tab): the menu goes
-            // away at once instead of staying over that app for 400 ms (2026-11-03 user report).
-            if (!minecraftActive && overlayShown &&
-                (menuOpen || GetTickCount64() - inactiveSince >= 400))
+            const bool minimized = IsIconic(minecraftWindow) != FALSE;
+            if (!minecraftActive && !minimized && overlayShown)
             {
-                // Another app is in front: the menu stays open but is put away (2026-11-03 user request: no
-                // closing and no pause screen). Its invisible input window covers the game area and would
-                // otherwise keep taking the clicks meant for that app, so it is hidden with the overlay; the DLL
-                // keeps holding the game's lost focus while the menu is open, so the game does not pause.
+                // Another app is in front (2026-11-22 author request): the overlay is not hidden any more but
+                // lowered right above the game, so that app covers it like it covers the game and the HUD and the
+                // menu still show where the game shows. The menu stays open but is put away (2026-11-03 user
+                // request: no closing and no pause screen): it lets the mouse through while lowered, and its
+                // invisible input window, which covers the game area, is hidden; the DLL keeps holding the game's
+                // lost focus while the menu is open, so the game does not pause.
+                if (menuOpen && !menuParked)
+                    ParkMenu();
+                if (!overlayLowered)
+                {
+                    overlayLowered = true;
+                    UpdateOverlayClickThrough();
+                    if (catcherWindow && !menuOpen)
+                        ShowWindow(catcherWindow, SW_HIDE);
+                }
+                KeepOverlayAboveGame();
+            }
+            else if (!minecraftActive && minimized && overlayShown && (menuOpen || GetTickCount64() - inactiveSince >= 400))
+            {
+                // The game is minimized: nothing of it shows, so neither does the overlay.
                 if (menuOpen && !menuParked)
                 {
                     menuParked = true;
@@ -21204,14 +25675,39 @@ int WINAPI WinMain(
                 if (catcherWindow)
                     ShowWindow(catcherWindow, SW_HIDE);
             }
-            else if (minecraftActive && !overlayShown)
+            else if (minecraftActive && (!overlayShown || overlayLowered))
             {
-                ShowWindow(overlayWindow, SW_SHOWNOACTIVATE);
+                if (overlayLowered)
+                {
+                    overlayLowered = false;
+                    UpdateOverlayClickThrough();
+                    SetWindowPos(overlayWindow, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                if (!overlayShown)
+                    ShowWindow(overlayWindow, SW_SHOWNOACTIVATE);
                 hasPreviousRect = false; // Force repositioning over the game.
                 // Back from the other app: the menu that was put away takes the focus and the mouse again.
                 if (menuOpen && menuParked)
                 {
                     menuParked = false;
+                    UpdateOverlayClickThrough();
+                    ActivateOverlay();
+                    RaiseOverlayHelpers();
+                    InvalidateRect(overlayWindow, nullptr, FALSE);
+                }
+            }
+            // The menu is open and the game is in front, but the game itself (not the menu) has the focus: a click
+            // outside the menu went to the game (2026-11-20 author report: the menu stopped responding until it was
+            // opened again). Give the focus and the mouse back to the menu, at most every 300 ms.
+            else if (minecraftActive && overlayShown && menuOpen && !menuParked && foregroundWindow &&
+                     foregroundWindow != overlayWindow && foregroundWindow != catcherWindow &&
+                     foregroundPid == minecraftPid)
+            {
+                static ULONGLONG lastRefocus = 0;
+                const ULONGLONG now = GetTickCount64();
+                if (now - lastRefocus >= 300)
+                {
+                    lastRefocus = now;
                     ActivateOverlay();
                     InvalidateRect(overlayWindow, nullptr, FALSE);
                 }
@@ -21242,6 +25738,7 @@ int WINAPI WinMain(
                 mr.top;
 
 
+            // Lowered behind another app: keep its place right above the game (KeepOverlayAboveGame).
             SetWindowPos(
                 overlayWindow,
                 HWND_TOPMOST,
@@ -21250,7 +25747,8 @@ int WINAPI WinMain(
                 width,
                 height,
                 SWP_NOACTIVATE |
-                SWP_NOSENDCHANGING
+                SWP_NOSENDCHANGING |
+                (overlayLowered ? SWP_NOZORDER : 0)
             );
 
 
@@ -21284,14 +25782,7 @@ int WINAPI WinMain(
 
         // G is a global key state: ignore it while typing in another app.
         // ...and typing a "g" into a text box must not close the menu.
-        const bool typingText =
-            menuOpen &&
-            (searchActive ||
-             nickEditing ||
-             commandHotkeyEditing >= 0 ||
-             presetEditing ||
-             partyAddingPlayer ||
-             (replaysOpen && (replaySearching || !replayRenaming.empty())));
+        const bool typingText = TypingInMenu() || WaypointTyping();
 
         // In a world, G only opens the menu from play: not while the game's chat (or any other game
         // screen, e.g. a sign or the pause screen) is open, where it is a typed letter.
@@ -21307,23 +25798,32 @@ int WINAPI WinMain(
             IsKeyDown(shortcuts.menuKey);
 
 
+        // The home screen's still art, made on a worker before G is pressed (the first open used to wait ~0.1 s
+        // for it with the game's pause screen showing).
+        if (!menuOpen && minecraftWindow)
+            homeLayers.Prepare(HomeArtParams());
+
         if (g &&
             !previousGState)
         {
             if (!menuOpen)
             {
-                OpenMenu();
+                // Not on the title screen: the menu is for a world or a server.
+                if (!MinecraftDataProvider::IsOutOfWorld())
+                    OpenMenu();
             }
             else
             {
                 CloseMenu();
             }
 
+            // Painted now, not after the loop's next wait (up to 16 ms later).
             InvalidateRect(
                 overlayWindow,
                 nullptr,
                 FALSE
             );
+            UpdateWindow(overlayWindow);
         }
 
 
@@ -21333,12 +25833,19 @@ int WINAPI WinMain(
         PublishReplayCameraPath();
         TickReplayEditor();
         bool wasMapOpen=MinimapHud::open;
-        MinimapHud::Tick(minimapEnabled,minimapMobs && minimapWorldMobs);
+        MinimapHud::Tick(minimapEnabled,minimapMobs && minimapWorldMobs,false);
+        for(auto const& note:MinimapHud::Maps().TakeNotes())MapDiag("%s",note.c_str());   // MapMerge.h: old folders merged
+        for(auto const& note:MinimapHud::Biomes().TakeNotes())MapDiag("%s",note.c_str());
+        for(auto const& note:MinimapHud::Blocks().TakeNotes())MapDiag("%s",note.c_str());
+        WaypointHud::Tick();
         if(wasMapOpen && !MinimapHud::open){MinimapHud::open=true;CloseWorldMap(minecraftActive);}
         static std::filesystem::path mapWorld;
         if(mapWorld!=MinimapHud::Maps().WorldFolder()){mapWorld=MinimapHud::Maps().WorldFolder();minimapWorldMobs=true;std::ifstream in(mapWorld/L"mobs.flag");bool value;if(in>>value)minimapWorldMobs=value;}
-        PollWorldMap(minecraftActive && !typingText && !gameScreenOpen && !ExportRunning(),
-                     typingText || gameScreenOpen || ExportRunning());
+        // Typing a waypoint's name happens on the map itself: it blocks the M key (PollWorldMap checks it) but must not
+        // close the map (#623 added it to typingText, and the map closed as soon as the editor opened: author 2026-12-10)
+        // nor stop the map's clicks (the editor's colours, Cancel and Save did nothing: author 2026-12-10).
+        PollWorldMap(minecraftActive && !TypingInMenu() && !gameScreenOpen && !ExportRunning(),
+                     TypingInMenu() || gameScreenOpen || ExportRunning());
         UpdateReplayBarMode(minecraftActive && !typingText && !gameScreenOpen);
 
         // A G still held when the game screen closes (e.g. the last letter typed in chat) must not open the menu.
@@ -21357,7 +25864,7 @@ int WINAPI WinMain(
                 (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
 
             if (left && !previousLeft &&
-                menuOpen && hudEditMode && overlayWindow)
+                menuOpen && hudEditMode && !menuParked && overlayWindow)
             {
                 POINT cursor;
 
@@ -21394,12 +25901,13 @@ int WINAPI WinMain(
             // Home screen: the top-left "Replays" button opens the Replays panel when the button is let go.
             // Taking the focus while the game still held the press left its title screen drawn shrunk
             // (with black edges) until a world was started.
-            {
+            if (HudRelease::kReplay) {
                 static bool replaysPressed = false;
+                if (gameChangedThisTick) { replaysPressed = false; previousLeft = left; }
                 const auto overButton = [&] {
                     POINT cursor;
                     const RECT b = HomeReplaysHitRect();
-                    return OverlayCursorClient(cursor) && PtInRect(&b, cursor);
+                    return OverlayCursorLogical(cursor) && PtInRect(&b, cursor);
                 };
                 const bool usable = !menuOpen && overlayWindow && minecraftActive && OnHomeScreen();
                 if (homeReplayInput.Take()) {
@@ -21436,7 +25944,7 @@ int WINAPI WinMain(
                 }
             }
             // r57-test53: after Replays was closed the button did not come back. Log what decides it on every change.
-            {
+            if (HudRelease::kReplay) {
                 static int lastShown = -1;
                 const int running = MinecraftDataProvider::IsGameRunning() ? 1 : 0, world = MinecraftDataProvider::IsInWorld() ? 1 : 0;
                 const int title = MinecraftDataProvider::IsOnTitleScreen();
@@ -21446,6 +25954,14 @@ int WINAPI WinMain(
                                    shown, menuOpen ? 1 : 0, replaysOpen ? 1 : 0, replaysFromHome ? 1 : 0, running, world, title, hideAllUi ? 1 : 0);
                     lastShown = shown;
                 }
+            }
+            {   // test306: the game closed while OriginX stays open; OriginX's packs leave the game's list
+                static bool gameWasRunning = false;
+                const bool runningNow = MinecraftDataProvider::IsGameRunning();
+                if (gameWasRunning && !runningNow) RemoveClientPacks();
+                if (!gameWasRunning && runningNow && ClientPackWanted()) { clientPacksApplied.clear(); ApplyLite(); }   // written again for this launch
+                gameWasRunning = runningNow;
+                FollowGameFolder();
             }
             // Opened from the home screen: closes by itself once a world starts (or the game is gone).
             if (menuOpen && replaysOpen && replaysFromHome &&
@@ -21524,7 +26040,7 @@ int WINAPI WinMain(
         CheckShortcut(shortcuts.chunkBorder, prevExtra[13], DetailFeature::ChunkBorder);
         CheckShortcut(shortcuts.hitbox, prevExtra[14], DetailFeature::Hitbox);
         CheckShortcut(shortcuts.nick, prevExtra[15], DetailFeature::Nick);
-        CheckShortcut(shortcuts.replay, prevExtra[16], DetailFeature::Replay);
+        if (HudRelease::kReplay) CheckShortcut(shortcuts.replay, prevExtra[16], DetailFeature::Replay);
         CheckShortcut(shortcuts.menuSounds, prevExtra[17], DetailFeature::MenuSounds);
         CheckShortcut(shortcuts.lite, prevExtra[18], DetailFeature::Lite);
         CheckShortcut(shortcuts.fastInventory, prevExtra[19], DetailFeature::FastInventory);
@@ -21542,9 +26058,27 @@ int WINAPI WinMain(
         CheckShortcut(shortcuts.itemCounter, prevExtra[30], DetailFeature::ItemCounter);
         CheckShortcut(shortcuts.packDisplay, prevExtra[31], DetailFeature::PackDisplay);
         CheckShortcut(shortcuts.combo, prevExtra[32], DetailFeature::Combo);
+        CheckShortcut(shortcuts.blockAnimation, prevExtra[33], DetailFeature::BlockAnimation);
+        CheckShortcut(shortcuts.gameLanguage, prevExtra[34], DetailFeature::GameLanguage);
+        CheckShortcut(shortcuts.floatPanels, prevExtra[35], DetailFeature::FloatingPanels);
+        CheckShortcut(shortcuts.motionBlur, prevExtra[36], DetailFeature::MotionBlur);
+        CheckShortcut(shortcuts.autoJump, prevExtra[37], DetailFeature::AutoJump);
+        CheckShortcut(shortcuts.autoSneak, prevExtra[38], DetailFeature::AutoSneak);
+        CheckShortcut(shortcuts.autoSprint, prevExtra[39], DetailFeature::AutoSprint);
+        CheckShortcut(shortcuts.deathCoords, prevExtra[40], DetailFeature::DeathCoords);
+        CheckShortcut(shortcuts.potionEffects, prevExtra[41], DetailFeature::PotionEffects);
+        CheckShortcut(shortcuts.fov, prevExtra[42], DetailFeature::FovChanger);
+        CheckShortcut(shortcuts.paperDoll, prevExtra[43], DetailFeature::PaperDoll);
+        CheckShortcut(shortcuts.fogColor, prevExtra[44], DetailFeature::FogColor);
+        CheckShortcut(shortcuts.customInventory, prevExtra[45], DetailFeature::CustomInventory);
+        CheckShortcut(shortcuts.cameraTilt, prevExtra[46], DetailFeature::CameraTilt);
+        CheckShortcut(shortcuts.schematic, prevExtra[47], DetailFeature::Schematic);
+        CheckShortcut(shortcuts.inventoryHud, prevExtra[48], DetailFeature::InventoryHud);
         MinecraftDataProvider::SetItemCounterWanted(itemCounterEnabled);
+        if (inventoryHudEnabled) MinecraftDataProvider::WantInventoryHud();
+        SchematicUi::Tick();
         PollTimerKeys(gameActive);
-        UpdateCpsLimiter(gameActive);
+        PollMaterialsKey(gameActive);
         {
             // Debug Menu: its key shows / hides the debug screen (it never switches the module itself).
             static bool previousDebugKey = false;
@@ -21571,7 +26105,7 @@ int WINAPI WinMain(
         // process while it is installed, so other apps lag whenever this loop is busy. It is installed only
         // while the Zoom key is held and removed as soon as it is released.
         worldMapWheel = WorldMapOpen();
-        homeReplayHookWanted = !menuOpen && minecraftActive && overlayWindow && OnHomeScreen();
+        homeReplayHookWanted = HudRelease::kReplay && !menuOpen && minecraftActive && overlayWindow && OnHomeScreen();
         if (homeReplayHookWanted) {
             homeReplayScreenRect = HomeReplaysHitRect();   // overlay client pixels, as the hook maps the cursor
         } else homeReplayInput.Reset();
@@ -21600,8 +26134,16 @@ int WINAPI WinMain(
         }
         // Recording can always start mid-game; never while a replay plays back (it would record itself).
         const bool replayPlaying = ReplayPlayer::Active();
-        MinecraftDataProvider::SetReplayBuffer(!replayPlaying);
+        MinecraftDataProvider::SetReplayBuffer(HudRelease::kReplay && !replayPlaying);
         MinecraftDataProvider::SetHitEffect(hitEffectEnabled, hitEffectCrit, hitEffectMagic);
+        MinecraftDataProvider::SetBlockAnimation(blockAnimationEnabled, blockAnimationAmount);
+        SendPlayerTools();
+        MinecraftDataProvider::SetMotionBlur(MyClientMotionBlur::Active(motionBlurEnabled, MinecraftDataProvider::IsInWorld(),
+                                                                        MinecraftDataProvider::IsGameMenuOpen() || menuOpen,
+                                                                        MinecraftDataProvider::GameChatState() == 1),
+                                             static_cast<uint32_t>(motionBlurStrength));
+        MinecraftDataProvider::SetGameLanguageWatch(gameLanguageEnabled || (menuOpen && detailFeature == DetailFeature::GameLanguage));
+        TickGameLanguagePress();
         // A replay export reads the real game frames: Frame Generation pauses while it runs and comes back by itself
         // afterwards (the setting itself is not changed; 2026-11-12 user request).
         MinecraftDataProvider::SetFrameGen(liteEnabled && frameGenEnabled && !ExportRunning(), frameGenMultiplier, frameGenMethod, frameGenPacing);
@@ -21615,30 +26157,42 @@ int WINAPI WinMain(
         MinecraftDataProvider::SetEntityDistance(liteEnabled && liteEntityLimit ? (uint32_t)liteEntityDistance : 0u, false);
         {
             MyClientFeatures::OptimizeExtras extras;   // only while Optimization is on
+            extras.fastScreens = fastInventoryEnabled;   // on its own, not part of Optimization
             extras.noClouds = liteEnabled && liteClouds;
             extras.noSky = liteEnabled && liteNoSkyFull;
             extras.cullBehind = liteEnabled && liteCullBehind;
+            extras.cullWalls = liteEnabled && liteCullWalls;
+            extras.cullWallPlayers = extras.cullWalls && liteCullWallPlayers;
             extras.blockEntityBlocks = liteEnabled && liteBlockEntityLimit ? (uint32_t)liteBlockEntityDistance : 0u;
             extras.verticalRows = liteEnabled && liteVerticalLimit ? (uint32_t)liteVerticalRows : 0u;
             MinecraftDataProvider::SetOptimize(liteCullMobs, liteCullItems, liteCullMisc, liteEnabled && liteNoNameTags,
                                                liteEnabled && litePlayerLimit ? (uint32_t)litePlayerDistance : 0u,
-                                               liteEnabled,   // legacy optimization bit; native V-Sync OFF is honored independently
+                                               liteEnabled,   // the game's V-Sync OFF goes uncapped only while this is on (PresentPolicy.h)
                                                MyClientFeatures::EncodeOptimizeExtras(extras) |
                                                (liteEnabled && liteFpsLimit ? MyClientFeatures::EncodeFpsLimit((uint32_t)liteFpsLimitCode) : 0u));
+        }
+        if (const bool byPack = MinecraftDataProvider::FastScreensMissing(); byPack && !fastInventoryByPack)
+        {
+            fastInventoryByPack = true;   // this game version: the old way, for the rest of the session
+            if (fastInventoryEnabled) ApplyLite();
+        }
+        {
+            std::wstring failed;
+            if (ConfigSaver().TakeFailure(failed)) NotifySaveFailed(failed);
         }
         {
             static ULONGLONG lastTweak = 0;   // Windows settings on the game's process: about once a second
             if (GetTickCount64() - lastTweak >= 1000) { lastTweak = GetTickCount64(); ApplyProcessTweaks(); }
         }
         {
-            uint32_t hitboxRgb[4];
+            MinecraftDataProvider::HitboxLook look;
             for (int k = 0; k < 4; k++)
-            {
-                const COLORREF c = HitboxColor(k);
-                hitboxRgb[k] = hitboxColorIndex[k] <= 0 ? 0u
-                    : MyClientFeatures::HitboxCustom | (uint32_t)GetRValue(c) << 16 | (uint32_t)GetGValue(c) << 8 | GetBValue(c);
-            }
-            MinecraftDataProvider::SetHitboxRequested(hitboxEnabled && !menuOpen && !hudEditMode, (uint32_t)hitboxFilter, hitboxRgb);
+                look.colors[k] = hitboxColorIndex[k] <= 0 ? 0u : HitboxField(HitboxColor(k));
+            const auto line = [](const HitboxLine& l) { return l.on ? HitboxField(HitboxChosen(l.index, l.hsv, l.own)) : 0u; };
+            look.eye = line(hitboxLines[0]);
+            look.look = line(hitboxLines[1]);
+            look.periodMs = MyClientHitboxLook::PeriodMs(hitboxSpeed);
+            MinecraftDataProvider::SetHitboxRequested(hitboxEnabled && !menuOpen && !hudEditMode, (uint32_t)hitboxFilter, look);
         }
         MinecraftDataProvider::SetNametagRequested(
             nametagEnabled
@@ -21708,6 +26262,7 @@ int WINAPI WinMain(
             right;
 
 
+        bool repaintAsked = false;
         // Repaint pacing. Keys and mouse are still polled every 16 ms above, and clicks, drags and typing
         // repaint at once from the window messages; this timer only keeps things moving between them.
         // In game the HUD redraws ~60 times a second (keystrokes, hitboxes follow the camera); the menu,
@@ -21717,33 +26272,82 @@ int WINAPI WinMain(
             static int lastState = -1;
             const ULONGLONG now = GetTickCount64();
             const bool inWorld = MinecraftDataProvider::IsInWorld();
-            // A toast bar is moving: every frame, wherever the HUD is, so it glides (the menu's 50 ms made it jerky).
             const ULONGLONG interval =
-                !toasts.empty() ? 0 :
                 !minecraftActive ? 250 :
-                // The home screen's head turns and sways: ~30 frames a second while it is shown.
-                // (2026-11-03 user report: 30 a second looked jerky; now every loop pass, ~60 a second.)
-                (menuOpen && !hudEditMode && !replaysOpen && selectedCategory == MenuCategory::Home) ? 0 :
                 // A switch is sliding: every pass until it stops.
                 (menuOpen && now < switchAnimUntil) ? 0 :
+                // The home screen's beam moves: about 60 frames a second.
+                (menuOpen && now < homeAnimUntil) ? 16 :
                 (menuOpen && !hudEditMode) ? 50 :
                 (!menuOpen && !inWorld) ? 100 :
                 0;
             // Any change of what is on screen (menu opened / closed, editor, world joined or left, game back
             // in front) repaints at once, so the old picture never lingers for a slow interval.
             const int state = (minecraftActive ? 1 : 0) | (menuOpen ? 2 : 0) | (hudEditMode ? 4 : 0) | (inWorld ? 8 : 0);
-            if (interval == 0 || state != lastState || now - lastRepaint >= interval)
+            // While a toast bar moves the menu's own 50 ms frame waits (a whole Modules frame made the bar stutter).
+            const bool timedMenuFrame = minecraftActive && menuOpen && !hudEditMode && interval == 50;
+            const bool timedWaits = RepaintPolicy::TimedMenuFrameWaits(timedMenuFrame, !toasts.empty());
+            if (MenuScrolling() && state == lastState)
+            {
+                // At the monitor's rate, painted now rather than after the wait below.
+                const double at = ToastClockMs();
+                if (at >= menuScroll.next)
+                {
+                    menuScroll.next = std::max(menuScroll.next + menuScroll.period, at);
+                    lastRepaint = now;
+                    InvalidateRect(overlayWindow, nullptr, FALSE);
+                    UpdateWindow(overlayWindow);
+                }
+            }
+            else if (interval == 0 || state != lastState || (!timedWaits && now - lastRepaint >= interval))
             {
                 lastState = state;
                 lastRepaint = now;
+                toastOnlyPaint = false;
+                repaintAsked = true;
+                InvalidateRect(overlayWindow, nullptr, FALSE);
+            }
+            else if (!toasts.empty())
+            {
+                // A toast bar is moving: every pass, wherever the HUD is, so it glides (the menu's 50 ms made it
+                // jerky). With the menu open only the toasts are drawn again between the menu's own frames
+                // (2026-12-09 author report: redrawing the whole menu each time still made the bar stutter).
+                toastOnlyPaint = menuOpen;
+                repaintAsked = true;
                 InvalidateRect(overlayWindow, nullptr, FALSE);
             }
         }
 
 
-        Sleep(16);
+        // 16 ms, or less when a key is pressed (WM_INPUT, registered after the overlay window is made): the keys
+        // read above (G and the module shortcuts) act without waiting out the rest of the 16 ms.
+        // Also at once when the DLL says a new box is hovered (Shulker Preview's picture, TickShulkerSprite).
+        static HANDLE shulkerWake = nullptr;
+        static DWORD shulkerWakeFor = 0;
+        static ULONGLONG shulkerWakeTry = 0;
+        if (const DWORD pid = MinecraftDataProvider::GamePid(); pid != shulkerWakeFor || (!shulkerWake && shulkerEnabled))
+        {
+            const ULONGLONG now = GetTickCount64();
+            if (pid != shulkerWakeFor || now - shulkerWakeTry >= 2000)
+            {
+                if (shulkerWake) CloseHandle(shulkerWake);
+                shulkerWake = pid ? OpenEventW(SYNCHRONIZE, FALSE, MyClientCursorSprite::WakeEventName(pid).c_str()) : nullptr;
+                shulkerWakeFor = pid;
+                shulkerWakeTry = now;
+            }
+        }
+        // What this pass changed (a shortcut, a pressed key on Keystrokes, the camera) is painted now, not after the wait
+        // below (up to 16 ms later, test334). Nothing asked for = nothing painted.
+        const unsigned paintsBefore = overlayPaints;
+        UpdateWindow(overlayWindow);
+        if (OverlayCloak::PaintAnyway(overlayCloaked, repaintAsked, paintsBefore, overlayPaints))
+            SendMessageW(overlayWindow, WM_PAINT, 0, 0);
+        // The menu's lists scrolling: until the next frame is due; the wheel and clicks on the menu are seen at once.
+        const DWORD wait = MenuScrolling() ? (DWORD)std::clamp((int)(menuScroll.next - ToastClockMs()), 1, 16) : 16;
+        MsgWaitForMultipleObjects(shulkerWake ? 1 : 0, shulkerWake ? &shulkerWake : nullptr, FALSE, wait,
+                                  menuOpen ? QS_RAWINPUT | QS_MOUSEBUTTON : QS_RAWINPUT);
     }
 
-
+    ConfigSaver().Flush();
     return 0;
 }

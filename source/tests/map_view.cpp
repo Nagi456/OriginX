@@ -21,5 +21,10 @@ int main(){
  v.angle=3.141592653589793/2;p=v.Project(105,200);assert(std::abs(p.first)<0.001 && std::abs(p.second+10)<0.001);
  w=v.Unproject(p.first,p.second);assert(std::abs(w.first-105)<0.001 && std::abs(w.second-200)<0.001);
  assert(InCircle(0,0,10)&&!InCircle(10,10,10));
+ // Chunk grid on the world map: the block x (or z) of every chunk line in view, only when chunks are 6 px or more.
+ {auto lines=ChunkLines(-20.0,40.0,2.0);assert(lines.size()==4 && lines[0]==-16 && lines[3]==32);
+  assert(ChunkLines(1.0,15.0,2.0).empty());
+  assert(ChunkLines(-1000.0,1000.0,0.3).empty());
+  assert(ChunkCoord(-1)==-1 && ChunkCoord(15)==0 && ChunkCoord(16)==1 && ChunkCoord(-16)==-1 && ChunkCoord(-17)==-2);}
  std::cout<<"map view ok\n";
 }

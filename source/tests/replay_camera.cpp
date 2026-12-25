@@ -149,6 +149,13 @@ int main()
         std::string error;
         assert(!FromJson("{\"schemaVersion\":1,\"keyframes\":[{\"t\":1e30,\"x\":0,\"y\":0,\"z\":0,\"pitch\":0,\"yaw\":0}]}", b, error));
     }
+    // Heap-backed numeric tokens keep strtod's end pointer alive until validation.
+    {
+        std::vector<Keyframe> parsed;
+        std::string error;
+        assert(FromJson("{\"schemaVersion\":1,\"keyframes\":[{\"t\":0,\"x\":1.2345678901234567890123456789,\"y\":64,\"z\":0,\"pitch\":0,\"yaw\":0}]}", parsed, error));
+        assert(parsed.size() == 1 && Near(parsed[0].pose.x, 1.23456789f));
+    }
     std::puts("replay camera ok");
     return 0;
 }

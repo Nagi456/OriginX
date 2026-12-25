@@ -11,7 +11,7 @@
 #include "SignatureDump.h"
 #include "GameImageDump.h"
 #include "GameSymbols.h"
-#include "ll/api/memory/Hook.h"
+#include "OwnHook.h"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -33,7 +33,7 @@
 
 namespace {
 const char* const kListed[] = {
-#include "GameSymbolList.inc"
+#include <GameSymbolList.inc>
 };
 
 struct Section
@@ -322,7 +322,7 @@ uintptr_t PreLoaderResolve(const std::string& name)
 void Resolve(const Snapshot& shot, Entry& entry)
 {
     void* address = nullptr;
-    try { address = ll::memory::SymbolView{entry.name.c_str()}.resolve(true); } catch (...) { address = nullptr; }
+    try { address = MyClientGame::Symbol{entry.name.c_str()}.Resolve(); } catch (...) { address = nullptr; }
     const auto found = reinterpret_cast<uintptr_t>(address);
     entry.at = 0;
     entry.resolved = 0;
@@ -635,7 +635,7 @@ void StartSignatureDump(std::string gameVersion, std::function<void(const std::s
 // On 26.51 LeviLamina's symbol lookup gives PreLoader's jump stub, not the game's function, and the stub cannot
 // be followed. LeviLamina's own hook can: it patches the real function. So, once, with the folder
 // %LOCALAPPDATA%\MyClient\dumps present: every name MyClient uses (and the game functions LeviLamina.dll itself
-// imports) is hooked through LeviLamina for a moment with a pass-through thunk, the function start in the game
+// imports) is hooked for a moment with a pass-through thunk, the function start in the game
 // whose first bytes changed is noted, and the hook is taken off again. Written to
 // dumps\addresses-<game>-<exe timestamp>.txt (name, how, RVA); tools/make_rva_table.py puts them in the table.
 namespace {
@@ -794,9 +794,7 @@ void FindRealAddresses(const std::string& gameVersion, const std::function<void(
         const auto base = reinterpret_cast<const uint8_t*>(game);
         const uintptr_t imageStart = reinterpret_cast<uintptr_t>(game), imageEnd = imageStart + nt->OptionalHeader.SizeOfImage;
         FunctionStarts starts = ReadStarts(game);
-        // One pass-through thunk for every hook: jmp [rip+0] to the trampoline LeviLamina writes into its slot.
-        auto* thunk = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-        if (!thunk || starts.rva.empty())
+        if (starts.rva.empty())
         {
             if (log) log("Real addresses: not written (no thunk memory or no function list)");
             return;
@@ -805,7 +803,7 @@ void FindRealAddresses(const std::string& gameVersion, const std::function<void(
         size_t direct = 0, hooked = 0, own = 0, missing = 0, unclear = 0;
         for (const std::string& name : names)
         {
-            void* address = ll::memory::SymbolView{name}.resolve(true);
+            void* address = MyClientGame::Symbol{name.c_str()}.Resolve();
             if (!address)
                 for (const auto& [importName, slot] : imported)
                     if (importName == name) { address = slot; break; }
@@ -827,11 +825,18 @@ void FindRealAddresses(const std::string& gameVersion, const std::function<void(
             else if (!IsCode(address) || name.rfind("??_7", 0) == 0) { how = "not code"; ++unclear; }
             else
             {
-                std::memset(thunk, 0, 16);
-                thunk[0] = 0xFF; thunk[1] = 0x25;   // jmp qword ptr [rip+0]; the 8 bytes after it are the slot
-                auto slot = reinterpret_cast<void**>(thunk + 6);
-                if (ll::memory::hook(address, thunk, slot, ll::memory::HookPriority::Normal, true) != 0)
+                // An in-flight call may still use this thunk after the target is restored.
+                auto* thunk = static_cast<uint8_t*>(VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+                if (!thunk)
                 {
+                    if (log) log("Real addresses: not written (no thunk memory or no function list)");
+                    return;
+                }
+                thunk[0] = 0xFF; thunk[1] = 0x25; thunk[2] = 2;   // jmp qword ptr [rip+2]
+                auto slot = reinterpret_cast<void**>(thunk + 8);
+                if (MyClientHook::Install(address, thunk, slot) != 0)
+                {
+                    VirtualFree(thunk, 0, MEM_RELEASE);
                     how = "hook failed";
                     ++unclear;
                 }
@@ -839,7 +844,12 @@ void FindRealAddresses(const std::string& gameVersion, const std::function<void(
                 {
                     const auto changed = Changed(starts, base);
                     const uintptr_t viaTrampoline = changed.empty() ? StartFromTrampoline(static_cast<const uint8_t*>(*slot), imageStart, imageEnd) : 0;
-                    ll::memory::unhook(address, thunk, true);
+                    if (!MyClientHook::DisableDiagnostic(address))
+                    {
+                        // Keep the working trampoline and stop probing if the target could not be restored.
+                        ++unclear;
+                        break;
+                    }
                     if (changed.size() == 1)
                     {
                         std::snprintf(rva, sizeof(rva), "0x%X", starts.rva[changed[0]]);
@@ -863,7 +873,6 @@ void FindRealAddresses(const std::string& gameVersion, const std::function<void(
             }
             body += name + "\t" + how + "\t" + rva + "\n";
         }
-        VirtualFree(thunk, 0, MEM_RELEASE);
         std::ofstream out(path, std::ios::binary);
         out << "# MyClient real addresses: game " << gameVersion << ", executable timestamp 0x" << stamp << "\n"
             << "# name <tab> how (direct = the lookup gave the game's code, hooked = found by LeviLamina's hook, data, "

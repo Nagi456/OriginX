@@ -13,6 +13,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
+#include "ComLifetime.h"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -214,17 +215,17 @@ inline std::wstring Widen(const std::string& s) {
 
 // A skin PNG as straight (not premultiplied) RGBA. False unless it is a classic skin shape.
 inline bool LoadPng(const fs::path& path, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h) {
-    static const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) || true;
-    (void)com;
-    IWICImagingFactory* factory = nullptr;
-    IWICBitmapDecoder* decoder = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    IWICBitmapSource* converted = nullptr;
+    MyClientLifetime::ComApartment apartment;
+    if (!apartment.Usable()) return false;
+    MyClientLifetime::ReleasePtr<IWICImagingFactory> factory;
+    MyClientLifetime::ReleasePtr<IWICBitmapDecoder> decoder;
+    MyClientLifetime::ReleasePtr<IWICBitmapFrameDecode> frame;
+    MyClientLifetime::ReleasePtr<IWICBitmapSource> converted;
     bool ok = false;
-    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
-        SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) &&
-        SUCCEEDED(decoder->GetFrame(0, &frame)) &&
-        SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppRGBA, frame, &converted))) {
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_IWICImagingFactory, reinterpret_cast<void**>(factory.Put()))) &&
+        SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.Put())) &&
+        SUCCEEDED(decoder->GetFrame(0, frame.Put())) &&
+        SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppRGBA, frame.Get(), converted.Put()))) {
         UINT iw = 0, ih = 0;
         if (SUCCEEDED(converted->GetSize(&iw, &ih)) && iw >= 64 && iw <= MyClientSkin::MaxSide && iw % 64 == 0 && (ih == iw || ih == iw / 2)) {
             rgba.assign(static_cast<size_t>(iw) * ih * 4, 0);
@@ -232,10 +233,6 @@ inline bool LoadPng(const fs::path& path, std::vector<uint8_t>& rgba, uint32_t& 
             w = iw; h = ih;
         }
     }
-    if (converted) converted->Release();
-    if (frame) frame->Release();
-    if (decoder) decoder->Release();
-    if (factory) factory->Release();
     if (!ok) { rgba.clear(); w = h = 0; }
     return ok;
 }

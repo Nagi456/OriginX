@@ -6,18 +6,19 @@ from PIL import Image
 
 source = Path(__file__).resolve().parents[1]
 # The client's own logo (assets/logo-mark.png), high resolution (user decision 2026-11-18). The page is 1024x1024,
-# so each of the 16x16 cells is 64x64 and the game draws the mark that much finer than a 16x16 cell. The logo fills a
-# 44x44 box in rows 14-57 of its cell, the same share of the cell as the old 10x10 mark in rows 4-13, so it stays
-# about as tall as the letters (r57-test55: a mark filling the cell was taller than the name).
+# so each of the 16x16 cells is 64x64 and the game draws the mark that much finer than a 16x16 cell.
+# 2026-12-09 author screenshot: the old 44x44 box in rows 14-57 was taller than the name, sat lower than it, and the
+# game gives the glyph its whole cell, so a wide gap followed it. The logo now fills a 32x32 box in rows 11-42
+# (about the letters' height, centred on them) at the right of its cell, next to the name (author picked "B").
 CELL = 64
-BOX = 44
+BOX = 32
 page = Image.new("RGBA", (16 * CELL, 16 * CELL))
 logo = Image.open(source / "assets" / "logo-mark.png").convert("RGBA")
 logo = logo.crop(logo.getbbox())
 scale = BOX / max(logo.size)
 logo = logo.resize((max(1, round(logo.width * scale)), max(1, round(logo.height * scale))), Image.LANCZOS)
-x0 = 2 + (BOX - logo.width) // 2
-y0 = 15 * CELL + 14 + (BOX - logo.height) // 2
+x0 = CELL - 2 - BOX + (BOX - logo.width) // 2
+y0 = 15 * CELL + 11 + (BOX - logo.height) // 2
 page.alpha_composite(logo, (x0, y0))
 
 png = BytesIO()

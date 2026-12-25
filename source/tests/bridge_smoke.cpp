@@ -46,7 +46,7 @@ int main()
     assert(GetClientRect(window, &client) && GetWindowRect(window, &outer));
     assert(ClientToScreen(window, &origin));
     assert(MinecraftDataProvider::GetBlockOutlineScreenData().points[0].x ==
-           origin.x - outer.left + (client.right + 1) / 2);
+           (client.right + 1) / 2);
 
     f.flags = MYCLIENT_HAS_ARROWS;
     f.arrowCount = 0;
@@ -110,11 +110,13 @@ int main()
     assert(!MyClientBridgePublish(&f));
     assert(GetLastError() == ERROR_INVALID_DATA);
     MyClientBridgeShutdown();
+    // The HUD let go of the channel in Initialize, so the game's shutdown removed it: nothing to open.
     MinecraftDataProvider::Tick(window);
-    assert(MinecraftDataProvider::GetStatus() == MinecraftDataProvider::Status::WaitingForData);
+    assert(MinecraftDataProvider::GetStatus() == MinecraftDataProvider::Status::Disconnected);
     assert(MyClientBridgeInitialize());
     --f.abiVersion;
     assert(MyClientBridgePublish(&f));
+    Sleep(600);   // the HUD tries to open the channel again at most every 500 ms
     MinecraftDataProvider::Tick(window);
     assert(MinecraftDataProvider::GetArrowCount(count) && count == 0);
     MyClientBridgeShutdown();

@@ -54,14 +54,14 @@ describe("PUT /publish", () => {
     expect(Object.keys((env.FILES as ReturnType<typeof memoryBucket>).puts)).toEqual([]);
   });
 
-  it("only writes under stable/, early/, test/ and launcher/ with plain names", async () => {
+  it("only writes under stable/, early/ and test/ with plain names", async () => {
     for (const path of ["/publish/other/x", "/publish/stable/a%2Fb", "/publish/stable//x", "/publish/stable/a%20b"]) {
       expect((await put(path, "x")).res.status, path).toBe(400);
     }
     expect((await put("/publish/early/catalog.json", "{}")).res.status).toBe(201);
     expect((await put("/publish/test/myclient-26.51.1-r54-test1/x.dll", "dll")).res.status).toBe(201);
     expect((await put("/publish/beta/catalog.json", "{}")).res.status, "beta/ is gone").toBe(400);
-    expect((await put("/publish/launcher/MyClientLauncher.exe", "exe")).res.status).toBe(201);
+    expect((await put("/publish/launcher/MyClientLauncher.exe", "exe")).res.status, "the site has no copy of its own").toBe(400);
   });
 });
 
@@ -77,15 +77,15 @@ describe("only the release branches publish outside test/ (RELEASE_REFS)", () =>
   const work = { workflow_ref: "Nagi456/MyClient/.github/workflows/build-release.yml@refs/heads/codex/a", ref: "refs/heads/codex/a" };
   const pr = { workflow_ref: "Nagi456/MyClient/.github/workflows/build-release.yml@refs/pull/3/merge", ref: "refs/pull/3/merge" };
 
-  it("main may write stable/, early/ and launcher/ (default RELEASE_REFS)", async () => {
-    for (const key of ["stable/catalog.json", "early/catalog.json", "launcher/MyClientLauncher.exe"])
+  it("main may write stable/ and early/ (default RELEASE_REFS)", async () => {
+    for (const key of ["stable/catalog.json", "early/catalog.json", "stable/launcher/65/MyClientLauncher.exe"])
       expect((await oidcPut("/publish/" + key, main)).status, key).toBe(201);
   });
 
   it("a work branch or a pull request may write test/ but nothing public", async () => {
     for (const from of [work, pr]) {
       expect((await oidcPut("/publish/test/myclient-26.51.1-r9-test1/a.dll", from)).status).toBe(201);
-      for (const key of ["stable/catalog.json", "early/catalog.json", "launcher/MyClientLauncher.exe", "stable/launcher.json"]) {
+      for (const key of ["stable/catalog.json", "early/catalog.json", "stable/launcher/65/MyClientLauncher.exe", "stable/launcher.json"]) {
         const res = await oidcPut("/publish/" + key, from);
         expect(res.status, key).toBe(403);
         expect(await res.text()).toContain("refs/heads/main");
@@ -106,7 +106,8 @@ describe("only the release branches publish outside test/ (RELEASE_REFS)", () =>
 
 describe("channel files are immutable", () => {
   const key = "test/myclient-26.51.1-r54-test1/runtime.lock.json";
-  it("a file of a test/early build can be uploaded again only with the same bytes (409 otherwise)", async () => {
+  it.each(["test", "stable"])("a file of a %s build can be uploaded again only with the same bytes (409 otherwise)", async (channel) => {
+    const key = `${channel}/myclient-26.51.1-r54/runtime.lock.json`;
     const env = testEnv({ PUBLISH_KEY: KEY, FILES: memoryBucket() });
     expect((await put("/publish/" + key, "lock", { env })).res.status).toBe(201);
     expect((await put("/publish/" + key, "lock", { env })).res.status).toBe(201);
@@ -115,14 +116,46 @@ describe("channel files are immutable", () => {
     expect(new TextDecoder().decode((env.FILES as ReturnType<typeof memoryBucket>).puts[key])).toBe("lock");
   });
 
-  it("the lists (catalog.json) may be replaced, and stable/ is not affected by this rule", async () => {
+  it.each(["test", "early", "stable"])("preserves existing %s files without attempting a put", async (channel) => {
+    const existingKey = key.replace("test/", channel + "/");
+    const bucket = memoryBucket({ [existingKey]: "lock" });
+    const env = testEnv({ PUBLISH_KEY: KEY, FILES: bucket });
+    expect((await put("/publish/" + existingKey, "other bytes", { env })).res.status).toBe(409);
+    expect((await put("/publish/" + existingKey, "lock", { env })).res.status).toBe(201);
+    expect(bucket.puts[existingKey]).toBeUndefined();
+    expect(await (await bucket.get(existingKey))?.text()).toBe("lock");
+  });
+
+  it("the launcher's exe of a published build never changes, its source zip neither", async () => {
+    for (const file of ["MyClientLauncher.exe", "OriginX-source.zip"]) {
+      const bucket = memoryBucket({ [`stable/launcher/42/${file}`]: "signed build" });
+      const env = testEnv({ PUBLISH_KEY: KEY, FILES: bucket });
+      expect((await put(`/publish/stable/launcher/42/${file}`, "something else", { env })).res.status).toBe(409);
+      expect((await put(`/publish/stable/launcher/65/${file}`, "a new build", { env })).res.status).toBe(201);
+    }
+  });
+
+  it("the lists of the general release are replaced in place", async () => {
+    for (const name of ["catalog.json", "launcher.json", "versions.json", "catalog.json.sig", "launcher.json.sig", "versions.json.sig"]) {
+      const env = testEnv({ PUBLISH_KEY: KEY, FILES: memoryBucket({ [`stable/${name}`]: "old" }) });
+      expect((await put(`/publish/stable/${name}`, "new", { env })).res.status).toBe(201);
+    }
+  });
+
+  it.each(["test", "early", "stable"])("creates a missing %s file", async (channel) => {
+    const newKey = key.replace("test/", channel + "/");
+    const bucket = memoryBucket();
+    const env = testEnv({ PUBLISH_KEY: KEY, FILES: bucket });
+    expect((await put("/publish/" + newKey, "lock", { env })).res.status).toBe(201);
+    expect(await (await bucket.get(newKey))?.text()).toBe("lock");
+  });
+
+  it("the lists (catalog.json) may be replaced", async () => {
     const env = testEnv({ PUBLISH_KEY: KEY, TEST_MANIFEST_KEY: TEST_KEY, FILES: memoryBucket() });
     expect((await put("/publish/test/catalog.json", '{"schemaVersion":1,"sequence":1,"versions":[]}', { env })).res.status).toBe(201);
     expect((await put("/publish/test/catalog.json", '{"schemaVersion":1,"sequence":2,"versions":[]}', { env })).res.status).toBe(201);
     expect((await put("/publish/early/catalog.json", '{"sequence":1}', { env })).res.status).toBe(201);
     expect((await put("/publish/early/catalog.json", '{"sequence":2}', { env })).res.status).toBe(201);
-    expect((await put("/publish/stable/x/y", "1", { env })).res.status).toBe(201);
-    expect((await put("/publish/stable/x/y", "2", { env })).res.status).toBe(201);
   });
   it("a list's signature (catalog.json.sig) may be replaced with its list; the test one only by the Worker", async () => {
     const env = testEnv({ PUBLISH_KEY: KEY, FILES: memoryBucket() });
@@ -231,4 +264,23 @@ describe("GET /publish (a workflow reads the last list of a channel)", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe('{"sequence":2}');
   });
+});
+
+
+it("atomically accepts only one body for simultaneous immutable uploads", async () => {
+  const env = testEnv({ PUBLISH_KEY: KEY, FILES: memoryBucket() });
+  const originalPut = env.FILES.put.bind(env.FILES);
+  let writes = 0;
+  let release!: () => void;
+  const bothReady = new Promise<void>(resolve => { release = resolve; });
+  env.FILES.put = async (key, body, options) => {
+    if (++writes === 2) release();
+    await bothReady;
+    return originalPut(key, body, options);
+  };
+  const path = "/publish/test/race/file.dll";
+  const replies = await Promise.all([put(path, "one", { env }), put(path, "two", { env })]);
+  expect(replies.map(r => r.res.status).sort()).toEqual([201, 409]);
+  const stored = await env.FILES.get("test/race/file.dll");
+  expect(await new Response(stored?.body).text()).toBe(replies[0].res.status === 201 ? "one" : "two");
 });

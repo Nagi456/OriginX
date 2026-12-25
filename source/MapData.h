@@ -20,8 +20,16 @@ inline uint32_t Shade(uint32_t rgb,int height,int north,unsigned water) {
 }
 inline int TileOf(int v) {return v/TileSize-(v%TileSize<0);}
 inline int InTile(int v) {int r=v%TileSize;return r<0?r+TileSize:r;}
-inline std::string WorldKey(std::string name,std::string_view server) {
- if(!server.empty()) name+="@"+std::string(server);
+// This PC's own address (127.x.x.x, localhost, ::1). The game reports it for your own world only some of the time.
+inline bool LoopbackServer(std::string_view s) {
+ std::string l(s);for(char& c:l)if(c>='A'&&c<='Z')c=char(c+32);
+ if(l=="localhost"||l=="::1"||l=="[::1]")return true;
+ if(l.size()<=4||l.compare(0,4,"127.")!=0)return false;
+ for(char c:l)if(!((c>='0'&&c<='9')||c=='.'))return false;
+ return true;
+}
+// A name made safe as a Windows folder name.
+inline std::string SafeFolderName(std::string name) {
  for(char& c:name) if(static_cast<unsigned char>(c)<=32 || std::string_view("<>:\"/\\|?*").find(c)!=std::string_view::npos)c='_';
  for(size_t i=0;i<name.size() && name[i]=='.';++i)name[i]='_';
  if(name.size()>120) {size_t n=120;while(n && (static_cast<unsigned char>(name[n])&0xc0)==0x80)--n;name.resize(n);}
@@ -32,6 +40,26 @@ inline std::string WorldKey(std::string name,std::string_view server) {
  const bool device=stem=="CON"||stem=="PRN"||stem=="AUX"||stem=="NUL"||
   (stem.size()==4&&(stem.compare(0,3,"COM")==0||stem.compare(0,3,"LPT")==0)&&stem[3]>='1'&&stem[3]<='9');
  return device?"_"+name:name;
+}
+// A world's map folder: its name, and the server's address unless it is this PC (2026-12-05: one world was split
+// into "<world>" and "<world>@127.0.0.1"; MapMerge.h brings such folders back together).
+inline std::string WorldKey(std::string name,std::string_view server) {
+ if(!server.empty() && !LoopbackServer(server)) name+="@"+std::string(server);
+ return SafeFolderName(std::move(name));
+}
+// The folder name before 2026-12-05, when this PC's own address was kept too.
+inline std::string LegacyWorldKey(std::string name,std::string_view server) {
+ if(!server.empty()) name+="@"+std::string(server);
+ return SafeFolderName(std::move(name));
+}
+// A tile file that is not a tile is kept beside it as .bad (then .bad2 ...), never deleted.
+inline bool MoveTileAside(const std::filesystem::path& from){
+ for(int n=0;n<100;++n){
+  auto to=from;to+=n?".bad"+std::to_string(n+1):std::string(".bad");std::error_code ec;
+  if(std::filesystem::exists(to,ec)||ec)continue;
+  std::filesystem::rename(from,to,ec);return !ec;
+ }
+ return false;
 }
 // The game's save-folder id (minecraftWorlds\<id>): letters, digits, + = - _ only, so it is safe as a path part.
 inline bool ValidLevelId(std::string_view id) {
@@ -58,52 +86,46 @@ inline uint32_t FallbackColor(std::string_view name) {
  if(has("cactus")||has("sugar_cane")||has("reeds")||has("bamboo")||has("azalea")||has("moss")) return Rgb(0,124,0);
  return 0;
 }
+// The first block at or below y that has a map colour (glass, lanterns and other blocks with none are looked through,
+// as the game's own map does), within `steps` blocks and above minY; else FirstColouredNone. colourAt(y) -> rgb (0: none).
+inline constexpr int FirstColouredNone=-0x7fffffff;
+template<class ColourAt> int FirstColoured(int y,int minY,int steps,ColourAt colourAt) {
+ for(int down=0;down<steps && y>minY;++down,--y) if(colourAt(y)) return y;
+ return FirstColouredNone;
+}
 inline std::string DimensionName(int n) {return n==0?"overworld":n==1?"nether":n==2?"end":"dim"+std::to_string(n);}
-struct Face {unsigned type;const char* path;int x,y,w,h,imageW,imageH;bool enemy;};
-// Provisional vanilla face crops; unknown types are rendered as dots.
-inline constexpr Face kMobFaces[]={
- {32,"textures/entity/zombie/zombie",8,8,8,8,64,64,true},
- {33,"textures/entity/creeper/creeper",8,8,8,8,64,32,true},
- {34,"textures/entity/skeleton/skeleton",8,8,8,8,64,32,true},
- {35,"textures/entity/spider/spider",40,12,8,8,64,32,true},
- {36,"textures/entity/zombie_pigman",8,8,8,8,64,64,false},
- {37,"textures/entity/slime/slime",8,8,8,8,64,32,true},
- {38,"textures/entity/enderman/enderman",8,8,8,8,64,32,true},
- {40,"textures/entity/spider/cave_spider",40,12,8,8,64,32,true},
- {42,"textures/entity/magma_cube",8,8,8,8,64,32,true},
- {43,"textures/entity/blaze",8,8,8,8,64,32,true},
- {45,"textures/entity/witch",26,2,8,10,64,128,true},
- {47,"textures/entity/skeleton/wither_skeleton",8,8,8,8,64,32,true},
- {48,"textures/entity/guardian",16,16,12,12,64,64,true},
- {49,"textures/entity/guardian_elder",16,16,12,12,64,64,true},
- {10,"textures/entity/chicken",2,3,4,6,64,32,false},
- {11,"textures/entity/cow/cow",6,6,8,8,64,32,false},
- {12,"textures/entity/pig/pig",8,8,8,8,64,32,false},
- {13,"textures/entity/sheep/sheep",6,6,6,6,64,32,false},
- {14,"textures/entity/wolf/wolf",4,4,6,6,64,32,false},
- {15,"textures/entity/villager/villager",8,8,8,10,64,64,false},
- {16,"textures/entity/cow/mooshroom",6,6,8,8,64,32,false},
- {17,"textures/entity/squid",16,16,12,12,64,32,false},
- {18,"textures/entity/rabbit/brown",3,3,5,4,64,32,false},
- {19,"textures/entity/bat",6,6,6,6,64,64,false},
- {20,"textures/entity/iron_golem",8,8,8,10,128,128,false},
- {21,"textures/entity/snow_golem",8,8,8,8,64,64,false},
- {22,"textures/entity/ocelot",5,4,5,4,64,32,false},
- {28,"textures/entity/polarbear",7,7,7,7,128,64,false},
- {46,"textures/entity/horse/horse_white",0,13,5,5,64,64,false},
- {39,"textures/entity/silverfish",0,2,3,3,64,32,true}
-};
-inline const Face* FaceOf(uint32_t type) {for(auto const& f:kMobFaces)if(f.type==(type&255))return &f;return nullptr;}
+// The folder a dimension's map is saved in: the overworld's caves apart, so they never draw over the surface map.
+inline std::string StoreFolderName(int n,bool cave) {return DimensionName(n)+(cave && n==0?"-cave":"");}
 struct Tile {std::array<uint32_t,TileSize*TileSize> cells{};};
 inline void Write32(std::ostream& s,uint32_t v){for(int i=0;i<4;++i)s.put(static_cast<char>(v>>(8*i)));}
 inline uint32_t Read32(std::istream& s){uint32_t v=0;for(int i=0;i<4;++i)v|=uint32_t(static_cast<unsigned char>(s.get()))<<(8*i);return v;}
-inline bool LoadTile(const std::filesystem::path& path,Tile& out) {
- std::error_code ec;if(std::filesystem::file_size(path,ec)!=8+4*TileSize*TileSize || ec)return false;
- std::ifstream f(path,std::ios::binary);if(!f || Read32(f)!=TileMagic || Read32(f)!=TileVersion)return false;
- Tile tmp;for(auto& c:tmp.cells)c=Read32(f);if(!f)return false;out=tmp;return true;
+// Loaded: `out` holds the file. Missing: no file (a tile never explored). Corrupt: a file that is not a tile of this
+// format (wrong size, magic or version). Unreadable: the file is there but could not be read now (locked by another
+// program, a read error): the caller must not write over it.
+enum class TileLoad {Loaded,Missing,Corrupt,Unreadable};
+inline TileLoad LoadTileAt(const std::filesystem::path& path,Tile& out) {
+ constexpr size_t bytes=8+4*size_t(TileSize)*TileSize;
+ std::error_code ec;const bool there=std::filesystem::exists(path,ec);
+ if(ec)return TileLoad::Unreadable;
+ if(!there)return TileLoad::Missing;
+ const auto size=std::filesystem::file_size(path,ec);
+ if(ec)return TileLoad::Unreadable;
+ if(size!=bytes)return TileLoad::Corrupt;
+ std::ifstream f(path,std::ios::binary);if(!f)return TileLoad::Unreadable;
+ std::string data(bytes,'\0');f.read(data.data(),std::streamsize(bytes));if(!f || f.gcount()!=std::streamsize(bytes))return TileLoad::Unreadable;
+ // Little-endian 32-bit values, the same layout Write32 produces one byte at a time.
+ const auto at=[&](size_t i){const auto* b=reinterpret_cast<const unsigned char*>(data.data())+i*4;return uint32_t(b[0])|uint32_t(b[1])<<8|uint32_t(b[2])<<16|uint32_t(b[3])<<24;};
+ if(at(0)!=TileMagic || at(1)!=TileVersion)return TileLoad::Corrupt;
+ for(size_t i=0;i<out.cells.size();++i)out.cells[i]=at(i+2);
+ return TileLoad::Loaded;
 }
+inline bool LoadTile(const std::filesystem::path& path,Tile& out) {Tile tmp;if(LoadTileAt(path,tmp)!=TileLoad::Loaded)return false;out=tmp;return true;}
 inline bool SaveTile(const std::filesystem::path& path,const Tile& tile) {
- auto tmp=path;tmp+=".tmp";{std::ofstream f(tmp,std::ios::binary|std::ios::trunc);if(!f)return false;Write32(f,TileMagic);Write32(f,TileVersion);for(auto c:tile.cells)Write32(f,c);f.flush();if(!f)return false;}
+ // One buffer, one write (before: one put() per byte, ~1M calls per tile on the HUD thread). Same bytes as Write32.
+ std::string data;data.reserve(8+4*tile.cells.size());
+ const auto put=[&](uint32_t v){for(int i=0;i<4;++i)data.push_back(static_cast<char>(v>>(8*i)));};
+ put(TileMagic);put(TileVersion);for(auto c:tile.cells)put(c);
+ auto tmp=path;tmp+=".tmp";{std::ofstream f(tmp,std::ios::binary|std::ios::trunc);if(!f)return false;f.write(data.data(),std::streamsize(data.size()));f.flush();if(!f)return false;}
 #ifdef _WIN32
  // MoveFileExW atomically replaces an existing tile without deleting the old one first.
  return MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;

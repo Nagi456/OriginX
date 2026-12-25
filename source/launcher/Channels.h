@@ -103,6 +103,7 @@ struct AccountStatus {
     bool verified = false, supporter = false, moderator = false;
     Json early = nullptr, test = nullptr;
     std::string signatureProblem;   // "test: mismatch" when a channel list was dropped for its signature (no secrets)
+    std::string testLauncherProblem;
     std::optional<LauncherInfo> testLauncher;   // test accounts only, signature and channel checked (SelfUpdate.h)
 };
 
@@ -205,8 +206,9 @@ inline AccountStatus ParseStatus(const Json& body, const std::vector<SigningKey>
             status.early = VerifiedChannelCatalog(status.early, entry("early"), Channel::Early, keys, MinKeyFor("catalog/early"), problem);
             status.test = VerifiedChannelCatalog(status.test, entry("test"), Channel::Test, keys, MinKeyFor("catalog/test"), problem);
             if (!status.test.is_null() && body.contains("testLauncher"))
-                status.testLauncher = VerifiedTestLauncher(body.at("testLauncher"), keys, MinKeyFor("launcher/test"), problem);
-            status.signatureProblem = problem;
+                status.testLauncher = VerifiedTestLauncher(body.at("testLauncher"), keys, MinKeyFor("launcher/test"), status.testLauncherProblem);
+            // Retain the existing global stop on a failed test-launcher verification.
+            status.signatureProblem = status.testLauncherProblem.empty() ? problem : status.testLauncherProblem;
         }
         if (body.contains("token") && body.at("token").is_string() && body.at("token").get<std::string>().size() <= 2048)
             status.token = body.at("token").get<std::string>();

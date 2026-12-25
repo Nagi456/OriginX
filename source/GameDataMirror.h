@@ -4,17 +4,54 @@
 // cannot read Minecraft.Windows.exe there (it attaches instead), and the HUD, a normal process, could not read
 // data\resource_packs either, so every icon (Armor HUD, Shulker Preview, Block Details and its tool) was a letter.
 // The game process itself reads those files, so the DLL copies them to
-//   %LOCALAPPDATA%\MyClient\game-data\data\resource_packs\<pack>\...
+//   %LOCALAPPDATA%\MyClient\game-data\<key>\data\resource_packs\<pack>\...
 // (the same layout as the game folder: the HUD passes the mirror's root wherever it passed the game folder).
-// stamp.txt holds "<game folder>|<exe size>|<exe write time>"; it is written last, so a copy cut short is redone.
+// stamp.txt holds "<game folder>|<exe size>|<exe write time>"; an early or partial copy has a suffix and is redone next start.
 #include <string>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 #include <utility>
+#include <string_view>
+#include <limits>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <codecvt>
+#include <cwctype>
+#include <locale>
+#endif
 
 namespace MyClientGameData {
+
+// A complete published stamp, including intentionally usable early/partial copies.
+inline bool ValidStamp(std::string_view stamp) {
+    if (stamp.size() > 4096 || stamp.substr(0, 3) != "v4|") return false;
+    stamp.remove_prefix(3);
+    const auto pathEnd = stamp.find('|');
+    if (pathEnd == 0 || pathEnd == stamp.npos) return false;
+    if (stamp.substr(0, pathEnd).find_first_of("\r\n\0", 0, 3) != stamp.npos) return false;
+    stamp.remove_prefix(pathEnd + 1);
+    for (unsigned field = 0; field < 2; ++field) {
+        const auto end = stamp.find('|');
+        const auto number = stamp.substr(0, end);
+        uint64_t value = 0;
+        if (number.empty()) return false;
+        for (const unsigned char c : number) {
+            if (c < '0' || c > '9' || value > ((std::numeric_limits<uint64_t>::max)() - (c - '0')) / 10) return false;
+            value = value * 10 + c - '0';
+        }
+        if (!value) return false;
+        if (field == 0) {
+            if (end == stamp.npos) return false;
+            stamp.remove_prefix(end + 1);
+        } else {
+            return end == stamp.npos || stamp.substr(end) == "|early" || stamp.substr(end) == "|partial";
+        }
+    }
+    return false;
+}
 
 inline bool EndsWith(const std::string& s, const char* tail)
 {
@@ -73,6 +110,14 @@ inline std::string BrArchiveDir(const std::string& relInPack)
     return dir;
 }
 
+// Potion Effects: the game's effect pictures and their frame, and its letters.
+inline bool EffectArt(const std::string& rel)
+{
+    constexpr std::string_view ui = "textures/ui/";
+    if (rel == "font/default8.png" || rel == "textures/ui/hud_mob_effect_background.png") return true;
+    return StartsWith(rel, "textures/ui/") && EndsWith(rel, "_effect.png") && rel.find('/', ui.size()) == std::string::npos;
+}
+
 // Whether a file of a pack (path inside the pack, '/' separated, lower case) is copied.
 inline bool Wanted(const std::string& rel)
 {
@@ -83,13 +128,50 @@ inline bool Wanted(const std::string& rel)
     const bool picture = EndsWith(rel, ".png") || EndsWith(rel, ".tga");
     if (!picture) return false;
     if (StartsWith(rel, "textures/entity/") || StartsWith(rel, "textures/items/") || StartsWith(rel, "textures/blocks/")) return true;
-    return StartsWith(rel, "textures/ui/empty_armor_slot_");
+    return StartsWith(rel, "textures/ui/empty_armor_slot_") || EffectArt(rel);
+}
+
+inline bool Priority(const std::string& rel)
+{
+    return StartsWith(rel, "textures/items/") || StartsWith(rel, "textures/ui/empty_armor_slot") ||
+           StartsWith(rel, "textures/blocks/") || rel == "textures/item_texture.json" ||
+           rel == "textures/terrain_texture.json" || rel == "blocks.json" || EffectArt(rel);
+}
+
+inline std::string MirrorKey(std::wstring gameDir)
+{
+    const auto end = gameDir.find_last_not_of(L"\\/");
+    if (end == std::wstring::npos) return {};
+    gameDir.resize(end + 1);
+#ifdef _WIN32
+    const int length = static_cast<int>(gameDir.size());
+    const int lowerLength = LCMapStringW(LOCALE_INVARIANT, LCMAP_LOWERCASE, gameDir.data(), length, nullptr, 0);
+    if (!lowerLength) return {};
+    std::wstring lower(lowerLength, L'\0');
+    if (!LCMapStringW(LOCALE_INVARIANT, LCMAP_LOWERCASE, gameDir.data(), length, lower.data(), lowerLength)) return {};
+    const int byteCount = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, lower.data(), lowerLength, nullptr, 0, nullptr, nullptr);
+    if (!byteCount) return {};
+    std::string utf8(byteCount, '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, lower.data(), lowerLength, utf8.data(), byteCount, nullptr, nullptr))
+        return {};
+#else
+    for (wchar_t& c : gameDir) c = static_cast<wchar_t>(std::towlower(c));
+    const auto utf8 = std::wstring_convert<std::codecvt_utf8<wchar_t>, wchar_t>().to_bytes(gameDir);
+#endif
+    uint64_t hash = 14695981039346656037ull;
+    for (unsigned char c : utf8) {
+        hash ^= c;
+        hash *= 1099511628211ull;
+    }
+    std::string key(16, '0');
+    for (auto it = key.rbegin(); it != key.rend(); ++it, hash >>= 4)
+        *it = "0123456789abcdef"[hash & 15];
+    return key;
 }
 
 }  // namespace MyClientGameData
 
 #ifdef _WIN32
-#include <windows.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -97,7 +179,7 @@ inline bool Wanted(const std::string& rel)
 namespace MyClientGameData {
 namespace fs = std::filesystem;
 
-inline fs::path MirrorRoot()
+inline fs::path MirrorBase()
 {
     wchar_t base[MAX_PATH];
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
@@ -105,10 +187,39 @@ inline fs::path MirrorRoot()
     return fs::path(base) / L"MyClient" / L"game-data";
 }
 
+inline fs::path MirrorRoot(const std::wstring& gameDir)
+{
+    if (gameDir.empty()) return {};
+    const auto key = MirrorKey(gameDir);
+    const auto base = MirrorBase();
+    return key.empty() || base.empty() ? fs::path{} : base / key;
+}
+
 inline std::string ReadStamp(const fs::path& root)
 {
-    std::ifstream in(root / L"stamp.txt", std::ios::binary);
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    HANDLE file = CreateFileW((root / L"stamp.txt").c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    char bytes[4097]; DWORD read = 0;
+    const bool ok = ReadFile(file, bytes, sizeof(bytes), &read, nullptr) != FALSE;
+    CloseHandle(file);
+    const std::string stamp = ok ? std::string(bytes, read) : std::string();
+    return ValidStamp(stamp) ? stamp : std::string();
+}
+
+inline bool WriteStamp(const fs::path& root, const std::string& stamp) {
+    if (!ValidStamp(stamp)) return false;
+    const auto temp = root / (L"stamp-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(file, stamp.data(), static_cast<DWORD>(stamp.size()), &written, nullptr) &&
+              written == stamp.size() && FlushFileBuffers(file);
+    if (!CloseHandle(file)) ok = false;
+    if (ok) ok = MoveFileExW(temp.c_str(), (root / L"stamp.txt").c_str(),
+                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    if (!ok) DeleteFileW(temp.c_str());
+    return ok;
 }
 
 // True when this process can open a file under the game's packs (false on a protected GDK install).
@@ -135,11 +246,10 @@ inline bool HasLooseItemTextures(const std::wstring& root)
 // The copy comes first: it holds the loose files and the pictures taken out of __brarchive. A game
 // folder with a textures\items folder can still miss most pictures (2026-11-19, test59, 26.51.1:
 // MyClient\game\26.51.1 was chosen and empty_armor_slot_* and copper_chestplate were all missing).
-inline std::wstring TextureFolder(const std::wstring& gameDir)
+inline std::wstring TextureFolder(const std::wstring& gameDir, const fs::path& root, const std::string& stamp)
 {
-    const fs::path root = MirrorRoot();
     std::error_code ec;
-    if (!root.empty() && !ReadStamp(root).empty() && fs::is_directory(root / L"data" / L"resource_packs", ec))
+    if (!root.empty() && ValidStamp(stamp) && fs::is_directory(root / L"data" / L"resource_packs", ec))
         return root.wstring();
     return gameDir;
 }
