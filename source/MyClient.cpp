@@ -51,6 +51,8 @@
 #include "QuickCommands.h"
 #include "Presets.h"
 #include "ReplayLibrary.h"
+#include "PixelFont.h"
+#include "ReplayMouse.h"
 #include "ReplayLeave.h"
 #include "ReplayPlayer.h"
 #include "ReplayCamera.h"
@@ -598,9 +600,12 @@ MenuCategory selectedCategory =
 
 bool menuOpen = false;
 // While a recording plays (2026-11-12, user request): the mouse reaches the replay bar without the G menu. From the
-// recorded player's eyes always (nothing to look at with the mouse there), with the free camera while left Alt is
-// held. Only the bar is drawn, the menu stays closed (UpdateReplayBarMode).
+// recorded player's eyes always (nothing to look at with the mouse there), with the free camera after a press of left
+// Alt (ReplayMouse.h). Only the bar is drawn, the menu stays closed (UpdateReplayBarMode).
 bool replayBarMode = false;
+ReplayMouse::Latch replayMouse;
+int64_t replayScrubMs = -1;   // the progress line is held: the time under the mouse, -1 = not held
+int replayBarHot = -1;       // the button under the mouse, in the order of ReplayBarButtons
 uint64_t replayBarClickSeenAt = 0;   // the overlay got the bar click as a message (the polling fallback skips it)
 // A key the bar does not use, pressed while the bar had the keyboard (Esc, T, F5...): the game gets it back
 // (review 2026-11-12: from the eyes the game never saw Esc or the chat key). The bar steps aside for a moment.
@@ -4910,21 +4915,14 @@ void DrawItemCounterBox(HDC hdc, const MyClientItemCount::Shared& data, POINT cu
 
 // Shulker Preview's popup, 176 x 79 GUI pixels of p pixels each, with its top-left at (x, y).
 // Width of a line in the game's pixel font (textures/font/default8.png) at `scale`, from the first lit pixel to the last.
+const PixelFont::Letter& PixelLetterOf(const ItemIcons::Image& atlas, wchar_t ch);
 int PixelFontWidth(std::wstring_view line, float scale)
 {
     const auto& atlas = JavaChatFont();
-    const int cell = atlas.w / 16;
-    if (!cell) return 0;
+    if (!atlas.w) return 0;
     int width = 0;
-    for (const wchar_t ch : line) {
-        if (ch < 33 || ch >= 127) { width += std::max(1, int(4 * scale)); continue; }
-        const int gx = (ch % 16) * cell, gy = (ch / 16) * cell;
-        int glyphWidth = 0;
-        for (int sy = 0; sy < 8; ++sy)
-            for (int sx = glyphWidth; sx < 8; ++sx)
-                if (atlas.bgra[size_t(gy + sy * cell / 8) * atlas.w + gx + sx * cell / 8] >> 24) glyphWidth = sx + 1;
-        width += std::max(1, int((glyphWidth + 1) * scale));
-    }
+    for (const wchar_t ch : line)
+        width += std::max(1, int((ch < 33 || ch >= 127 ? 4 : PixelLetterOf(atlas, ch).width + 1) * scale));
     return std::max(0, width - std::max(1, int(scale)));
 }
 
@@ -6504,7 +6502,7 @@ const ItemIcons::Image& JavaChatFont()
                 for (const auto* file : {L"default8.png", L"ascii.png"}) {
                     ItemIcons::Image candidate;
                     if (ItemIcons::DecodeWic((base / file).wstring(), candidate) &&
-                        candidate.w >= 16 && candidate.w == candidate.h && candidate.w % 16 == 0) {
+                        PixelFont::Find(candidate.bgra.data(), candidate.w, candidate.h).pitch) {
                         atlas = std::move(candidate);
                         return atlas;
                     }
@@ -6515,25 +6513,17 @@ const ItemIcons::Image& JavaChatFont()
     return atlas;
 }
 
-// Its letters as 8 x 8 squares: bit sx of row sy is lit. Read once for each font.
-struct PixelLetter { uint8_t rows[8]; uint8_t width; };
+// Its letters (PixelFont.h). Read once for each font.
+using PixelLetter = PixelFont::Letter;
 const PixelLetter& PixelLetterOf(const ItemIcons::Image& atlas, wchar_t ch)
 {
-    static PixelLetter letters[128]{};
+    static std::array<PixelLetter, 128> letters{};
     static uint64_t readFor = ~0ull;
     static int readWidth = 0;
     if (const auto revision = MinecraftDataProvider::GameTextureRevision(); revision != readFor || atlas.w != readWidth) {
         readFor = revision;
         readWidth = atlas.w;
-        const int cell = atlas.w / 16;
-        for (int c = 0; c < 128; ++c) {
-            PixelLetter& letter = letters[c] = {};
-            for (int sy = 0; cell && sy < 8; ++sy) for (int sx = 0; sx < 8; ++sx)
-                if (atlas.bgra[size_t((c / 16) * cell + sy * cell / 8) * atlas.w + (c % 16) * cell + sx * cell / 8] >> 24) {
-                    letter.rows[sy] |= uint8_t(1u << sx);
-                    letter.width = std::max<uint8_t>(letter.width, uint8_t(sx + 1));
-                }
-        }
+        letters = PixelFont::Read(atlas.bgra.data(), atlas.w, atlas.h, PixelFont::Find(atlas.bgra.data(), atlas.w, atlas.h));
     }
     return letters[ch & 127];
 }
@@ -9474,8 +9464,8 @@ struct ReplayBarLayout { RECT bar, track, pause, back15, back5, time, fwd5, fwd1
 ReplayBarLayout ReplayBarRects(int w, int h)
 {
     ReplayBarLayout l{};
-    const int bw = std::min(820, std::max(560, w - 40)), bh = 70, hint = 20;   // hint: the keys, inside the box (on the bare game their soft edges were pink)
-    const int x = (w - bw) / 2, y = h - bh - 26;
+    const int bw = std::min(820, std::max(560, w - 40)), bh = 70, hint = 26;   // hint: the keys, inside the box (on the bare game their soft edges were pink)
+    const int x = (w - bw) / 2, y = h - bh - 32;
     l.bar = {x, y, x + bw, y + bh + hint};
     l.track = {x + 16, y + 10, x + bw - 16, y + 18};
     int cx = x + 12;
@@ -9486,6 +9476,7 @@ ReplayBarLayout ReplayBarRects(int w, int h)
     l.fwd5 = next(48); l.fwd15 = next(48); l.speed = next(64); l.camera = next(92); l.edit = next(56); l.exit = next(76);
     return l;
 }
+std::array<RECT, 9> ReplayBarButtons(const ReplayBarLayout& l) { return {l.pause, l.back15, l.back5, l.fwd5, l.fwd15, l.speed, l.camera, l.edit, l.exit}; }
 
 std::wstring ReplaySpeedText(float speed);
 
@@ -9516,16 +9507,20 @@ void DrawReplayTimeline(HDC hdc, int w, int h)
     // progress
     const int tw = l.track.right - l.track.left;
     DrawRoundBox(hdc, l.track.left, l.track.top, tw, l.track.bottom - l.track.top, 4, RGB(70,70,80));
-    const double f = st.lengthMs ? std::min(1.0, (double)st.positionMs / (double)st.lengthMs) : 0.0;
+    const uint64_t at = replayScrubMs >= 0 ? (uint64_t)replayScrubMs : st.positionMs;
+    const double f = st.lengthMs ? std::min(1.0, (double)at / (double)st.lengthMs) : 0.0;
     if (f > 0) DrawRoundBox(hdc, l.track.left, l.track.top, std::max(8, (int)(tw * f)), l.track.bottom - l.track.top, 4, RGB(230,64,72));
+    const auto buttons = ReplayBarButtons(l);
     const auto button = [&](const RECT& r, const std::wstring& text, bool accent) {
-        DrawRoundBox(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, 10, accent ? RGB(230,64,72) : RGB(52,50,58));
+        const bool hot = replayBarHot >= 0 && EqualRect(&r, &buttons[replayBarHot]);
+        DrawRoundBox(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, 10,
+                     accent ? (hot ? RGB(250,98,105) : RGB(230,64,72)) : hot ? RGB(84,81,95) : RGB(52,50,58));
         DrawTextCentered(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, text, RGB(240,240,240), 13);
     };
     button(l.pause, st.paused ? L"\u25B6" : L"II", true);
     button(l.back15, L"-15", false); button(l.back5, L"-5", false);
     std::wstring clock = st.phase == ReplayPlayer::Phase::Playing || st.phase == ReplayPlayer::Phase::Finished
-        ? ReplayClock(st.positionMs) + L" - " + ReplayClock(st.lengthMs) : std::wstring(L"Joining...");
+        ? ReplayClock(at) + L" - " + ReplayClock(st.lengthMs) : std::wstring(L"Joining...");
     if (st.rewinding) clock = L"Rewinding...";
     else if (st.phase == ReplayPlayer::Phase::Finished) clock += L"  end";
     button(l.time, clock, false);
@@ -9534,12 +9529,13 @@ void DrawReplayTimeline(HDC hdc, int w, int h)
     button(l.camera, st.freeCamera ? L"Free cam" : L"Eyes view", false);
     button(l.edit, L"Edit", false);
     button(l.exit, L"Exit", true);
-    DrawTextSimple(hdc, l.bar.left + 16, l.bar.bottom - 20,
-                   menuOpen ? L"Click the bar. " + KeyName(shortcuts.menuKey) + L" closes the menu."
-                            : st.freeCamera ? KeyName(replayPauseKey) + L" pause   " + KeyName(replayPointKey) + L" camera point (" +
-                                                  KeyName(replayUndoKey) + L" undo)   Left/Right 5 s   Up/Down speed   Hold Alt: mouse   F1 hides all"
-                                            : KeyName(replayPauseKey) + L" pause   Left/Right 5 s (Shift 15 s)   Up/Down speed   Click the bar   F1 hides all",
-                   RGB(200,200,210), 11);
+    DrawTextSimple(hdc, l.bar.left + 16, l.bar.bottom - 24,
+                   menuOpen ? L"Click the bar     " + KeyName(shortcuts.menuKey) + L": close the menu"
+                   : !st.freeCamera ? L"Click the bar     " + KeyName(replayPauseKey) + L": pause     Left/Right: 5 s     F1: hide"
+                   : replayBarMode ? L"Click the bar     Alt: back to the camera     " + KeyName(replayPauseKey) + L": pause"
+                                   : L"Alt: click the bar     " + KeyName(replayPauseKey) + L": pause     " + KeyName(replayPointKey) +
+                                         L": camera point (" + KeyName(replayUndoKey) + L": undo)     F1: hide",
+                   RGB(214,214,224), 13);
 }
 
 // A click on the bar (overlay coordinates, the menu open); true when it was on it.
@@ -9554,8 +9550,7 @@ bool HandleReplayTimelineClick(int mx, int my)
     const ReplayPlayer::Status st = ReplayPlayer::Get();
     RECT track = l.track; InflateRect(&track, 0, 6);
     if (PtInRect(&track, p) && st.lengthMs)
-        ReplayPlayer::SeekTo((uint64_t)((double)std::clamp<int>(mx - l.track.left, 0, l.track.right - l.track.left) /
-                                        (double)std::max<LONG>(1, l.track.right - l.track.left) * (double)st.lengthMs));
+        replayScrubMs = (int64_t)ReplayMouse::TrackMs(mx, l.track.left, l.track.right, st.lengthMs);   // PollReplayBarMouse jumps once it is let go
     else if (PtInRect(&l.pause, p)) ReplayPlayer::SetPaused(!st.paused);
     else if (PtInRect(&l.back15, p)) JumpReplay(-15000);
     else if (PtInRect(&l.back5, p)) JumpReplay(-5000);
@@ -19195,6 +19190,7 @@ bool IsReplayBarOwnKey(int vk)
 void ForwardKeyFromReplayBar(int vk)
 {
     if (vk <= 0 || vk > 254 || IsReplayBarOwnKey(vk)) return;
+    replayMouse.Release();   // flying on, the chat...: the camera has the mouse again
     replayBarForwardKey = vk;
     replayBarSuspendUntil = GetTickCount64() + 400;
 }
@@ -19245,6 +19241,37 @@ void PollWorldMap(bool usable,bool blocked){
  if(changed || MinimapHud::cursor.x!=p.x || MinimapHud::cursor.y!=p.y){MinimapHud::cursor=p;InvalidateRect(overlayWindow,nullptr,FALSE);}
 }
 
+// Every HUD tick: the button under the mouse, and the progress line while it is held (the jump comes when it is let go:
+// going back starts the recording again).
+void PollReplayBarMouse()
+{
+    int hot = -1;
+    int64_t scrub = -1;
+    if ((replayBarMode || (menuOpen && !hudEditMode)) && ReplayPlayer::Active() && !ReplayEditorShown() && overlayWindow)
+    {
+        POINT p{};
+        RECT client{};
+        if (GetCursorPos(&p) && ScreenToClient(overlayWindow, &p) && GetClientRect(overlayWindow, &client))
+        {
+            const ReplayBarLayout l = ReplayBarRects(client.right, client.bottom);
+            const auto buttons = ReplayBarButtons(l);
+            for (int i = 0; i < (int)buttons.size(); ++i) if (PtInRect(&buttons[i], p)) hot = i;
+            if (replayScrubMs >= 0)
+            {
+                hot = -1;
+                if (GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+                    scrub = (int64_t)ReplayMouse::TrackMs(p.x, l.track.left, l.track.right, ReplayPlayer::Get().lengthMs);
+                else
+                    ReplayPlayer::SeekTo((uint64_t)replayScrubMs);
+            }
+        }
+    }
+    if (hot == replayBarHot && scrub == replayScrubMs) return;
+    replayBarHot = hot;
+    replayScrubMs = scrub;
+    if (overlayWindow) InvalidateRect(overlayWindow, nullptr, FALSE);
+}
+
 void UpdateReplayBarMode(bool usable)
 {
     if (replayBarForwardKey && minecraftWindow && GetForegroundWindow() == minecraftWindow)
@@ -19258,14 +19285,17 @@ void UpdateReplayBarMode(bool usable)
     }
     if (replayBarForwardKey && GetTickCount64() > replayBarSuspendUntil + 2000) replayBarForwardKey = 0;   // the game never came back
     if(MinimapHud::open)return;
-    bool want = false;
+    bool want = false, free = false;
+    if (!ReplayPlayer::Active()) replayMouse.Release();
     if (usable && !menuOpen && !hideAllUi && GetTickCount64() >= replayBarSuspendUntil && !replayBarForwardKey &&
         ReplayPlayer::Active() && MinecraftDataProvider::IsInWorld())
     {
         const ReplayPlayer::Status st = ReplayPlayer::Get();
         const bool shown = st.phase == ReplayPlayer::Phase::Playing || st.phase == ReplayPlayer::Phase::Finished;
-        want = shown && !st.rewinding && (!st.freeCamera || IsKeyDown(VK_LMENU) || replayEditorOpen);
+        want = shown && !st.rewinding && (!st.freeCamera || replayEditorOpen);
+        free = shown && !st.rewinding && !want;
     }
+    want = replayMouse.Tick(free, IsKeyDown(VK_LMENU), GetTickCount64()) || want;
     if (want == replayBarMode) return;
     replayBarMode = want;
     if (menuOpen) return;   // the G menu took over: it keeps the overlay and the mouse
@@ -20346,6 +20376,8 @@ LRESULT CALLBACK WindowProc(
             }
             else if (replayBarMode && HandleReplayTimelineClick(LOWORD(lParam), HIWORD(lParam)))
                 InvalidateRect(hwnd, nullptr, FALSE);
+            else if (replayBarMode)
+                replayMouse.Release();   // beside the bar
             return 0;
         }
 
@@ -21422,6 +21454,7 @@ int WINAPI WinMain(
         PollWorldMap(minecraftActive && !TypingInMenu() && !gameScreenOpen && !ExportRunning(),
                      TypingInMenu() || gameScreenOpen || ExportRunning());
         UpdateReplayBarMode(minecraftActive && !typingText && !gameScreenOpen);
+        PollReplayBarMouse();
 
         // A G still held when the game screen closes (e.g. the last letter typed in chat) must not open the menu.
         previousGState =
@@ -21466,7 +21499,7 @@ int WINAPI WinMain(
                     if (GetCursorPos(&cursor) && ScreenToClient(overlayWindow, &cursor))
                     {
                         if (replayEditorOpen) HandleEditorClickAt(cursor.x, cursor.y);
-                        else HandleReplayTimelineClick(cursor.x, cursor.y);
+                        else if (!HandleReplayTimelineClick(cursor.x, cursor.y)) replayMouse.Release();
                         InvalidateRect(overlayWindow, nullptr, FALSE);
                     }
                 }
