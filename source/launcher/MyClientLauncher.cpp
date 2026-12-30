@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <set>
 #include "AccountWin.h"   // before <windows.h>: it brings winsock2.h
+#include "BackArrow.h"
 #include "SocialLinks.h"
 #include <windows.h>
 #include <windowsx.h>
@@ -3884,6 +3885,26 @@ int SocialAt(int x, int y)
     for (int i = 0; i < SocialLinks::kCount; ++i) if (InRect(HomeSocialRect(i), x, y)) return i;
     return -1;
 }
+// A smooth one-colour shape, size x size: how much of each pixel it covers (SocialLinks.h, BackArrow.h).
+void DrawMask(HDC dc, const std::vector<uint8_t>& mask, int x, int y, int size, COLORREF ink)
+{
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof info.bmiHeader, size, -size, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits) { if (bitmap) DeleteObject(bitmap); return; }
+    for (size_t p = 0; p < mask.size(); ++p)
+    {
+        const uint32_t a = mask[p];
+        static_cast<uint32_t*>(bits)[p] = (a << 24) | (GetRValue(ink) * a / 255 << 16) | (GetGValue(ink) * a / 255 << 8) | (GetBValue(ink) * a / 255);
+    }
+    HDC source = CreateCompatibleDC(dc);
+    HGDIOBJ previous = SelectObject(source, bitmap);
+    AlphaBlend(dc, x, y, size, size, source, 0, 0, size, size, BLENDFUNCTION{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA});
+    SelectObject(source, previous);
+    DeleteDC(source);
+    DeleteObject(bitmap);
+}
 void DrawSocialLinks(HDC dc)
 {
     for (int i = 0; i < SocialLinks::kCount; ++i)
@@ -3892,25 +3913,9 @@ void DrawSocialLinks(HDC dc)
         const bool hot = i == socialHot;
         if (hot) FancyBox(dc, box, Sc(14), RGB(24, 36, 66), RGB(18, 28, 54), 0.92, ColAccent, 0.95);
         else FancyBox(dc, box, Sc(14), RGB(14, 20, 36), RGB(10, 15, 28), 0.80, RGB(255, 255, 255), 0.11);
-        const int size = Sc(23), x = (box.left + box.right - size) / 2, y = (box.top + box.bottom - size) / 2;
-        const auto mask = SocialLinks::Mask(i, size);
-        BITMAPINFO info{};
-        info.bmiHeader = {sizeof info.bmiHeader, size, -size, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
-        void* bits = nullptr;
-        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!bitmap || !bits) { if (bitmap) DeleteObject(bitmap); continue; }
-        const uint32_t r = hot ? 255 : 170, g = hot ? 255 : 183, b = hot ? 255 : 208;
-        for (size_t p = 0; p < mask.size(); ++p)
-        {
-            const uint32_t a = mask[p];
-            static_cast<uint32_t*>(bits)[p] = (a << 24) | (r * a / 255 << 16) | (g * a / 255 << 8) | (b * a / 255);
-        }
-        HDC source = CreateCompatibleDC(dc);
-        HGDIOBJ previous = SelectObject(source, bitmap);
-        AlphaBlend(dc, x, y, size, size, source, 0, 0, size, size, BLENDFUNCTION{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA});
-        SelectObject(source, previous);
-        DeleteDC(source);
-        DeleteObject(bitmap);
+        const int size = Sc(23);
+        DrawMask(dc, SocialLinks::Mask(i, size), (box.left + box.right - size) / 2, (box.top + box.bottom - size) / 2, size,
+                 hot ? RGB(255, 255, 255) : RGB(170, 183, 208));
     }
 }
 
@@ -4362,9 +4367,10 @@ void DrawNews(HDC dc)
     Txt(dc, Lang::T(L"更新のお知らせはまだありません。", L"No news yet."), MR(328, 52, 788, 30), font, ColMuted);
 }
 
-// Settings: one dark panel on the picture, "\u2190 Home", the title and text tabs (General, Versions, Logs, News).
+// Settings: one dark panel on the picture, the arrow back to Home (author, 2026-12-30: look A), the title and text tabs (General, Versions, Logs, News).
 RECT SettingsPanelRect() { return MR(154, 72, 840, 664); }
-RECT SettingsBackRect() { return MR(180, 94, 104, 38); }
+RECT SettingsBackRect() { return MR(180, 95, 38, 38); }
+bool backHot = false;   // the mouse is on it
 RECT SettingsTabRect(int i) { return MR(590 + i * 94, 96, 92, 36); }   // i = settingsTab
 
 void DrawSettingsScene(HDC dc, int width, int height)
@@ -4374,9 +4380,12 @@ void DrawSettingsScene(HDC dc, int width, int height)
     // Opaque ColPanel: the General page's real controls paint that colour around themselves.
     FancyBox(dc, SettingsPanelRect(), Sc(18), ColPanel, ColPanel, 1.0, RGB(255, 255, 255), 0.09, RGB(0, 0, 0), Sc(26), 0.55);
     const RECT back = SettingsBackRect();
-    SmoothBox(dc, back, Sc(10), RGB(22, 27, 40), RGB(40, 48, 66), true);
-    Txt(dc, Lang::T(L"\u2190 ホーム", L"\u2190 Home"), back, smallFont, RGB(196, 204, 218), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    Txt(dc, L"Settings", MR(300, 86, 280, 52), heading, RGB(255, 255, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (backHot) FancyBox(dc, back, Sc(11), RGB(24, 36, 66), RGB(18, 28, 54), 1.0, ColAccent, 0.95);
+    else FancyBox(dc, back, Sc(11), RGB(20, 28, 48), RGB(14, 21, 38), 1.0, RGB(255, 255, 255), 0.13);
+    const int arrow = Sc(20);
+    DrawMask(dc, BackArrow::Mask(arrow), (back.left + back.right - arrow) / 2 - Sc(1), (back.top + back.bottom - arrow) / 2, arrow,
+             backHot ? RGB(255, 255, 255) : RGB(223, 230, 245));
+    Txt(dc, L"Settings", MR(234, 88, 300, 50), homeButtonFont, RGB(255, 255, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     const RECT first = SettingsTabRect(0), last = SettingsTabRect(3);
     SmoothBox(dc, RECT{first.left - Sc(4), first.top - Sc(4), last.right + Sc(4), last.bottom + Sc(4)}, Sc(12), RGB(8, 11, 19), RGB(30, 37, 54), true);
     const wchar_t* names[4] = {L"General", L"Versions", L"Logs", L"News"};
@@ -4916,7 +4925,7 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
         case WM_MOUSEMOVE:
         case WM_MOUSELEAVE:
         {
-            // only Home's links answer to the mouse passing over them, and only while nothing lies on top of the page
+            // only Home's links and the way back from Settings answer to the mouse passing over them, and only while nothing lies on top of the page
             const bool home = message == WM_MOUSEMOVE && page == 0 && !scrolling && !channelMenuOpen && !offerRunning;
             const int hot = home ? SocialAt(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))) : -1;
             if (hot != socialHot)
@@ -4924,7 +4933,10 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
                 socialHot = hot;
                 for (int i = 0; i < SocialLinks::kCount; ++i) { const RECT box = HomeSocialRect(i); InvalidateRect(handle, &box, FALSE); }
             }
-            if (hot >= 0)
+            const bool back = message == WM_MOUSEMOVE && page == 1 && !scrolling &&
+                              InRect(SettingsBackRect(), static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            if (back != backHot) { backHot = back; const RECT box = SettingsBackRect(); InvalidateRect(handle, &box, FALSE); }
+            if (hot >= 0 || back)
             {
                 SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));   // the hand
                 TRACKMOUSEEVENT track{sizeof track, TME_LEAVE, handle, 0};
@@ -4983,7 +4995,7 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
                 if (InRect(HomeNormalLine(), x, y) && NormalSwitchOffered()) StartSwitch(selected.target.id, false);
                 return 0;
             }
-            if (InRect(SettingsBackRect(), x, y)) { GoTo(0); return 0; }
+            if (InRect(SettingsBackRect(), x, y)) { backHot = false; GoTo(0); return 0; }
             for (int i = 0; i < 4; i++)
                 if (InRect(SettingsTabRect(i), x, y)) { settingsTab = i; ShowPage(); return 0; }
             // The tab content is drawn shifted (kTabDx / kTabDy); its rects are authored at the old place.
