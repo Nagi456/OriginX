@@ -245,12 +245,6 @@ int main() {
     assert(CaptureOutcome(false, true) == CaptureResult::Failed);
     assert(CaptureOutcome(true, false) == CaptureResult::First);
     assert(CaptureOutcome(true, true) == CaptureResult::Pair);
-    // Optimization ON uncaps whenever the chain allows tearing, also with the game's V-Sync ON: with V-Sync OFF the
-    // game stalls with OBS's game capture (vanilla too), with V-Sync ON it does not, but stayed at 144 FPS
-    // (author 2026-12-15). Optimization OFF keeps the game's own rate; unsupported/exclusive chains never tear.
-    assert(MyClientPresentation::AllowNativeTearing(true, true));
-    assert(!MyClientPresentation::AllowNativeTearing(true, false));
-    assert(!MyClientPresentation::AllowNativeTearing(false, true));
     // Another app in front (author 2026-12-15: it got heavy while the game ran uncapped behind it): no uncap.
     assert(MyClientPresentation::UncapWanted(true, true));
     assert(!MyClientPresentation::UncapWanted(true, false));
@@ -286,7 +280,6 @@ int main() {
     assert(MyClientPresentation::ProxiedSyncInterval(1, 0, false) == 1);
     assert(MyClientPresentation::NativeSyncInterval(1, 0, true) == 0);
     assert(MyClientPresentation::NativeSyncInterval(1, 0, false) == 1);
-    assert(!MyClientPresentation::AddTearingToChain());
     {   // test348: with a capture tool the pictures go to Windows as with V-Sync on, whatever the game asks. The game's own
         // request with V-Sync off is interval 0 with DXGI_PRESENT_RESTART (0x4).
         const auto is = [](MyClientPresentation::Handover h, uint32_t sync, uint32_t flags) { return h.sync == sync && h.flags == flags; };
@@ -300,57 +293,6 @@ int main() {
         assert(is(ToScreen(0, 0x4, false, true), 0, 0x4));   // no capture tool: nothing changes
         assert(is(ToScreen(1, 0, false, false), 1, 0));
     }
-    // test256 mailbox: only uncapped (Optimization ON, in front), with proxies, without Frame Generation, and only
-    // when the game does not wait on the chain's own frame-latency object.
-    {
-        using MyClientPresentation::UseMailbox;
-        assert(UseMailbox(true, true, false, true));
-        assert(!UseMailbox(false, true, false, true));   // Optimization OFF or behind: the game's own sync
-        assert(!UseMailbox(true, false, false, true));   // no proxies: the game draws into the real buffers
-        assert(!UseMailbox(true, true, true, true));     // Frame Generation has its own presenter
-        assert(!UseMailbox(true, true, false, false));   // the game holds the real latency object
-        assert(!UseMailbox(true, true, false, true, true));   // test264: OBS's hook expects Present on the game's thread
-        assert(UseMailbox(true, true, false, true, false));
-    }
-    // The three mailbox slots: the game writes one, the newest waits in another, the presenter reads the third.
-    {
-        MyClientPresentation::MailboxSlots s;
-        auto distinct = [&] { return s.write != s.latest && s.write != s.read && s.latest != s.read && s.write < 3 && s.latest < 3 && s.read < 3; };
-        assert(distinct() && !s.fresh);
-        assert(!s.Take());                       // nothing new yet
-        const auto first = s.write;
-        assert(!s.Publish());                    // nothing replaced
-        assert(distinct() && s.fresh && s.latest == first);
-        assert(s.Take() && s.read == first && !s.fresh && distinct());
-        assert(!s.Take());                       // the same frame is not shown twice
-        const auto second = s.write;
-        assert(!s.Publish());
-        const auto third = s.write;
-        assert(s.Publish());                     // the second frame was never shown: replaced by the third
-        assert(s.Take() && s.read == third && s.read != second && distinct());
-        for (int i = 0; i < 50; i++) {           // the game never writes the slot the presenter reads
-            s.Publish();
-            if (i % 3 == 0) s.Take();
-            assert(distinct() && s.write != s.read);
-        }
-    }
-    // The game's Present waits until the GPU has finished its previous frame (one frame ahead at most).
-    assert(MyClientPresentation::MailboxWaitValue(0) == 0);
-    assert(MyClientPresentation::MailboxWaitValue(1) == 0);
-    assert(MyClientPresentation::MailboxWaitValue(7) == 6);
-    // test257: after a Present on OriginX's present queue the game's queue waits for that present (outside the mailbox,
-    // the order of one queue) or, behind the mailbox presenter, for the one two presents back (0 = nothing to wait for).
-    {
-        MyClientPresentation::PresentSignals signals;
-        assert(signals.GameWaits(false) == 0 && signals.GameWaits(true) == 0);
-        signals.Push(1);
-        assert(signals.GameWaits(false) == 1 && signals.GameWaits(true) == 0);
-        signals.Push(2);
-        signals.Push(3);
-        assert(signals.GameWaits(false) == 3 && signals.GameWaits(true) == 1);
-        signals.Push(4);
-        assert(signals.GameWaits(true) == 2);
-    }
     // Behind another app Windows does not hold a hidden window's presents to V-Sync (400-600 FPS there, author
     // 2026-12-15), so OriginX holds them to the display's rate; in front nothing is held.
     assert(MyClientPresentation::BackgroundWaitMs(true, 0.0, 144) == 0);
@@ -361,6 +303,49 @@ int main() {
     assert(std::fabs(MyClientPresentation::BackgroundWaitMs(false, 2.0, 100) - (1000.0 / MyClientPresentation::UnderScreenHz(100) - 2.0)) < 1e-9);
     assert(MyClientPresentation::BackgroundWaitMs(false, 12.0, 100) == 0);
     assert(std::fabs(MyClientPresentation::BackgroundWaitMs(false, 0.0, 0) - 1000.0 / MyClientPresentation::UnderScreenHz(60)) < 1e-9); // rate unknown: 60
+    // Optimization off, in front (author 2026-12-25: over 144 only when coming back from another program): for some seconds
+    // after a switch of windows Windows does not hold the presents, the game ran at 400-500 FPS.
+    {
+        // Runs `seconds` of game frames that come `frameMs(i)` after the last Present on their own; returns the FPS and the waits.
+        const auto play = [](MyClientPresentation::FrontHold& hold, double& now, double seconds, bool wanted, unsigned hz, auto frameMs, double& waited) {
+            const double from = now;
+            int frames = 0;
+            waited = 0;
+            for (; now - from < seconds * 1000.0; ++frames) {
+                now += frameMs(frames);
+                const double wait = hold.WaitMs(wanted, now, hz);
+                assert(wait >= 0 && wait < 20);
+                waited += wait;
+                now += wait;
+            }
+            return frames / seconds;
+        };
+        double now = 5000, waited = 0;
+        MyClientPresentation::FrontHold hold;
+        // Windows holds them (138.2, also with uneven frames and at the full rate): never a wait of OriginX's own.
+        play(hold, now, 60, true, 144, [](int) { return 1000.0 / 138.2; }, waited);
+        assert(waited == 0);
+        play(hold, now, 60, true, 144, [](int i) { return i % 2 ? 4.5 : 9.4; }, waited);
+        assert(waited == 0);
+        play(hold, now, 60, true, 144, [](int) { return 1000.0 / 144.0; }, waited);
+        assert(waited == 0);
+        // One late picture and the two behind it at once: still none.
+        play(hold, now, 20, true, 144, [](int i) { return i % 100 == 0 ? 21.0 : i % 100 < 3 ? 1.0 : 7.0; }, waited);
+        assert(waited == 0);
+        // Windows does not hold them: 2 ms a frame would be 500 FPS; the number stays under 144 from the first second on.
+        const double fps = play(hold, now, 4, true, 144, [](int) { return 2.0; }, waited);
+        assert(fps > 134 && fps < 144);
+        // Windows holds them again: OriginX's wait is gone after two seconds.
+        play(hold, now, 2.1, true, 144, [](int) { return 1000.0 / 138.2; }, waited);
+        play(hold, now, 30, true, 144, [](int) { return 1000.0 / 138.2; }, waited);
+        assert(waited == 0);
+        // Optimization on (or behind another app, where BackgroundWaitMs waits), or the rate unknown: nothing is held.
+        assert(play(hold, now, 2, false, 144, [](int) { return 2.0; }, waited) > 490 && waited == 0);
+        assert(play(hold, now, 2, true, 0, [](int) { return 2.0; }, waited) > 490 && waited == 0);
+        // Another screen.
+        const double sixty = play(hold, now, 4, true, 60, [](int) { return 2.0; }, waited);
+        assert(sixty > 56 && sixty < 61.5);
+    }
     // Bits 27..31 of command.autoRq, next to the other autoRq fields.
     assert(EncodeFrameGen(1, FrameGenMotion, true) == 0 && FrameGenMultiplierOf(0) == 1 && FrameGenPacingOf(0));
     assert(FrameGenMultiplierOf(EncodeFrameGen(2, FrameGenMotion, true)) == 2);

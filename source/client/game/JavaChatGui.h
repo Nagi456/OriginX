@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ClientInstance.h"
+#include "Inventory.h"
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -91,4 +92,14 @@ inline ScreenTexts Texts(const GuiData& gui)
             text(bytes + PopupText[ClientLayout::VersionIndex])};
 }
 
+}
+
+namespace MyClientGame {
+// The game's GUI scale (screen pixels per GUI pixel) x100; 0 when it cannot be read or is out of range.
+inline std::uint32_t GuiScale100(ClientInstance& client)
+{
+    const auto gui = JavaChatGui::Gui(client);
+    const float scale = gui.data ? InventoryLayout::Scale(*gui.data) : 0.0f;
+    return scale >= 1.0f && scale <= 10.0f ? static_cast<std::uint32_t>(scale * 100.0f + 0.5f) : 0;
+}
 }

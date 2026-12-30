@@ -15,7 +15,11 @@
 //
 // No sockets here: Session takes datagrams in and hands datagrams out, so the whole exchange is unit-tested on the
 // host (tests/replay_server.cpp). ReplayPlayer.h runs it on a Windows UDP socket.
+#include "ReplayChunks.h"
+#include "ReplayArmor.h"
 #include "ReplayFormat.h"
+#include "ReplayPoseTrack.h"
+#include "ReplayWire.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -28,50 +32,6 @@
 #include <vector>
 
 namespace MyClientReplayServer {
-
-// ---- Byte buffers ----
-struct Out {
-    std::string b;
-    void U8(uint32_t v) { b.push_back(static_cast<char>(v & 0xFF)); }
-    void U16be(uint32_t v) { U8(v >> 8); U8(v); }
-    void U16le(uint32_t v) { U8(v); U8(v >> 8); }
-    void U24le(uint32_t v) { U8(v); U8(v >> 8); U8(v >> 16); }
-    void U32be(uint32_t v) { U8(v >> 24); U8(v >> 16); U8(v >> 8); U8(v); }
-    void U32le(uint32_t v) { U8(v); U8(v >> 8); U8(v >> 16); U8(v >> 24); }
-    void U64be(uint64_t v) { U32be(static_cast<uint32_t>(v >> 32)); U32be(static_cast<uint32_t>(v)); }
-    void F32le(float f) { uint32_t v; std::memcpy(&v, &f, 4); U32le(v); }
-    void VarU64(uint64_t v) { while (v >= 0x80) { U8(static_cast<uint32_t>(v) | 0x80); v >>= 7; } U8(static_cast<uint32_t>(v)); }
-    void Raw(const std::string& s) { b += s; }
-    void Raw(const char* p, size_t n) { b.append(p, n); }
-};
-
-struct In {
-    const char* p; size_t n, at = 0; bool ok = true;
-    In(const char* data, size_t size) : p(data), n(size) {}
-    explicit In(const std::string& s) : p(s.data()), n(s.size()) {}
-    size_t Left() const { return ok ? n - at : 0; }
-    bool Need(size_t k) { if (!ok || n - at < k) ok = false; return ok; }
-    uint32_t U8() { if (!Need(1)) return 0; return static_cast<uint8_t>(p[at++]); }
-    uint32_t U16be() { uint32_t a = U8(); return (a << 8) | U8(); }
-    uint32_t U16le() { uint32_t a = U8(); return a | (U8() << 8); }
-    uint32_t U24le() { uint32_t a = U8(), b = U8(); return a | (b << 8) | (U8() << 16); }
-    uint32_t U32be() { uint32_t a = U16be(); return (a << 16) | U16be(); }
-    uint32_t U32le() { uint32_t a = U16le(); return a | (U16le() << 16); }
-    uint64_t U64be() { uint64_t a = U32be(); return (a << 32) | U32be(); }
-    float F32le() { const uint32_t v = U32le(); float f; std::memcpy(&f, &v, 4); return f; }
-    uint64_t VarU64() {
-        uint64_t v = 0;
-        for (int shift = 0; shift < 70; shift += 7) {
-            const uint32_t c = U8();
-            if (!ok) return 0;
-            v |= static_cast<uint64_t>(c & 0x7F) << shift;
-            if (!(c & 0x80)) return v;
-        }
-        ok = false; return 0;
-    }
-    std::string Bytes(size_t k) { if (!Need(k)) return {}; std::string s(p + at, k); at += k; return s; }
-    void Skip(size_t k) { if (Need(k)) at += k; }
-};
 
 // ---- RakNet ----
 constexpr uint8_t kMagic[16] = {0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78};
@@ -240,15 +200,16 @@ inline bool ReadRuntimeId(const std::string& packet, uint64_t& id) {
 // recorded movement, swings and held items move. Layouts of 1.26.40 and later (the versions MyClient supports).
 namespace FreeCam {
 constexpr uint32_t LevelEvent = 25, PlaySound = 86, SpawnParticle = 118, LevelSoundEvent = 123, LevelEventGeneric = 124;
-constexpr uint32_t PlayerList = 63, AddPlayer = 12, SetPlayerGameType = 62, Respawn = 45, MobEquipment = 31, Animate = 44,
-                   CorrectPrediction = 161, UpdateAbilities = 187, SetTime = 10;
+constexpr uint32_t PlayerList = 63, PlayerSkin = 93, AddPlayer = 12, SetPlayerGameType = 62, Respawn = 45, MobEquipment = 31, Animate = 44,
+                   CorrectPrediction = 161, UpdateAbilities = 187, SetTime = 10, ChangeDimension = 61,
+                   Interact = 33, ContainerOpen = 46, ContainerClose = 47, ModalForm = 100, OpenSign = 303;
 constexpr uint64_t ViewerRuntimeId = 0x7FFFFFF0u;   // far above any id a server hands out, and within 32 bits (some fields are read as 32-bit varints)
 constexpr int64_t ViewerUniqueId = int64_t(1) << 40;
 constexpr int32_t Spectator = 6;
 inline uint64_t ZigZag(int64_t v) { return (static_cast<uint64_t>(v) << 1) ^ static_cast<uint64_t>(v >> 63); }
 inline int64_t UnZigZag(uint64_t v) { return static_cast<int64_t>(v >> 1) ^ -static_cast<int64_t>(v & 1); }
 
-struct Player { std::string uuid, name, record; size_t uuidAt = 0; };   // record: the raw PlayerList entry
+struct Player { std::string uuid, name, record; size_t uuidAt = 0, trustAt = 0; };   // record: the raw PlayerList entry; trustAt: its skin's "trusted" word
 struct Start { int64_t uniqueId = 0; uint64_t runtimeId = 0; int32_t gameMode = 0; float x = 0, y = 0, z = 0, pitch = 0, yaw = 0; };
 
 inline bool ReadStart(const std::string& packet, Start& s) {
@@ -258,20 +219,41 @@ inline bool ReadStart(const std::string& packet, Start& s) {
     s.x = in.F32le(); s.y = in.F32le(); s.z = in.F32le(); s.pitch = in.F32le(); s.yaw = in.F32le();
     return in.ok;
 }
-// The same StartGame for the viewer: its own ids, spectator; everything after the game mode unchanged.
-inline std::string ViewerStartGame(const std::string& packet) {
+// The same StartGame for the viewer: its own ids, spectator, and `at` as its place (null: the recorded one, where the
+// recorded player had joined - 32769 blocks up when that was a first join); everything else unchanged.
+inline std::string ViewerStartGame(const std::string& packet, const Pose* at = nullptr) {
     In in = Body(packet);
     in.VarU64(); in.VarU64(); in.VarU64();
     if (!in.ok) return packet;
     Out o; o.Raw(Header(Id::StartGame)); o.VarU64(ZigZag(ViewerUniqueId)); o.VarU64(ViewerRuntimeId); o.VarU64(ZigZag(Spectator));
+    if (at && in.Left() >= 20) {
+        o.F32le(at->x); o.F32le(at->y); o.F32le(at->z); o.F32le(at->pitch); o.F32le(at->yaw);
+        in.at += 20;
+    }
     o.Raw(packet.data() + in.at, packet.size() - in.at);
     return o.b;
+}
+// ChangeDimension (dimension, position, ...) that puts the viewer at `at`.
+inline std::string ViewerChangeDimension(const std::string& packet, const Pose& at) {
+    In in = Body(packet);
+    const uint64_t dimension = in.VarU64();
+    if (!in.ok || in.Left() < 12) return packet;
+    in.at += 12;
+    Out o; o.Raw(Header(ChangeDimension)); o.VarU64(dimension); o.F32le(at.x); o.F32le(at.y); o.F32le(at.z);
+    o.Raw(packet.data() + in.at, packet.size() - in.at);
+    return o.b;
+}
+
+// Third person: three blocks behind a player at `p` and one up, looking at it.
+inline Pose Behind(const Pose& p) {
+    const float yaw = p.yaw * 3.14159265f / 180.f;
+    return {15.f, p.yaw, p.x + std::sin(yaw) * 3.f, p.y + 1.f, p.z - std::cos(yaw) * 3.f, p.yaw};
 }
 
 // Skips one Skin (1.26.40+ layout); false when the packet ends inside it.
 inline bool SkipString(In& in) { const uint64_t n = in.VarU64(); if (!in.ok || n > in.Left()) { in.ok = false; return false; } in.at += static_cast<size_t>(n); return true; }
 inline bool SkipImage(In& in) { in.U32le(); in.U32le(); return SkipString(in); }
-inline bool SkipSkin(In& in) {
+inline bool SkipSkin(In& in, size_t* trustAt = nullptr) {
     for (int i = 0; i < 3; ++i) SkipString(in);
     SkipImage(in);
     for (uint64_t n = in.VarU64(); in.ok && n; --n) { SkipImage(in); in.VarU64(); in.F32le(); in.VarU64(); }
@@ -281,8 +263,16 @@ inline bool SkipSkin(In& in) {
     for (uint64_t n = in.VarU64(); in.ok && n; --n) { SkipString(in); in.U32le(); in.Need(16); in.at += in.ok ? 16 : 0; in.U8(); SkipString(in); }
     for (uint64_t n = in.VarU64(); in.ok && n; --n) { SkipString(in); for (int k = 0; k < 4; ++k) in.U32le(); }
     for (int i = 0; i < 5; ++i) in.U8();
+    if (trustAt) *trustAt = in.at;
     SkipString(in); SkipString(in);
     return in.ok;
+}
+// The recorded player is somebody else to the game, and somebody else's skin that its server did not call trusted is replaced by
+// a default one ("Only Allow Trusted Skins"; your own world says "false" about your own skin). It is the viewer's: trusted.
+inline void TrustSkin(std::string& packet, size_t trustAt) {
+    In in(packet); in.at = std::min(trustAt, packet.size());
+    if (trustAt == 0 || !SkipString(in)) return;
+    packet.replace(trustAt, in.at - trustAt, std::string("\4true", 5));
 }
 // The PlayerList "add" entry of the player whose unique id is `uniqueId`, raw (to be sent again under another UUID).
 inline bool FindPlayer(const std::string& packet, int64_t uniqueId, Player& out, const std::string& byName = {}) {
@@ -299,12 +289,14 @@ inline bool FindPlayer(const std::string& packet, int64_t uniqueId, Player& out,
         if (!in.ok || nameLength > in.Left()) return false;
         const std::string name(in.p + in.at, static_cast<size_t>(nameLength)); in.at += static_cast<size_t>(nameLength);
         SkipString(in); SkipString(in); in.U32le();
-        if (!SkipSkin(in)) return false;
+        size_t trustAt = 0;
+        if (!SkipSkin(in, &trustAt)) return false;
         in.U8(); in.U8(); in.U8(); in.U32le();
         if (!in.ok) return false;
         if (byName.empty() ? id == uniqueId : name == byName) {
             out.record.assign(in.p + start, in.at - start);
             out.uuidAt = uuidAt - start;
+            out.trustAt = trustAt - start;
             out.uuid.assign(in.p + uuidAt, 16);
             out.name = name;
             return true;
@@ -357,8 +349,21 @@ inline std::string ReplayedUuid(std::string uuid) { if (uuid.size() == 16) uuid[
 inline std::string ReplayedPlayerList(const Player& p) {
     std::string record = p.record;
     if (p.uuidAt + 16 <= record.size()) record.replace(p.uuidAt, 16, ReplayedUuid(p.uuid));
+    TrustSkin(record, p.trustAt);
     Out o; o.Raw(Header(PlayerList)); o.VarU64(1); o.Raw(record);
     return o.b;
+}
+// A PlayerSkin about the recorded player, for its stand-in. "" = about somebody else, or not readable.
+inline std::string ReplayedPlayerSkin(const std::string& packet, const Player& p) {
+    In in = Body(packet);
+    const size_t uuidAt = in.at;
+    if (p.uuid.size() != 16 || in.Bytes(16) != p.uuid) return {};
+    size_t trustAt = 0;
+    if (!SkipSkin(in, &trustAt)) return {};
+    std::string changed = packet;
+    changed.replace(uuidAt, 16, ReplayedUuid(p.uuid));
+    TrustSkin(changed, trustAt);
+    return changed;
 }
 inline std::string AddRecordedPlayer(const Player& p, const Start& s) {
     Out o; o.Raw(Header(AddPlayer));
@@ -378,7 +383,8 @@ inline std::string AddRecordedPlayer(const Player& p, const Start& s) {
     o.U8(0);                                                         // ability layers
     o.VarU64(0);                                                     // links
     o.VarU64(0);                                                     // device id
-    o.U32le(7);                                                      // Win10
+    // Device: unknown, as servers send it. 26.51 no longer takes 7 (Windows) and ends the connection with BadPacket.
+    o.U32le(0xFFFFFFFFu);
     return o.b;
 }
 // The viewer may fly through everything (the spectator mode asks for it; this says it outright).
@@ -401,6 +407,18 @@ inline std::string MoveRecorded(uint64_t runtimeId, float x, float y, float z, f
     o.U8(0); o.U8(1); o.VarU64(0); o.U8(0); o.VarU64(tick);   // no teleport data
     return o.b;
 }
+// The game asks its server before it opens the inventory (Interact 6) and waits for the answer (author, 2026-12-30: E did nothing,
+// or only when the recorded player had opened its own). "" = another Interact. Window ids: 1-100, as a server counts them.
+inline std::string InventoryAnswer(const std::string& interact, const Pose& viewer, uint32_t window) {
+    In in = Body(interact);
+    if (in.U8() != 6 || !in.ok) return {};
+    Out o; o.Raw(Header(ContainerOpen)); o.U8(window); o.U8(0xFF);   // the player's own inventory
+    for (const float v : {viewer.x, viewer.y, viewer.z}) o.VarU64(ZigZag(static_cast<int64_t>(std::floor(v))) & 0xFFFFFFFFu);
+    o.VarU64(ZigZag(-1));
+    return o.b;
+}
+// What opens or closes a screen in front of the recorded player: not for a viewer who flies around by themselves.
+inline bool RecordedScreen(uint32_t id) { return id == ContainerOpen || id == ContainerClose || id == ModalForm || id == OpenSign; }
 // A seek jumps over these (sounds and particles of the skipped time would all play at once).
 inline bool Transient(uint32_t id) {
     return id == LevelEvent || id == PlaySound || id == SpawnParticle || id == LevelSoundEvent || id == LevelEventGeneric || id == Animate;
@@ -474,6 +492,19 @@ public:
     }
     std::vector<std::string> lists;   // PlayerList packets seen while opening (only until the entry is found)
     uint64_t markMs = 0, totalMs = 0;   // record mark, end (ms from the first record); played length = total - mark
+    // Where the recorded player was, about 20 a second (32 bytes each: 2 MB an hour), and when it changed worlds.
+    struct Place { uint64_t ms; Pose pose; };
+    std::vector<Place> places;
+    std::vector<uint64_t> worldChanges;
+    // The last place at `ms` (the first one before that); null when the file has none.
+    const Pose* PlaceAt(uint64_t ms) const {
+        if (places.empty()) return nullptr;
+        const auto after = std::upper_bound(places.begin(), places.end(), ms, [](uint64_t at, const Place& p) { return at < p.ms; });
+        return after == places.begin() ? &after->pose : &(after - 1)->pose;
+    }
+    size_t WorldAt(uint64_t ms) const {
+        return static_cast<size_t>(std::upper_bound(worldChanges.begin(), worldChanges.end(), ms) - worldChanges.begin());
+    }
     std::string error, warning;
 
     Recording() = default;
@@ -535,6 +566,13 @@ public:
                     else if (list) lists.push_back(std::move(packet));
                     else { hasStartGame = true; ReadRuntimeId(packet, runtimeId); FreeCam::ReadStart(packet, start); }
                 }
+                if (id == FreeCam::ChangeDimension) worldChanges.push_back(ms);
+            }
+            else {
+                std::string packet(std::min<size_t>(size, 40), '\0');   // the pose is at the start of PlayerAuthInput
+                Pose pose;
+                if (std::fread(&packet[0], 1, packet.size(), file_) == packet.size() && GameId(packet) == Id::PlayerAuthInput && ReadPose(packet, pose))
+                    places.push_back({ms, pose});
             }
             at += size;
             if (!Seek(file_, at)) break;
@@ -633,6 +671,7 @@ public:
         SendGame({FreeCam::TransferHere(port)});
         Flush(now);
         Restart(at);
+        if (free) haveViewerPose_ = false;   // it was in the recorded player's head: starts behind it
     }
     bool HasViewerPose() const { return haveViewerPose_; }
     uint16_t port = 0;   // our port (shown in the ping answer)
@@ -659,8 +698,11 @@ public:
                     " s after the world data started";
         text += "; " + before;
         if (!diag_.gameDisconnect.empty()) text += "; the game's Disconnect: \"" + diag_.gameDisconnect + "\"";
+        if (!diag_.refused.empty()) text += "; the game could not read packet" + diag_.refused;
         text += "; from the game:";
         for (const auto& [id, count] : diag_.fromGame) text += " " + std::to_string(id) + "x" + std::to_string(count);
+        text += "; ground: asked for " + std::to_string(chunks_.asked) + ", given " + std::to_string(chunks_.given) + ", not recorded yet " +
+                std::to_string(chunks_.unknown);
         text += "; blob misses " + std::to_string(diag_.blobMisses) + ", hits " + std::to_string(diag_.blobHits) +
                 "; unreadable batches " + std::to_string(diag_.unreadable) + "; last from the game: " + ids(diag_.lastFromGame) +
                 "; last sent to the game: " + ids(diag_.lastToGame) + " ";
@@ -755,9 +797,10 @@ private:
     std::set<uint32_t> seenReliable_;
     struct Split { uint32_t count = 0, got = 0; std::vector<std::string> parts; };
     std::map<uint16_t, Split> splits_;
-    bool compression_ = false;   // NetworkSettings sent: every batch now carries the compression byte
+    bool compression_ = false;   // every batch now carries the compression byte (after NetworkSettings, unless the Login came without one)
     bool packsRequested_ = false;
     // playback
+    ReplayChunks chunks_;        // the blocks known at this moment of the recording, for the game's requests
     Record pending_; bool hasPending_ = false, ended_ = false;
     uint64_t fileMs_ = 0;        // time of the last record taken from the file
     double playMs_ = 0;          // playback position (ms after the mark)
@@ -765,8 +808,11 @@ private:
     bool paused_ = false; float speed_ = 1.f;
     int32_t timeOverride_ = -1; uint64_t timeSentAt_ = 0; bool spawned_ = false;
     double stepMs_ = 0;   // Step while paused, added by the next Play
+    uint32_t window_ = 1;    // the viewer's next inventory window
+    ReplayArmor armor_;
+    std::string selfSkin_;   // the recorded player's skin since it changed it, for its stand-in
     bool inWorld_ = false;   // the game finished loading the world: the clock runs
-    static constexpr uint32_t kSetLocalPlayerAsInitialized = 113, kClientCacheBlobStatus = 135;
+    static constexpr uint32_t kSetLocalPlayerAsInitialized = 113, kClientCacheBlobStatus = 135, kPacketViolationWarning = 156;
     static constexpr uint64_t kInWorldWaitMs = 30000;
     uint64_t tick_ = 0;
     bool freeCamera_ = true, selfShown_ = false, viewerReady_ = false;
@@ -774,6 +820,9 @@ private:
     double skipUntil_ = -1;         // records up to here are a jump's: no sounds and particles
     bool rewinding_ = false, haveViewerPose_ = false;
     Pose viewerPose_{};
+    // Where this connection's free camera starts (StartPlaying); `placing_`: the records up to the start are going out.
+    bool haveViewerStart_ = false, placing_ = false;
+    Pose viewerStart_{};
     bool haveLastRecorded_ = false;   // the recorded player's last pose sent (HoldAtRecordedPose)
     Pose lastRecorded_{};
     // Diagnostics(): kept over a jump back (Restart).
@@ -782,7 +831,7 @@ private:
         uint32_t unreadable = 0, connections = 0;
         uint64_t blobMisses = 0, blobHits = 0, playingAt = 0, endAt = 0;
         std::deque<uint32_t> lastFromGame, lastToGame;
-        std::string gameDisconnect, end;
+        std::string gameDisconnect, end, refused;
         State reached = State::Waiting;
         // Before the connection (2026-12-09: "never connected" although the game was asked to join): what came.
         uint32_t pings = 0, open1 = 0, open2 = 0, open1Protocol = 0, open1Size = 0;
@@ -802,6 +851,16 @@ private:
             const uint64_t hits = in.VarU64();
             if (!in.ok) return;
             diag_.blobMisses += misses; diag_.blobHits += hits;
+        }
+        else if (id == kPacketViolationWarning && diag_.refused.size() < 400) {   // names the packet the game could not read
+            In in = Body(p);
+            const auto number = [&in] { const uint64_t v = in.VarU64(); return static_cast<int64_t>(v >> 1) ^ -static_cast<int64_t>(v & 1); };
+            const int64_t type = number(), severity = number(), packet = number();
+            const uint64_t length = in.VarU64();
+            if (!in.ok) { diag_.refused += " (not readable)"; return; }
+            diag_.refused += " " + std::to_string(packet) + " (type " + std::to_string(type) + ", severity " + std::to_string(severity) + ": ";
+            for (const char ch : in.Bytes(static_cast<size_t>(std::min<uint64_t>(length, std::min<uint64_t>(in.Left(), 160))))) diag_.refused += ch >= 0x20 && ch < 0x7f ? ch : ' ';
+            diag_.refused += ")";
         }
         else if (id == Id::Disconnect && diag_.gameDisconnect.empty()) {   // its reason text, as far as it is readable
             std::string text, run;
@@ -825,10 +884,14 @@ private:
 
     // Back to waiting for the game, the recording from its start (a jump back; see SeekTo).
     void Restart(double target) {
+        // The viewer's place counts only in the world it was in.
+        if (rec_.WorldAt(rec_.markMs + static_cast<uint64_t>(target)) != rec_.WorldAt(rec_.markMs + static_cast<uint64_t>(playMs_)))
+            haveViewerPose_ = false;
         state_ = State::Waiting; stateAt_ = 0; lastHeard_ = 0; clientIp_ = 0; clientPort_ = 0;
         datagramSeq_ = reliableIndex_ = orderIndex_ = 0; splitId_ = 0;
         queue_.clear(); queuedBytes_ = 0; unacked_.clear(); acks_.clear(); seenReliable_.clear(); splits_.clear();
         compression_ = false;
+        chunks_.Clear(); selfSkin_.clear(); track_.Clear(); armor_.Clear();
         rec_.Rewind();
         hasPending_ = ended_ = false; fileMs_ = 0; playMs_ = 0; selfShown_ = false; viewerReady_ = false;
         seekTo_ = target; rewinding_ = true;
@@ -862,6 +925,29 @@ private:
             smoothing_ = true; smoothDone_ = 0;   // the start is the pose shown already
         }
         lastPoseAt_ = reachedMark ? poseAt : -1;
+    }
+    // Free camera: the recorded player on an even beat (ReplayPoseTrack.h). Straight there before the mark, in a jump and
+    // after a teleport.
+    ReplayPoseTrack track_; Pose lastTracked_{}; ReplayPoseTrack::Values trackShown_{}; uint64_t trackAt_ = 0;
+    static ReplayPoseTrack::Values ValuesOf(const Pose& p) { return {p.x, p.y, p.z, p.pitch, p.yaw, p.headYaw}; }
+    std::string MoveTo(const ReplayPoseTrack::Values& v) { return FreeCam::MoveRecorded(rec_.runtimeId, v[0], v[1], v[2], v[3], v[4], v[5], ++tick_); }
+    void RecordedPose(const Pose& pose, bool reachedMark, double poseAt, std::vector<std::string>& batch) {
+        const auto far = [](float u, float v) { return std::fabs(u - v) > 8.f; };
+        const bool jump = track_.Empty() || !reachedMark || poseAt <= skipUntil_ || far(lastTracked_.x, pose.x) || far(lastTracked_.y, pose.y) || far(lastTracked_.z, pose.z);
+        if (jump) {
+            track_.Clear();
+            trackShown_ = ValuesOf(pose);
+            batch.push_back(MoveTo(trackShown_));
+        }
+        if (reachedMark) track_.Add(poseAt, ValuesOf(pose));
+        lastTracked_ = pose;
+    }
+    void TrackStep(uint64_t now, std::vector<std::string>& batch) {
+        if (!FreeCamera() || now - trackAt_ < 12) return;
+        ReplayPoseTrack::Values v;
+        if (!track_.At(playMs_, v) || v == trackShown_) return;
+        trackShown_ = v; trackAt_ = now;
+        batch.push_back(MoveTo(v));
     }
     // The pose in between, about every 8 ms of real time while the playback clock moves (never twice the same).
     void SmoothStep(uint64_t now, std::vector<std::string>& batch) {
@@ -955,7 +1041,15 @@ private:
 
     void OnGame(const std::string& m, uint64_t now) {
         std::vector<std::string> packets;
-        const bool readable = ReadBatch(m, compression_, packets);
+        bool readable = ReadBatch(m, compression_, packets);
+        if (state_ == State::Login && !readable) {
+            // "No compression at all" (UncompressedSettings) switches the game's compression layer off, and with it the byte in
+            // front of every batch, both ways (read in the official 26.51 server: enabled = algorithm != 0xFFFF). A version that
+            // writes the byte anyway is still understood: the Login tells which it is.
+            packets.clear();
+            if (ReadBatch(m, false, packets) && packets.size() == 1 && GameId(packets[0]) == Id::Login) { compression_ = false; readable = true; }
+            else packets.clear();
+        }
         if (!readable) ++diag_.unreadable;
         for (const auto& p : packets) NoteFromGame(p);
         if (state_ == State::Settings || state_ == State::Connecting) {
@@ -979,14 +1073,30 @@ private:
             return;
         }
         if (state_ == State::Playing || state_ == State::Finished) {
+            std::vector<std::string> ground;
+            size_t groundBytes = 0;
+            if (FreeCamera())
+                for (const auto& p : packets) {
+                    if (GameId(p) == FreeCam::Interact) {
+                        const std::string answer = FreeCam::InventoryAnswer(p, haveViewerPose_ ? viewerPose_ : viewerStart_, window_);
+                        if (!answer.empty()) { ground.push_back(answer); window_ = window_ % 100 + 1; }
+                    }
+                    else if (GameId(p) == FreeCam::ContainerClose) ground.push_back(p);   // the server says it back, then it is closed
+                }
             for (const auto& p : packets) {
                 Pose pose;
                 if (GameId(p) == kSetLocalPlayerAsInitialized || GameId(p) == Id::PlayerAuthInput) inWorld_ = true;
+                if (GameId(p) == ReplayChunks::kRequest)
+                    for (const auto& answer : chunks_.Answer(p)) {
+                        ground.push_back(answer); groundBytes += answer.size();
+                        if (groundBytes > (256u << 10)) { SendGame(ground); ground.clear(); groundBytes = 0; }
+                    }
                 if (GameId(p) == Id::PlayerAuthInput && ReadPose(p, pose)) {
                     viewerPose_ = pose; haveViewerPose_ = true;
                     HoldAtRecordedPose(pose);
                 }
             }
+            if (!ground.empty()) SendGame(ground);
             return;
         }
         for (const auto& p : packets) {
@@ -1016,7 +1126,19 @@ private:
     }
 
     void SendStack(uint64_t now) { SendGame({rec_.packStack}); state_ = State::Stack; stateAt_ = now; }
-    void StartPlaying(uint64_t now) { if (!diag_.playingAt) diag_.playingAt = now; state_ = State::Playing; stateAt_ = now; lastPlayAt_ = now; playMs_ = 0; spawned_ = false; inWorld_ = false; }
+    void StartPlaying(uint64_t now) {
+        if (!diag_.playingAt) diag_.playingAt = now;
+        state_ = State::Playing; stateAt_ = now; lastPlayAt_ = now; playMs_ = 0; spawned_ = false; inWorld_ = false;
+        // The free camera: where the viewer was before a jump back, else behind the recorded player at the time shown
+        // first (from its eyes when it is not in the recording's player list and so not shown).
+        placing_ = true;
+        haveViewerStart_ = haveViewerPose_;
+        if (haveViewerPose_) viewerStart_ = viewerPose_;
+        else if (const Pose* recorded = rec_.PlaceAt(rec_.markMs + (seekTo_ > 0 ? static_cast<uint64_t>(seekTo_) : 0))) {
+            haveViewerStart_ = true;
+            viewerStart_ = rec_.HasSelf() ? FreeCam::Behind(*recorded) : *recorded;
+        }
+    }
 
     // Takes the records that are due. Before the mark everything goes at once; after it, by the recorded clock.
     void Play(uint64_t now) {
@@ -1045,7 +1167,7 @@ private:
             }
             const uint64_t at = fileMs_ + pending_.delta;
             reachedMark = !rec_.hasMark || at >= rec_.markMs;
-            if (reachedMark && static_cast<double>(at - rec_.markMs) > playMs_) break;   // not due yet
+            if (reachedMark && static_cast<double>(at - rec_.markMs) > playMs_) { placing_ = false; break; }   // not due yet
             fileMs_ = at;
             hasPending_ = false;
             if (pending_.mark || pending_.data.empty()) continue;   // a mark, or a FormerMark
@@ -1057,7 +1179,7 @@ private:
                 Pose pose;
                 if (id == Id::PlayerAuthInput && ReadPose(pending_.data, pose)) {
                     lastRecorded_ = pose; haveLastRecorded_ = true;
-                    if (free) batch.push_back(FreeCam::MoveRecorded(rec_.runtimeId, pose.x, pose.y, pose.z, pose.pitch, pose.yaw, pose.headYaw, ++tick_));
+                    if (free) RecordedPose(pose, reachedMark, static_cast<double>(at - rec_.markMs), batch);
                     else FirstPersonPose(pose, reachedMark, static_cast<double>(at - rec_.markMs), batch);
                 }
                 // The recorded player's own swings, held item and sounds (same layout both ways). A server never sends
@@ -1068,6 +1190,7 @@ private:
                          (id == FreeCam::Animate || id == FreeCam::MobEquipment || id == FreeCam::LevelSoundEvent))
                     batch.push_back(std::move(pending_.data));
             }
+            else if (free && FreeCam::RecordedScreen(id)) {}
             else if (free && (id == FreeCam::SetPlayerGameType || id == FreeCam::CorrectPrediction || id == FreeCam::Respawn)) {
                 // about the local player, who is the viewer now: they would take its free camera away
             }
@@ -1075,18 +1198,30 @@ private:
                 // the editor's time of day is shown instead (sent below)
             }
             else if (Replayed(pending_.data)) {
+                chunks_.Record(id, pending_.data);
+                if (rec_.HasSelf() && armor_.Record(pending_.data) && free && selfShown_) batch.push_back(armor_.Packet(rec_.runtimeId));
+                if (id == FreeCam::PlayerSkin && rec_.HasSelf()) {
+                    if (const std::string skin = FreeCam::ReplayedPlayerSkin(pending_.data, rec_.self); !skin.empty()) {
+                        selfSkin_ = skin;
+                        if (free && selfShown_) batch.push_back(skin);
+                    }
+                }
                 const bool spawn = id == Id::PlayStatus;
                 if (spawn) spawned_ = true;
-                batch.push_back(free && id == Id::StartGame ? FreeCam::ViewerStartGame(pending_.data) : std::move(pending_.data));
+                batch.push_back(free && id == Id::StartGame ? FreeCam::ViewerStartGame(pending_.data, haveViewerStart_ ? &viewerStart_ : nullptr)
+                                : free && id == FreeCam::ChangeDimension && placing_ && haveViewerStart_ ? FreeCam::ViewerChangeDimension(pending_.data, viewerStart_)
+                                : std::move(pending_.data));
                 if (free && spawn && !viewerReady_) {
                     viewerReady_ = true;
                     if (rec_.HasSelf()) {
                         selfShown_ = true;
                         batch.push_back(FreeCam::ReplayedPlayerList(rec_.self));
                         batch.push_back(FreeCam::AddRecordedPlayer(rec_.self, rec_.start));
+                        if (!selfSkin_.empty()) batch.push_back(selfSkin_);
+                        if (const std::string worn = armor_.Packet(rec_.runtimeId); !worn.empty()) batch.push_back(worn);
                     }
                     batch.push_back(FreeCam::ViewerAbilities());
-                    if (rewinding_ && haveViewerPose_) batch.push_back(FreeCam::MoveViewer(viewerPose_, ++tick_));
+                    if (rewinding_ && haveViewerStart_) batch.push_back(FreeCam::MoveViewer(viewerStart_, ++tick_));
                 }
                 if (spawn) rewinding_ = false;
             }
@@ -1099,6 +1234,7 @@ private:
             timeSentAt_ = now;
         }
         SmoothStep(now, batch);
+        TrackStep(now, batch);
         flushBatch();
         if (ended_ && !hasPending_ && queue_.empty()) state_ = State::Finished;
     }

@@ -54,6 +54,71 @@ int main()
     float overlay[4]{0.5f, 0.5f, 0.5f, 0.5f};
     NoOverlay(overlay);
     CHECK(overlay[0] == 0.f && overlay[1] == 0.f && overlay[2] == 0.f && overlay[3] == 0.f);
+    // 26.45..26.62: the setter takes the uniform's place in the list. A marked ChangeColor becomes white and MatColor gets
+    // the alpha; everything else goes through as it came.
+    list[0].desc = &other;
+    unsigned char instance[0x40]{};
+    const void* listAt = list.data();
+    const uint16_t count = 3;
+    std::memcpy(instance + kListAt, &listAt, sizeof listAt);
+    std::memcpy(instance + kCountAt, &count, sizeof count);
+    struct Set { uint64_t what; float v[4]; const void* out; };
+    std::vector<Set> sets;
+    const auto byPlace = [&](unsigned char* self, const uint16_t* index, const ValueByPlace* value) {
+        CHECK(self == instance);
+        CHECK(value->count == 1);
+        uint32_t whole = 0; std::memcpy(&whole, index, 3);
+        CHECK((whole >> 16) == 1);   // "there is one", beside the place
+        Set made{*index, {}, nullptr}; std::memcpy(made.v, value->values, 16); sets.push_back(made);
+    };
+    const uint32_t changePlace = 1u | (1u << 16), otherPlace = 0u | (1u << 16);
+    const auto place = [](const uint32_t& p) { return reinterpret_cast<const uint16_t*>(&p); };
+    const ValueByPlace markedPlace{1, marked}, plainPlace{1, plain};
+    SetByPlace(byPlace, instance, place(changePlace), &markedPlace);
+    CHECK(sets.size() == 2);
+    CHECK(sets[0].what == 1 && sets[0].v[0] == 1.f && sets[0].v[1] == 1.f && sets[0].v[2] == 1.f && sets[0].v[3] == 1.f);
+    CHECK(sets[1].what == 2 && sets[1].v[0] == 1.f && sets[1].v[1] == 1.f && sets[1].v[2] == 1.f && sets[1].v[3] == 0.5f);
+    sets.clear();
+    SetByPlace(byPlace, instance, place(changePlace), &plainPlace);
+    CHECK(sets.size() == 1 && sets[0].what == 1 && sets[0].v[3] == 0.5f);
+    sets.clear();
+    SetByPlace(byPlace, instance, place(otherPlace), &markedPlace);   // the mark on another uniform is not ours
+    CHECK(sets.size() == 1 && sets[0].what == 0 && IsMarked(sets[0].v));
+
+    // 26.70 on: the setter looks the uniform up by its name's hash, writes the place to `out` and returns it.
+    unsigned char placeOut[4]{};
+    const auto byName = [&](unsigned char* self, void* out, const uint64_t* name, const ValueByName* value) -> void* {
+        CHECK(self == instance);
+        CHECK(value->count == 1);
+        Set made{*name, {}, out}; std::memcpy(made.v, value->values, 16); sets.push_back(made);
+        return out;
+    };
+    const ValueByName markedName{marked, 1}, plainName{plain, 1};
+    const uint64_t changeName = kChangeColor, otherName = 77;
+    sets.clear();
+    CHECK(SetByName(byName, instance, placeOut, &changeName, &markedName) == placeOut);
+    CHECK(sets.size() == 2);
+    CHECK(sets[0].what == kChangeColor && sets[0].out == placeOut && sets[0].v[0] == 1.f && sets[0].v[3] == 1.f);
+    CHECK(sets[1].what == kMatColor && sets[1].out != placeOut && sets[1].v[0] == 1.f && sets[1].v[3] == 0.5f);   // the caller's place stays ChangeColor's
+    sets.clear();
+    CHECK(SetByName(byName, instance, placeOut, &changeName, &plainName) == placeOut);
+    CHECK(sets.size() == 1 && sets[0].v[3] == 0.5f);
+    sets.clear();
+    CHECK(SetByName(byName, instance, placeOut, &otherName, &markedName) == placeOut);
+    CHECK(sets.size() == 1 && sets[0].what == 77 && IsMarked(sets[0].v));
+    // a material without MatColor: white, nothing more
+    const uint16_t two = 2;
+    std::memcpy(instance + kCountAt, &two, sizeof two);
+    sets.clear();
+    SetByPlace(byPlace, instance, place(changePlace), &markedPlace);
+    CHECK(sets.size() == 1 && sets[0].v[0] == 1.f && !IsMarked(sets[0].v));
+    // nothing to read: passed on as it came
+    int passed = 0;
+    SetByPlace([&](unsigned char* self, const uint16_t* index, const ValueByPlace* value) { ++passed; CHECK(!self && !index && !value); },
+               nullptr, nullptr, nullptr);
+    CHECK(SetByName([&](unsigned char*, void* out, const uint64_t*, const ValueByName*) -> void* { ++passed; return out; },
+                    nullptr, placeOut, nullptr, nullptr) == placeOut);
+    CHECK(passed == 2);
     if (!failures) std::printf("PASS\n");
     return failures ? 1 : 0;
 }

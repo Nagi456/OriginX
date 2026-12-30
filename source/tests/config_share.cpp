@@ -82,8 +82,10 @@ static void registry_ids_unique()
         assert(FindByKey(f.key) == &f);
     }
     assert(!FindById(6));
+    assert(!FindById(23));   // Menu Sounds, removed 2026-12-25: the number is not used again
     assert(!FindById(9999));
     assert(!FindByKey("mod.party_auto_accept"));
+    assert(!FindByKey("mod.menu_sounds"));
 }
 
 static void registry_ids_in_category_range()
@@ -121,11 +123,11 @@ static void registry_has_no_string_fields()
 
 static void registry_count_is_pinned()
 {
-    assert(CountCategory(Category::Modules) == 55);
+    assert(CountCategory(Category::Modules) == 56);
     assert(CountCategory(Category::Hud) == 66);
-    assert(CountCategory(Category::Theme) == 15);
+    assert(CountCategory(Category::Theme) == 16);
     assert(CountCategory(Category::Lite) == 26);
-    assert(kFieldCount == 162);
+    assert(kFieldCount == 164);
 }
 
 static void registry_matches_field_ids_md()
@@ -241,7 +243,7 @@ static void code_round_trip()
         (void)v;
         assert(FindById(id)->category == Category::Modules || FindById(id)->category == Category::Lite);
     }
-    assert(p.snapshot.values.size() == 55 + 26);
+    assert(p.snapshot.values.size() == 56 + 26);
 }
 
 static void code_worst_case_fits_discord()
@@ -306,6 +308,9 @@ static void decode_ignores_unknown_ids()
     assert(a.ok() && a.warnings == 1 && a.snapshot.values.size() == 1);
     const DecodeResult b = DecodeCode(RawCode({{1, 1}, {6, 1}}));
     assert(b.ok() && b.warnings == 1 && !b.snapshot.Find(6));
+    // Every code made before 2026-12-25 names Menu Sounds (23): the rest is taken, and nobody is told about it.
+    const DecodeResult c = DecodeCode(RawCode({{22, 1}, {23, 1}, {24, 1}}));
+    assert(c.ok() && c.warnings == 0 && !c.snapshot.Find(23) && c.snapshot.Find(22) && c.snapshot.Find(24));
 }
 
 static void decode_clamps_out_of_range()

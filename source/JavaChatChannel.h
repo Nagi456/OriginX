@@ -17,11 +17,6 @@ static_assert(sizeof(Snapshot) == 9232 && offsetof(Snapshot, lines) == 16);
 static_assert(sizeof(Shared) == 9264 && offsetof(Shared, snapshot) == 32);
 static_assert(std::is_trivially_copyable_v<Shared>);
 inline bool Fresh(uint64_t at, uint64_t now) { return at && now >= at && now - at < 500; }
-inline bool NativeChatName(const std::string& name) {
-    return name == "chat_panel" || name == "chat_grid" || name == "chat_stack_panel" ||
-        name == "chat_background" || name == "chat_text" || name == "chat_label" || name == "chat_grid_item" ||
-        name == "chat_message" || name == "chat_message_panel";
-}
 inline std::string BoundedUtf8(const std::string& text) {
     size_t n = std::min(text.size(), size_t(MaxBytes - 1));
     // Do not cut a UTF-8 character in half at the fixed shared-memory boundary.

@@ -4,6 +4,8 @@
 // copied into the matching game folder (resource_packs / behavior_packs / skin_packs) in one go.
 // Unpacking an archive is passed in as a function, so this file is plain file handling and unit-tested.
 #include "TexturePacks.h"
+#include <algorithm>
+#include <cctype>
 #include <functional>
 
 namespace PackInstall {
@@ -26,16 +28,15 @@ inline Info Inspect(const std::string& text)
     const size_t header = text.find("\"header\"");
     if (header == std::string::npos) return info;
     const std::string tail = text.substr(header);
-    static const std::regex uuidRe("\"uuid\"\\s*:\\s*\"([^\"]+)\"");
-    static const std::regex nameRe("\"name\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
-    static const std::regex typeRe("\"type\"\\s*:\\s*\"([A-Za-z_]+)\"");
-    std::smatch match;
-    if (!std::regex_search(tail, match, uuidRe)) return info;
-    info.uuid = TexturePacks::Lower(match[1].str());
+    JsonFind::Found found;
+    if (!JsonFind::Filled(tail, "uuid", found)) return info;
+    info.uuid = TexturePacks::Lower(found.value);
     if (!TexturePacks::ValidUuid(info.uuid)) return info;
-    if (std::regex_search(tail, match, nameRe)) info.name = TexturePacks::DecodeJsonString(match[1].str());
-    if (std::regex_search(tail, match, typeRe)) {
-        const std::string type = TexturePacks::Lower(match[1].str());
+    if (JsonFind::Text(tail, "name", found)) info.name = TexturePacks::DecodeJsonString(found.value);
+    if (JsonFind::Text(tail, "type", found, [](const std::string& type) {
+            return !type.empty() && std::all_of(type.begin(), type.end(), [](unsigned char c) { return c == '_' || (c < 128 && std::isalpha(c)); });
+        })) {
+        const std::string type = TexturePacks::Lower(found.value);
         if (type == "resources" || type == "interface") info.kind = Kind::Resource;
         else if (type == "data" || type == "script" || type == "client_data") info.kind = Kind::Behavior;
         else if (type == "skin_pack") info.kind = Kind::Skin;

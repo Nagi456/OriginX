@@ -65,17 +65,17 @@ inline std::set<std::string> ImportedDlls(const std::filesystem::path& path)
         const auto descriptor = read(importsOffset + i, 20);
         if (std::all_of(descriptor.begin(), descriptor.end(), [](unsigned char c) { return c == 0; })) return result;
         const uint32_t nameRva = u32(descriptor, 12);
-        if (!nameRva) throw std::runtime_error(Lang::T("PEのDLL名が不正です。", "Invalid DLL name in PE."));
+        if (!nameRva) throw std::runtime_error(Lang::T("ゲームのファイルを読み取れません（部品の名前が正しくありません）。", "Cannot read the game's file (invalid component name)."));
         std::string name;
         bool terminated = false;
         for (size_t n = 0; n < 256; ++n)
         {
             const unsigned char c = read(locate(uint64_t(nameRva) + n, 1), 1)[0];
             if (!c) { terminated = true; break; }
-            if (c < 32 || c > 126) throw std::runtime_error(Lang::T("PEのDLL名が不正です。", "Invalid DLL name in PE."));
+            if (c < 32 || c > 126) throw std::runtime_error(Lang::T("ゲームのファイルを読み取れません（部品の名前が正しくありません）。", "Cannot read the game's file (invalid component name)."));
             name += c >= 'A' && c <= 'Z' ? static_cast<char>(c + 'a' - 'A') : static_cast<char>(c);
         }
-        if (!terminated || name.empty()) throw std::runtime_error(Lang::T("PEのDLL名が終了していません。", "A DLL name in the PE is not terminated."));
+        if (!terminated || name.empty()) throw std::runtime_error(Lang::T("ゲームのファイルを読み取れません（部品の名前が途中で切れています）。", "Cannot read the game's file (a component name is not terminated)."));
         result.insert(name);
     }
     throw std::runtime_error(Lang::T("PEのインポート一覧が終了していません。", "The PE import list is not terminated."));

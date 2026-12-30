@@ -6,6 +6,7 @@
 #include "MapView.h"
 #include "BiomeTable.h"
 #include "MapBlocks.h"
+#include "MapSlime.h"
 namespace MinimapHud {
 inline MyClientMap::Store& Maps(){static MyClientMap::Store store(MyClientGameData::MirrorBase().parent_path()/L"maps");return store;}
 // Map stage 3: each block's biome number, saved beside the map ("<dimension>-biomes").
@@ -65,7 +66,7 @@ inline void Arrow(HDC dc,int x,int y,double angle,int size=12){
 // The world map's picture, drawn again only when the view, the size, the world or the explored map changes (map data at
 // most every 250 ms, places still being painted sooner). Before (2026-11-28 author: "the world map lags"), every mouse move redrew the whole screen
 // pixel by pixel.
-struct WorldPicture{std::vector<uint32_t> pixels;int w=0,h=0;MyClientMap::View view{};uint64_t revision=0,at=0;std::filesystem::path folder;bool biomes=false,pending=false;};
+struct WorldPicture{std::vector<uint32_t> pixels;int w=0,h=0;MyClientMap::View view{};uint64_t revision=0,at=0;std::filesystem::path folder;bool biomes=false,slime=false,pending=false;};
 inline WorldPicture world;
 // The chunk grid over the world map: a line on every 16th block, when chunks are big enough to see (MapView.h).
 inline void ChunkGrid(HDC dc,int width,int height,const MyClientMap::View& view){
@@ -88,17 +89,19 @@ inline void TintBiomes(const MyClientMap::View& view,int width,int height,std::v
 }
 // The biome under a map position: its number (BiomeTable.h), 0 = not read there.
 inline uint8_t BiomeAtBlock(int x,int z){return MyClientMap::BiomeOf(Biomes().Color(x,z));}
-inline void DrawWorld(HDC dc,int width,int height,const MyClientMap::View& view,bool chunks=false,bool biomes=false){
+inline void DrawWorld(HDC dc,int width,int height,const MyClientMap::View& view,bool chunks=false,bool biomes=false,bool slime=false){
+ slime=slime&&snapshot.dimension==0;
  width=std::clamp(width,1,8192);height=std::clamp(height,1,8192);
  const uint64_t now=GetTickCount64();
  const bool moved=world.w!=width||world.h!=height||world.view.x!=view.x||world.view.z!=view.z||world.view.zoom!=view.zoom||
-                  world.view.angle!=view.angle||world.folder!=Maps().Folder()||world.biomes!=biomes;
+                  world.view.angle!=view.angle||world.folder!=Maps().Folder()||world.biomes!=biomes||world.slime!=slime;
  const uint64_t revision=Maps().Revision()+Biomes().Revision()+Blocks().Revision();
  if(moved||world.pending||(world.revision!=revision&&now-world.at>=250)){
   Ground().Keep(MyClientMapLook::Sheet::MaxPictures);
   Ground().Draw(view,width,height,9,world.pixels);world.pending=Ground().Pending();
   if(biomes)TintBiomes(view,width,height,world.pixels);
-  world.biomes=biomes;world.w=width;world.h=height;world.view=view;world.revision=revision;world.at=now;world.folder=Maps().Folder();
+  if(slime)MyClientMap::TintSlime(view,width,height,world.pixels);
+  world.biomes=biomes;world.slime=slime;world.w=width;world.h=height;world.view=view;world.revision=revision;world.at=now;world.folder=Maps().Folder();
   TrimAll();
  }
  Blit(dc,0,0,width,height,world.pixels);
@@ -114,12 +117,13 @@ inline void Pointer(HDC dc,int x,int y){
  auto pen=CreatePen(PS_SOLID,1,RGB(0,0,0));auto brush=CreateSolidBrush(RGB(255,255,255));auto oldPen=SelectObject(dc,pen),oldBrush=SelectObject(dc,brush);
  Polygon(dc,points,int(std::size(points)));SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(pen);DeleteObject(brush);
 }
-inline void Draw(HDC dc,int x,int y,int width,int height,MyClientMap::View view,bool circle,bool mobs,bool border,COLORREF borderColor){
+inline void Draw(HDC dc,int x,int y,int width,int height,MyClientMap::View view,bool circle,bool mobs,bool border,COLORREF borderColor,bool slime=false){
  width=std::clamp(width,1,8192);height=std::clamp(height,1,8192);
  const int cx=width/2,cy=height/2,radius=std::min(cx,cy)-3;
  static std::vector<uint32_t> pixels;
  if(!open)Ground().Keep(40);   // the world map's pictures are let go once it is closed
  Ground().DrawTurned(view,width,height,circle?radius+1:0,4,pixels);
+ if(slime&&snapshot.dimension==0)MyClientMap::TintSlime(view,width,height,pixels);
  if(circle)for(int py=0;py<height;++py)for(int px=0;px<width;++px){
   const double dx=px-cx,dy=py-cy;
   if(!MyClientMap::InCircle(dx,dy,radius))pixels[size_t(py)*width+px]=MyClientMap::InCircle(dx,dy,radius+3)?0xff565662:0xffff00ff;
@@ -164,7 +168,9 @@ inline void Draw(HDC dc,int x,int y,int width,int height,MyClientMap::View view,
  Blit(dc,x,y,width,height,pixels);
  auto player=view.Project(snapshot.x,snapshot.z);
  if(ready && std::abs(player.first)<cx-14 && std::abs(player.second)<cy-14)Arrow(dc,x+cx+int(player.first),y+cy+int(player.second),snapshot.yaw*3.141592653589793/180+3.141592653589793-view.angle);
- if(circle){auto north=view.Project(view.x,view.z-100);double angle=std::atan2(north.second,north.first);int nx=x+cx+int(std::cos(angle)*(radius-12)),ny=y+cy+int(std::sin(angle)*(radius-12));DrawTextCentered(dc,nx-8,ny-8,16,16,L"N",RGB(255,255,255),14);}
+ if(circle){auto north=view.Project(view.x,view.z-100);double angle=std::atan2(north.second,north.first);int nx=x+cx+int(std::cos(angle)*(radius-12)),ny=y+cy+int(std::sin(angle)*(radius-12));
+  if(HudMinecraftLook()){const float unit=2*minimapHud.scale;GameText(dc,nx-GameTextWidth(dc,L"N",unit)/2,ny-int(3.5f*unit),L"N",RGB(255,255,255),unit);}
+  else DrawTextCentered(dc,nx-8,ny-8,16,16,L"N",RGB(255,255,255),14);}
  TrimAll();
 }
 }

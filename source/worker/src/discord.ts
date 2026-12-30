@@ -117,6 +117,19 @@ export async function registerCommands(env: Env): Promise<void> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify([
       { name: "setup-verify", description: "Post the OriginX verify button in this channel", default_member_permissions: "8", type: 1 },
+      {
+        name: "pc", description: "OriginX: 使える PC の数を見る・変える", default_member_permissions: "8", type: 1,
+        options: [
+          ["show", "今の台数を見る"], ["limit", "台数を変える"], ["clear", "登録した PC を全部外す"], ["block", "使えなくする"], ["unblock", "また使えるようにする"],
+          ["approve", "今の PC で先行版・テスト版を使えるようにする"], ["check", "承認用チャンネルに届くか試す"],
+        ].map(([name, description]) => ({
+          type: 1, name, description,
+          options: name === "check" ? [] : [
+            { type: 6, name: "user", description: "だれの PC か", required: true },
+            ...(name === "limit" ? [{ type: 4, name: "count", description: "台数", required: true, min_value: 1, max_value: 5 }] : []),
+          ],
+        })),
+      },
     ]),
   });
   if (!res.ok) throw new DiscordError(res.status, `registering commands failed (${res.status})`);

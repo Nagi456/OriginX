@@ -1,7 +1,7 @@
 #pragma once
 // Schematic: which part of it is built next and where each part is drawn. The schematic is cut into 16 x 16 x 16 sections,
-// one mesh each. Its own cells run from its lowest corner; a mirror turns the finished vertices round (so stairs and
-// doors are mirrored too), and moving it only moves the meshes. Nothing of the game: tests/schematic.cpp.
+// one mesh each. Its own cells run from its lowest corner; a mirror and a turn change the finished vertices (so stairs and
+// doors go with them), and moving it only moves the meshes. Nothing of the game: tests/schematic.cpp.
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -11,6 +11,15 @@
 namespace MyClientSchematic::Plan {
 constexpr int kSide = 16;
 enum class Mirror : std::uint32_t { None, X, Z };
+// How the schematic stands in the world: mirrored first, then turned by quarters, clockwise seen from above (north to east).
+struct Turn {
+    Mirror mirror = Mirror::None;
+    int quarter = 0;
+    Turn() = default;
+    Turn(Mirror m, int q = 0) : mirror(m), quarter(q & 3) {}
+    bool Plain() const { return mirror == Mirror::None && !quarter; }
+    bool operator==(const Turn& o) const { return mirror == o.mirror && quarter == o.quarter; }
+};
 struct Cell { int x, y, z; };
 struct Vertex { float x, y, z; };
 struct Box3 { int x0, y0, z0, x1, y1, z1; };
@@ -35,17 +44,41 @@ inline Cell MirrorCell(Cell c, Mirror m, int sx, int sz)
     if (m == Mirror::Z) c.z = sz - 1 - c.z;
     return c;
 }
-// A section's vertices count from its own lowest corner. Mirrored ones are negated on that axis (MirrorVertex) and
-// drawn from the section's other side. The offset is from the schematic's place.
-inline Cell DrawOffset(const Box3& b, Mirror m, int sx, int sz)
-{
-    return {m == Mirror::X ? sx - b.x0 : b.x0, b.y0, m == Mirror::Z ? sz - b.z0 : b.z0};
-}
 inline void MirrorVertex(float& x, float& z, Mirror m)
 {
     if (m == Mirror::X) x = -x;
     if (m == Mirror::Z) z = -z;
 }
+// The room the turned schematic takes.
+inline Cell SizeOf(Turn t, int sx, int sz) { return t.quarter % 2 ? Cell{sz, 0, sx} : Cell{sx, 0, sz}; }
+// Where a cell of the file stands then, from the lowest corner of that room.
+inline Cell TurnCell(Cell c, Turn t, int sx, int sz)
+{
+    c = MirrorCell(c, t.mirror, sx, sz);
+    for (int q = 0; q < t.quarter; ++q) {
+        c = {sz - 1 - c.z, c.y, c.x};
+        std::swap(sx, sz);
+    }
+    return c;
+}
+// A section's vertices count from its own lowest corner and are turned about it; the offset, from the schematic's place,
+// is where that corner comes to stand.
+inline void TurnVertex(float& x, float& z, Turn t)
+{
+    MirrorVertex(x, z, t.mirror);
+    for (int q = 0; q < t.quarter; ++q) { const float was = x; x = -z; z = was; }
+}
+inline Cell TurnCorner(Cell c, Turn t, int sx, int sz)   // a corner between cells
+{
+    if (t.mirror == Mirror::X) c.x = sx - c.x;
+    if (t.mirror == Mirror::Z) c.z = sz - c.z;
+    for (int q = 0; q < t.quarter; ++q) {
+        c = {sz - c.z, c.y, c.x};
+        std::swap(sx, sz);
+    }
+    return c;
+}
+inline Cell DrawOffset(const Box3& b, Turn t, int sx, int sz) { return TurnCorner({b.x0, b.y0, b.z0}, t, sx, sz); }
 // The other way round, four by four: a mirrored face would otherwise be seen from behind only.
 template <class T>
 void TurnQuads(T* v, std::size_t n)
@@ -120,6 +153,39 @@ void AddCube(const Shape& cube, Cell cell, Hidden&& hidden, Add&& add)
     }
 }
 
+// The arrow on a block at `cell` that should face `dir` (as FacingOf): flat on the four sides along it, and a mark on the
+// side it points to; `both`: a head at each end. Not on the sides `hidden(facing)` names. add(vertex, facing), four a piece,
+// turned the way the cube's own faces are.
+template <class Hidden, class Add>
+void AddArrow(const Shape& cube, Cell cell, int dir, bool both, Hidden&& hidden, Add&& add)
+{
+    struct Along { float forward, side; };   // from the face's middle
+    constexpr Along shaft[4] = {{-0.36f, -0.075f}, {0.06f, -0.075f}, {0.06f, 0.075f}, {-0.36f, 0.075f}}, middle[4] = {{-0.1f, -0.075f}, {0.1f, -0.075f}, {0.1f, 0.075f}, {-0.1f, 0.075f}},
+                    head[4] = {{0.05f, -0.23f}, {0.38f, 0.f}, {0.05f, 0.23f}, {0.05f, 0.23f}}, mark[4] = {{-0.15f, -0.15f}, {0.15f, -0.15f}, {0.15f, 0.15f}, {-0.15f, 0.15f}};
+    const auto part = [](const Vertex& v, int axis) { return axis == 0 ? v.x : axis == 1 ? v.y : v.z; };
+    for (std::size_t q = 0; q + 4 <= cube.Size(); q += 4) {
+        const int facing = FacingOf(cube.at.data() + q, Cell{0, 0, 0});
+        if (facing < 0 || hidden(facing)) continue;
+        const bool front = facing / 2 == dir / 2;
+        if (front && (both || facing != dir)) continue;
+        const Vertex &from = cube.at[q], &u = cube.at[q + 1], &v = cube.at[q + 3];   // the face's two edges from one corner
+        const float way = dir % 2 ? 1.f : -1.f;
+        const float fu = front ? 1.f : (part(u, dir / 2) - part(from, dir / 2)) * way, fv = front ? 0.f : (part(v, dir / 2) - part(from, dir / 2)) * way;
+        const auto quad = [&](const Along* a, float sign) {
+            for (int i = 0; i < 4; ++i) {
+                const float forward = a[i].forward * sign, side = a[i].side * sign;
+                const float s = 0.5f + forward * fu - side * fv, t = 0.5f + forward * fv + side * fu;
+                const auto at = [&](float o, float eu, float ev, int c) { return o + s * (eu - o) + t * (ev - o) + float(c); };
+                add(Vertex{at(from.x, u.x, v.x, cell.x), at(from.y, u.y, v.y, cell.y), at(from.z, u.z, v.z, cell.z)}, facing);
+            }
+        };
+        if (front) { quad(mark, 1.f); continue; }
+        quad(both ? middle : shaft, 1.f);
+        quad(head, 1.f);
+        if (both) quad(head, -1.f);
+    }
+}
+
 // The thin box round the whole schematic: a bar along each of its 12 edges, just outside the blocks, each the cube drawn
 // long and thin (so its faces turn the way the game's do): add(vertex, facing).
 template <class Add>
@@ -146,12 +212,21 @@ void AddFrame(const Shape& cube, int sx, int sy, int sz, float thick, Add&& add)
 }
 
 struct Bounds { float lo[3], hi[3]; };
-inline Bounds BoundsOf(const Grid& g, int i, Cell origin, Mirror m)
+// The lowest corner a section has where it stands.
+inline Cell LowOf(const Grid& g, int i, Turn t)
 {
     const Box3 b = g.BoxOf(i);
-    const float x0 = float(m == Mirror::X ? g.sx - b.x1 : b.x0), x1 = float(m == Mirror::X ? g.sx - b.x0 : b.x1);
-    const float z0 = float(m == Mirror::Z ? g.sz - b.z1 : b.z0), z1 = float(m == Mirror::Z ? g.sz - b.z0 : b.z1);
-    return {{origin.x + x0, origin.y + float(b.y0), origin.z + z0}, {origin.x + x1, origin.y + float(b.y1), origin.z + z1}};
+    const Cell one = TurnCorner({b.x0, b.y0, b.z0}, t, g.sx, g.sz), other = TurnCorner({b.x1, b.y1, b.z1}, t, g.sx, g.sz);
+    return {std::min(one.x, other.x), b.y0, std::min(one.z, other.z)};
+}
+inline Bounds BoundsOf(const Grid& g, int i, Cell origin, Turn t)
+{
+    const Box3 b = g.BoxOf(i);
+    const Cell one = TurnCorner({b.x0, b.y0, b.z0}, t, g.sx, g.sz), other = TurnCorner({b.x1, b.y1, b.z1}, t, g.sx, g.sz);
+    const auto low = [](int at, int a, int c) { return float(at) + float(std::min(a, c)); };
+    const auto high = [](int at, int a, int c) { return float(at) + float(std::max(a, c)); };
+    return {{low(origin.x, one.x, other.x), low(origin.y, one.y, other.y), low(origin.z, one.z, other.z)},
+            {high(origin.x, one.x, other.x), high(origin.y, one.y, other.y), high(origin.z, one.z, other.z)}};
 }
 // How far the eye is from a section (0 inside it).
 inline float DistanceTo(const Bounds& b, const float eye[3])
@@ -165,38 +240,38 @@ inline float DistanceTo(const Bounds& b, const float eye[3])
 }
 
 // The nearest section not built yet, -1 when none is within `reach`.
-inline int NextToBuild(const Grid& g, const std::vector<char>& built, Cell origin, Mirror m, const float eye[3], float reach)
+inline int NextToBuild(const Grid& g, const std::vector<char>& built, Cell origin, Turn t, const float eye[3], float reach)
 {
     int best = -1;
     float nearest = reach;
     for (int i = 0; i < g.Count(); ++i) {
         if (built[static_cast<std::size_t>(i)]) continue;
-        const float d = DistanceTo(BoundsOf(g, i, origin, m), eye);
+        const float d = DistanceTo(BoundsOf(g, i, origin, t), eye);
         if (d < nearest) { nearest = d; best = i; }
     }
     return best;
 }
 // The built section farthest from the eye (it gives way when there is no room left), -1 when none is built.
-inline int FarthestBuilt(const Grid& g, const std::vector<char>& built, Cell origin, Mirror m, const float eye[3])
+inline int FarthestBuilt(const Grid& g, const std::vector<char>& built, Cell origin, Turn t, const float eye[3])
 {
     int best = -1;
     float farthest = -1;
     for (int i = 0; i < g.Count(); ++i) {
         if (!built[static_cast<std::size_t>(i)]) continue;
-        const float d = DistanceTo(BoundsOf(g, i, origin, m), eye);
+        const float d = DistanceTo(BoundsOf(g, i, origin, t), eye);
         if (d > farthest) { farthest = d; best = i; }
     }
     return best;
 }
 // See-through things are drawn from the farthest to the nearest.
-inline std::vector<int> FarToNear(const Grid& g, Cell origin, Mirror m, const float eye[3])
+inline std::vector<int> FarToNear(const Grid& g, Cell origin, Turn t, const float eye[3])
 {
     std::vector<int> order(static_cast<std::size_t>(g.Count()));
     std::vector<float> d(order.size());
     for (std::size_t i = 0; i < order.size(); ++i) {
         order[i] = static_cast<int>(i);
-        const Bounds b = BoundsOf(g, static_cast<int>(i), origin, m);
-        for (int a = 0; a < 3; ++a) { const float t = (b.lo[a] + b.hi[a]) / 2 - eye[a]; d[i] += t * t; }
+        const Bounds b = BoundsOf(g, static_cast<int>(i), origin, t);
+        for (int a = 0; a < 3; ++a) { const float away = (b.lo[a] + b.hi[a]) / 2 - eye[a]; d[i] += away * away; }
     }
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return d[static_cast<std::size_t>(a)] > d[static_cast<std::size_t>(b)]; });
     return order;
@@ -205,17 +280,48 @@ inline std::vector<int> FarToNear(const Grid& g, Cell origin, Mirror m, const fl
 // leaves the nearest surface's depth, goes a little farther still: at the same depth the game drops the coloured one.
 constexpr float kBehind = 1.001f, kBehindUnseen = 1.003f;
 // The yellow and red cubes lie a little nearer than the block they are about.
-constexpr float kBefore = 0.9985f;
+constexpr float kBefore = 0.9985f, kArrowBefore = 0.997f;   // and their arrows a little nearer still
 // Some part of the section is in front of the camera.
-inline bool InView(const Grid& g, int i, Cell origin, Mirror m, const float eye[3], const float forward[3])
+inline bool InView(const Grid& g, int i, Cell origin, Turn t, const float eye[3], const float forward[3])
 {
-    const Bounds b = BoundsOf(g, i, origin, m);
+    const Bounds b = BoundsOf(g, i, origin, t);
     float ahead = 0;
     for (int a = 0; a < 3; ++a) ahead += forward[a] * ((forward[a] > 0 ? b.hi[a] : b.lo[a]) - eye[a]);
     return ahead > 0;
 }
 
-// "Only my layer": the schematic's layer the feet are in, -1 when they are above or below it. A jump is not a new layer:
+// ---- Layers ----
+// What is chosen: all of them, the one at the player's feet, or one of them (1 = the lowest).
+constexpr int LayerAll = 0, LayerFeet = -1;
+struct Layers {
+    int from = 0, to = 0x7FFFFFFF;   // both shown; from > to: none
+    bool Has(int y) const { return y >= from && y <= to; }
+    bool operator==(const Layers& o) const { return from == o.from && to == o.to; }
+};
+// `feet`: the layer the feet are in, counted from 0; -1 = none. `below`: everything under the chosen one shows too.
+inline Layers LayersOf(int chosen, bool below, int feet, int height)
+{
+    if (chosen == LayerAll) return {};
+    const int one = chosen == LayerFeet ? feet : std::min(chosen, height) - 1;
+    if (one < 0) return {0, -1};
+    return {below ? 0 : one, one};
+}
+// Does a section look another way now? One layer further than its own cells: what is next to a face hides it.
+inline bool Touched(const Box3& b, const Layers& was, const Layers& is)
+{
+    for (int y = b.y0 - 1; y <= b.y1; ++y)
+        if (was.Has(y) != is.Has(y)) return true;
+    return false;
+}
+// The next one up (step 1) or down (-1), round over "all".
+inline int NextLayer(int chosen, int step, int feet, int height)
+{
+    if (height <= 0) return LayerAll;
+    const int now = chosen == LayerFeet ? feet + 1 : std::clamp(chosen, 0, height);
+    return (now + step + height + 1) % (height + 1);
+}
+
+// "My height": the schematic's layer the feet are in, -1 when they are above or below it. A jump is not a new layer:
 // it changes once the feet have stayed for a moment.
 class LayerFollow {
     static constexpr std::uint64_t StayMs = 250;

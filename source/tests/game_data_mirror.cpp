@@ -62,12 +62,15 @@ int main(){
  assert(Wanted("blocks.json")); assert(Wanted("textures/item_texture.json")); assert(Wanted("textures/terrain_texture.json"));
  assert(Wanted("textures/items/diamond_pickaxe.png")); assert(Wanted("textures/blocks/stone.png")); assert(Wanted("textures/blocks/deepslate/deepslate_top.png"));
  assert(Wanted("textures/items/leather_helmet.tga")); assert(Wanted("textures/ui/empty_armor_slot_helmet.png"));
+ // Home Screen's background is made from the title screen's six pictures (test371: they were not copied, so nothing was blurred).
+ for(int i=0;i<6;++i){const std::string p="textures/ui/panorama_"+std::to_string(i)+".png";assert(Wanted(p));assert(Priority(p));}
+ assert(!Wanted("textures/ui/panorama_overlay.png")); assert(!Wanted("textures/ui/panorama_6.png")); assert(!Wanted("textures/ui/sub/panorama_0.png")); assert(!Wanted("textures/ui/panoramahdr_0.hdr"));
  assert(Wanted("texts/ja_jp.lang")); assert(Wanted("pack_icon.png"));
  assert(!Wanted("textures/ui/hotbar.png")); assert(Wanted("textures/entity/zombie.png")); assert(!Wanted("sounds/x.ogg"));
  assert(!Wanted("textures/blocks/stone.json")); assert(!Wanted("texts/sub/x.lang")); assert(!Wanted("texts/x.txt"));
  // Potion Effects: the game's effect pictures with their frame, and its letters.
- for(const char* path:{"textures/ui/speed_effect.png","textures/ui/hud_mob_effect_background.png","font/default8.png"}) assert(Wanted(path) && Priority(path));
- assert(!Wanted("textures/ui/hunger_effect_flash_full.png")); assert(!Wanted("font/glyph_e1.png")); assert(!Wanted("textures/ui/sub/speed_effect.png"));
+ for(const char* path:{"textures/ui/speed_effect.png","textures/ui/hud_mob_effect_background.png","font/default8.png","textures/ui/heart.png","textures/ui/heart_half.png","textures/ui/heart_background.png"}) assert(Wanted(path) && Priority(path));
+ assert(!Wanted("textures/ui/hunger_effect_flash_full.png")); assert(!Wanted("font/glyph_e1.png")); assert(!Wanted("textures/ui/heart_flash.png")); assert(!Wanted("textures/ui/sub/speed_effect.png"));
  assert(BrArchiveDir("__brarchive/textures/items.brarchive")=="textures/items");
  assert(BrArchiveDir("__brarchive/textures.brarchive")=="textures");
  assert(BrArchiveDir("__brarchive/textures/entity/chest.brarchive")=="textures/entity/chest");

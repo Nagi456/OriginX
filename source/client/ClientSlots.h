@@ -22,7 +22,6 @@ class Router;
 }
 
 namespace MyClientGame {
-inline constexpr bool kClientSlotsMinusOne = ClientLayout::VersionIndex == 0;
 
 // The game's Bedrock::NotNullNonOwnerPtr<T> (a NonOwnerPointer: the lifetime control block, then the pointer). The
 // value keeps the control block alive while it is held, and gives the pointer only while the block says the object is

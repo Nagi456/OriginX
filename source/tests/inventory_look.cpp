@@ -52,9 +52,9 @@ int main(int argc, char** argv)
     assert(LitePack::Write(dir, o));
     assert(Read(dir / "ui/inventory_screen.json") == json);
     for (const std::string& name : names) assert(Read(dir / ("textures/ui/originx_inventory/" + name + ".png")).rfind("\x89PNG", 0) == 0);
-    o.inventory = false;   // off: nothing is left behind
+    o.inventory = false;   // off: the screen is gone; its pictures stay, for a game that still has the old one up
     assert(LitePack::Write(dir, o));
-    assert(!fs::exists(dir / "ui/inventory_screen.json") && !fs::exists(dir / "textures/ui/originx_inventory"));
+    assert(!fs::exists(dir / "ui/inventory_screen.json") && fs::exists(dir / "textures/ui/originx_inventory")   /* the old screen may still be up */);
     fs::remove_all(dir);
     std::cout << "inventory_look ok\n";
 }

@@ -162,7 +162,7 @@ inline std::string UnsupportedGameMessage(const GameImage* image, const std::str
 {
     std::string detail = why;
     if (image) detail += " / TimeDateStamp " + Hex32(image->timestamp) + " / SizeOfImage " + Hex32(image->sizeOfImage);
-    return Lang::T("この版は未対応です。起動中の Minecraft は、OriginX の DLL（", "This version is not supported. The running Minecraft is not the one the OriginX DLL (") +
+    return Lang::T("この版は未対応です。起動中の Minecraft は、この OriginX（", "This version is not supported. The running Minecraft is not the one this OriginX (") +
            gameVersion + Lang::T(" 用）が対応している版ではないため、読み込みませんでした（", ") supports, so it was not loaded (") + detail + Lang::T("）", ")");
 }
 

@@ -74,7 +74,7 @@ inline void RequireX64Pe(const fs::path& path)
             if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND)
                 reason = Lang::T("ファイルまたはフォルダーが存在しません。ゲームが移動・アンインストールされていないか確認してください (Windowsエラー ", "The file or folder does not exist. Check that the game was not moved or uninstalled (Windows error ") + std::to_string(code) + ")";
             else if (code == ERROR_ACCESS_DENIED)
-                reason = Lang::T("Windowsが読み取りを拒否しました (エラー5)。GDK版本体は保護されているため、コピー方式ではなく起動中のゲームへ注入する方式を使います", "Windows refused to read it (error 5). The GDK game is protected, so OriginX injects into the running game instead of copying it");
+                reason = Lang::T("Windowsが読み取りを拒否しました (エラー5)。GDK版本体は保護されているため、コピーは作らず、起動中のゲームにOriginXを読み込みます", "Windows refused to read it (error 5). The GDK game is protected, so OriginX is loaded into the running game instead of copying it");
             else if (code == ERROR_SHARING_VIOLATION)
                 reason = Lang::T("他のプログラムが使用中です (エラー32)。Minecraftを終了してください", "Another program is using it (error 32). Close Minecraft");
             else
@@ -214,7 +214,7 @@ inline void RequireLoader(const fs::path& gameDirectory, const Target& target = 
     const auto meta = ReadJson(directory / "manifest.json");
     if (meta.value("name", "") != "LeviLamina" || meta.value("version", "") != target.loader ||
         meta.value("type", "") != "preload-native" || meta.value("entry", "") != "LeviLamina.dll")
-        throw std::runtime_error(Lang::T("必要なLeviLamina Client: ", "LeviLamina Client required: ") + target.loader);
+        throw std::runtime_error(Lang::T("必要な部品の版が合いません: ", "A part it needs has the wrong version: ") + target.loader);
     RequireX64Pe(directory / "LeviLamina.dll");
 }
 

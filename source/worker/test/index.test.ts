@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/interactions", () => ({ handleInteraction: vi.fn(async () => new Response("interactions")) }));
@@ -39,6 +40,20 @@ describe("routing", () => {
   it("passes other paths to the site", async () => {
     const env = testEnv({ ASSETS: { fetch: async () => new Response("the site page") } });
     expect(await (await go("GET", "/download/", env)).text()).toBe("the site page");
+  });
+
+  it("puts the site's guards on its own answers", async () => {
+    // The same three as source/site/_headers, which the static pages get.
+    const site = readFileSync(new URL("../../site/_headers", import.meta.url), "utf8");
+    const guards = [...site.matchAll(/^ {2}([\w-]+): (.+)$/gm)].map((m) => [m[1], m[2]] as const);
+    expect(guards.length).toBe(3);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(handleLogin).mockRejectedValueOnce(new Error("x"));
+    const closed = testEnv({ BOT_TOKEN: undefined as unknown as string });
+    for (const res of [await go("GET", "/login"), await go("GET", "/callback"), await go("GET", "/file/x"), await go("GET", "/dl/none"),
+      await go("GET", "/login", closed), await go("POST", "/kofi/webhook", closed)]) {
+      for (const [name, value] of guards) expect(res.headers.get(name)).toBe(value);
+    }
   });
 
   it("answers 500 without details when a handler throws", async () => {

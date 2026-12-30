@@ -59,7 +59,6 @@ inline DetailFeature ModuleFeature(uint16_t id)
     case 20: return DetailFeature::Hitbox;
     case 21: return DetailFeature::Nick;
     case 22: return DetailFeature::Replay;
-    case 23: return DetailFeature::MenuSounds;
     case 24: return DetailFeature::Lite;
     case 25: return DetailFeature::FastInventory;
     case 26: return DetailFeature::LeftHand;
@@ -93,6 +92,8 @@ inline DetailFeature ModuleFeature(uint16_t id)
     case 54: return DetailFeature::CameraTilt;
     case 55: return DetailFeature::Schematic;
     case 56: return DetailFeature::InventoryHud;
+    case 57: return DetailFeature::ConnectedGlass;
+    case 58: return DetailFeature::HomeScreen;
     default: return DetailFeature::None;
     }
 }
@@ -104,7 +105,7 @@ inline std::wstring ModuleName(uint16_t id)
     return f == DetailFeature::None ? std::wstring() : FeatureTitle(f);
 }
 
-// Theme (300..314) and Lite (400..425) variables. Bools are read and written as 0 / 1.
+// Theme (300..315) and Lite (400..425) variables. Bools are read and written as 0 / 1.
 inline bool* BoolVar(uint16_t id)
 {
     switch (id) {
@@ -146,6 +147,7 @@ inline int* IntVar(uint16_t id)
     case 303: return &::glassDarkIndex;
     case 304: return &::glassShadow;
     case 305: return &::glassOpacity;
+    case 315: return &::hudStyle;
     case 409: return &::liteEntityDistance;
     case 414: return &::litePlayerDistance;
     case 419: return &::liteBlockEntityDistance;

@@ -19,7 +19,7 @@ int main()
             assert(at && at->rva == 0xD54BE0u);
         if (std::strcmp(s.name, "AtlasReloadedHook") == 0) assert(!at); // insufficient evidence stays unavailable
     }
-    assert(entries45 == 96 && fatal45 == 3);   // Includes OutlineDrawHook and the hooks findsig placed on 26.45 (Closet, name tags, shulker, replay, ...).
+    assert(entries45 == 109 && fatal45 == 3);   // Includes OutlineDrawHook and the hooks findsig placed on 26.45 (Closet, name tags, shulker, replay, ...).
     assert(SameGameVersion("1.26.45.1", "1.26.45"));
     const int b62 = FindBuild(0x6AEA437Eu, 0x1383D000u);
     assert(b62 >= 0 && FindBuild(0x6AEA437Eu, 0x1383E000u) == -1);
@@ -33,7 +33,7 @@ int main()
         if (std::strcmp(s.name, "TessColorFloatHook") == 0 || std::strcmp(s.name, "LiveInGameHook") == 0)
             assert(at); // confirmed by hand: callers / vtable slot (2026-11-23)
     }
-    assert(entries62 == 105 && fatal62 == 3);
+    assert(entries62 == 118 && fatal62 == 3);
     // 26.70.3 (2026-12-09): the fatal ones, and what findsig and a second hand-checked evidence placed.
     const int b70 = FindBuild(0x6AFF85C6u, 0x149C6000u);
     assert(b70 >= 0);
@@ -44,8 +44,10 @@ int main()
         if (s.fatal) { assert(at); ++fatal70; }
         if (std::strcmp(s.name, "NameTagHook") == 0) assert(at && at->rva == 0x1BDA600u);   // found by hand (2026-12-09)
         if (std::strcmp(s.name, "PlayerUpdateSkinHook") == 0) assert(at && Newest(s.index) != at);   // 26.71.1 is newer
+        // 26.51.1's pattern of this one finds another function here (0x3672B0); this is entry 16 of the level renderer's table.
+        if (std::strcmp(s.name, "SchemBlockEntities") == 0) assert(at && at->rva == 0x5CF22A0u);
     }
-    assert(entries70 == 100 && fatal70 == 3);
+    assert(entries70 == 114 && fatal70 == 3);
     // 26.71.1 (2026-12-18): every 26.70.3 signature again (88 CONFIRMED by findsig, 4 with a hand-checked second evidence).
     const int b71 = FindBuild(0x6B1C57C1u, 0x149EE000u);
     assert(b71 >= 0 && b71 != b70);
@@ -58,7 +60,7 @@ int main()
         if (std::strcmp(s.name, "PlayerUpdateSkinHook") == 0) assert(at && Newest(s.index) == at);
         assert((AtFor(s.index, b70) != nullptr) == (at != nullptr));   // the same set as 26.70.3
     }
-    assert(entries71 == 100 && fatal71 == 3);
+    assert(entries71 == 114 && fatal71 == 3);
     assert(kBuildCount >= 2 && kSigCount >= 80);
     const int b51 = FindBuild(0x6AA482FDu, 0x12C0C000u), b60 = FindBuild(0x6AD79EE4u, 0x13846000u);
     assert(b51 >= 0 && b60 >= 0 && b51 != b60 && FindBuild(0x6AA482FDu, 1) == -1 && FindBuild(0, 0) == -1);

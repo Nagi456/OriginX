@@ -22,7 +22,7 @@ inline void RequireStandaloneDll(const fs::path& dll)
 {
     const auto imports = ImportedDlls(dll);
     if (imports.count("levilamina.dll") || imports.count("preloader.dll"))
-        throw std::runtime_error(Lang::T("このDLLはLeviLaminaが必要な版です（単独版ではありません）。", "This DLL requires LeviLamina (it is not the standalone build)."));
+        throw std::runtime_error(Lang::T("この版のOriginXは、このランチャーでは起動できません（別の部品が必要な版です）。", "This launcher cannot start this version of OriginX (it needs another part)."));
 }
 
 // The managed copy's exe as Microsoft shipped it. A copy prepared for LeviLamina has PreLoader.dll in the exe's
@@ -69,7 +69,7 @@ StandaloneStart StartSuspendedWithDll(const fs::path& exe, const fs::path& direc
     } guard{process};
     // Still suspended: the DLL's start thread hooks what it must before any of the game's own code has run.
     const std::string problem = inject(process.dwProcessId, dll);
-    if (!problem.empty()) throw std::runtime_error(Lang::T("OriginXのDLLをゲームに読み込めませんでした: ", "Could not load the OriginX DLL into the game: ") + problem);
+    if (!problem.empty()) throw std::runtime_error(Lang::T("OriginXをゲームに読み込めませんでした: ", "Could not load OriginX into the game: ") + problem);
     StandaloneStart result{process.hProcess, process.dwProcessId, false};
     const std::wstring name = L"Local\\MyClientStandaloneLoaded-" + std::to_wstring(process.dwProcessId);
     for (int n = 0; n < 150 && !result.loadedSignal; ++n)   // up to 15 s; the DLL makes the event when its load step ends

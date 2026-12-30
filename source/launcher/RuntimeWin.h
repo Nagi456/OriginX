@@ -117,7 +117,7 @@ inline void RequireRuntime(const fs::path& directory, const fs::path& lockPath, 
         throw std::runtime_error(Lang::T("準備したゲーム本体が変化しています。", "The prepared game has changed."));
     const auto imports = ImportedDlls(game);
     if (!imports.count("preloader.dll") || imports.count("levilauncher.dll"))
-        throw std::runtime_error(Lang::T("ゲームのDLL読み込み設定が一致しません。", "The game's DLL loading settings do not match."));
+        throw std::runtime_error(Lang::T("ゲームの読み込みの設定が一致しません。", "The game's loading settings do not match."));
 }
 
 // Attach mode: the loader files live in a private directory and no game

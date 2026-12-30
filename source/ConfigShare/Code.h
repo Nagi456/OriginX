@@ -277,7 +277,7 @@ inline DecodeResult DecodeCode(std::string_view text)
         seen.push_back(id);
         const Field* f = id <= 0xFFFF ? FindById(uint16_t(id)) : nullptr;
         if (!f || !(r.categories & static_cast<uint8_t>(f->category))) {
-            ++r.warnings;   // unknown id, or a field outside the categories the code declares
+            if (!IsRetired(id)) ++r.warnings;   // unknown id, or a field outside the categories the code declares
             continue;
         }
         int32_t value = detail::UnZigZag(zz);

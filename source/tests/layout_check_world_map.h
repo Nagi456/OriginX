@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../client/game/WorldMap.h"
+#include "mc/client/renderer/block/BlockTessellator.h"
+#include "mc/client/renderer/texture/TextureUVCoordinateSet.h"
 #include "mc/deps/core/math/Color.h"
 #include "mc/deps/core/string/HashedString.h"
 #include "mc/deps/vanilla_components/StateVectorComponent.h"
@@ -40,6 +42,10 @@ static_assert(offsetof(BlockType, mNameInfo) == Table::BlockNames[HeaderIndex]);
 static_assert(offsetof(BlockType::NameInfo, mFullName) == Table::BlockFullName[HeaderIndex]);
 static_assert(offsetof(Biome, mHash) == Table::BiomeHash[HeaderIndex]);
 static_assert(offsetof(HashedString, mStr) == Table::HashString[HeaderIndex]);
+static_assert(offsetof(BlockTessellator, mRegion) == Table::TessellatorRegion[HeaderIndex]);
+static_assert(offsetof(TextureUVCoordinateSet, _u0) == Table::FacePictureRect[HeaderIndex] && offsetof(TextureUVCoordinateSet, _v0) == offsetof(TextureUVCoordinateSet, _u0) + 4 &&
+              offsetof(TextureUVCoordinateSet, _u1) == offsetof(TextureUVCoordinateSet, _u0) + 8 && offsetof(TextureUVCoordinateSet, _v1) == offsetof(TextureUVCoordinateSet, _u0) + 12);
+static_assert(sizeof(TextureUVCoordinateSet) == 0x60);   // GlassFaces.cpp FacePictureSize
 static_assert(sizeof(ActorCategory) == sizeof(std::uint32_t));
 static_assert(static_cast<unsigned>(ActorCategory::Player) == Map::PlayerCategory);
 static_assert(static_cast<unsigned>(ActorCategory::Mob) == Map::MobCategory);

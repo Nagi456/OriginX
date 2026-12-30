@@ -316,13 +316,6 @@ inline bool UsableRequest(const Request& r) {
     return r.width >= 64 && r.width <= MaxSide && r.width % 64 == 0 && (r.height == r.width || r.height == r.width / 2) &&
         KnownCape(r.capeId);
 }
-// A cape-less native echo may retain the saved cape only when picture and arm model match exactly.
-inline bool MatchesCapeEcho(const Request& desired, uint32_t width, uint32_t height, bool slim,
-                            const std::vector<uint8_t>& rgba) {
-    const size_t size = static_cast<size_t>(desired.width) * desired.height * 4;
-    return desired.capeId != 0 && UsableRequest(desired) && width == desired.width && height == desired.height &&
-           slim == (desired.slim != 0) && rgba.size() == size && std::memcmp(rgba.data(), desired.rgba, size) == 0;
-}
 
 
 #ifdef _WIN32

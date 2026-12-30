@@ -30,9 +30,6 @@ static_assert(sizeof(Mob)==16 && sizeof(Shared)==182520);
 static_assert(std::is_trivially_copyable<Shared>::value);
 static_assert(offsetof(Shared,mobs)==240 && offsetof(Shared,cells)==2288 && offsetof(Shared,heights)==67824 && offsetof(Shared,cave)==100592 && offsetof(Shared,biomes)==100600 && offsetof(Shared,blocks)==116984 && offsetof(Shared,under)==149752);
 inline bool Valid(const Shared& s,uint32_t pid) {return s.magic==Magic && s.version==Version && s.size==sizeof(s) && s.pid==pid && s.mobCount<=MaxMobs && s.locality<=2 && s.realm<=1 && s.cave<=1;}
-// Cave mode: the top solid block above the player (roofY) against the eye height. In at 6+ blocks above the eyes,
-// out again only at 2 or less, so standing under a tree or a ledge does not flip it back and forth.
-inline bool CaveNext(bool cave,int roofY,double eyeY) {const double d=roofY-eyeY;return cave?d>2:d>=6;}
 inline bool Fresh(uint64_t at,uint64_t now) {return at && at<=now && now-at<=3000;}
 inline uint32_t ConnectionLocality(bool canRead,bool hasConnection,int type,std::string_view host) {
  if(!canRead || !hasConnection)return 0;

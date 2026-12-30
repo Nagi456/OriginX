@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { channelAccess, handleStatus } from "../src/status";
+import { signPass } from "../src/pass";
 import { makeToken, readToken } from "../src/token";
 import { NOW, fakeFetch, json, memoryBucket, testEnv } from "./helpers";
 
@@ -179,4 +180,24 @@ it("does not log the member id or arbitrary Discord error body", async () => {
   expect(output).not.toContain("42");
   expect(output).not.toContain("private-member-info");
   error.mockRestore();
+});
+
+describe("early and test lists need the PC's pass once PASS_REQUIRED is set", () => {
+  const go = async (required: string, channels: string[] | null, exp = NOW / 1000 + 100, sub = "42") => {
+    const env = testEnv({ FILES: memoryBucket({ ...BOTH }), PASS_REQUIRED: required });
+    vi.stubGlobal("fetch", fakeFetch(() => member(["200", "500"])).fn);
+    const headers: Record<string, string> = { authorization: `Bearer ${await makeToken(env.SIGNING_KEY, "42", NOW)}` };
+    if (channels) headers["x-originx-pass"] = await signPass(env, { sub, pc: "p", ch: channels, iat: 0, exp });
+    const res = await handleStatus(new Request("https://site.example/launcher/status", { headers }), env, NOW);
+    const body = (await res.json()) as any;
+    return { early: !!body.channels.early, test: !!body.channels.test, verified: body.roles.verified };
+  };
+  it("gives what the pass names, and nothing without a right one", async () => {
+    expect(await go("", null)).toEqual({ early: true, test: true, verified: true });
+    expect(await go("yes", null)).toEqual({ early: false, test: false, verified: true });
+    expect(await go("yes", ["stable", "early", "test"])).toEqual({ early: true, test: true, verified: true });
+    expect(await go("yes", ["stable"])).toEqual({ early: false, test: false, verified: true });
+    expect(await go("yes", ["stable", "early", "test"], NOW / 1000 - 1)).toEqual({ early: false, test: false, verified: true });
+    expect(await go("yes", ["stable", "early", "test"], undefined, "43")).toEqual({ early: false, test: false, verified: true });
+  });
 });

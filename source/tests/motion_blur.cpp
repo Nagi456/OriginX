@@ -12,10 +12,6 @@ int main() {
     assert(BlendFactor(150, Normal, true) == 0);
     assert(BlendFactor(5, Normal, false) == 0);
     assert(BlendFactor(0, Normal, true) == 0);
-    assert(HistoryUsable(1920, 1080, 28, 1920, 1080, 28));
-    assert(!HistoryUsable(1920, 1080, 28, 1920, 1111, 28));
-    assert(!HistoryUsable(1920, 1080, 87, 1920, 1080, 28));
-    assert(!HistoryUsable(0, 0, 0, 1920, 1080, 28));
     assert(Encode(false, 2) == 0 && !On(0));
     assert(On(Encode(true, 2)) && StrengthOf(Encode(true, 2)) == 2);
     assert(StrengthOf(Encode(true, 9)) == 2 && StrengthOf(Encode(true, 0)) == 0);

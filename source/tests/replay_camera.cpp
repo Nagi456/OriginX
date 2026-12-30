@@ -73,6 +73,10 @@ int main()
         assert(!FromJson("{\"schemaVersion\":2,\"keyframes\":[]}", b, error) && !error.empty());
         error.clear();
         assert(!FromJson("not json", b, error) && !error.empty());
+        const std::string digits(400000, '1');   // read by std::regex, these ended the HUD (see texture_packs.cpp)
+        assert(!FromJson("{\"schemaVersion\":" + digits + ",\"keyframes\":[]}", b, error));
+        assert(!FromJson("{\"schemaVersion\":1,\"keyframes\":[{\"t\":" + digits + "}]}", b, error));
+        assert(!FromJson("{\"schemaVersion\":1,\"keyframes\":[{\"other\":\"" + digits + "\"}]}", b, error));
         error.clear();
         assert(!FromJson("{\"schemaVersion\":1}", b, error) && !error.empty());
     }

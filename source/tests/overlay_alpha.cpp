@@ -256,5 +256,40 @@ int main()
         assert(art[6 * 12 + 6] == 0xFF10162Au && art[2 * 12 + 6] == 0xFF10162Au && art[6 * 12 + 2] == 0xFF10162Au);
         assert((art[2 * 12 + 2] >> 24) == 153 && (art[0] >> 24) == 153 && (art[10 * 12 + 6] >> 24) == 153);
     }
+    {   // 2026-12-30 author report (test392): the Replays button faded in, and only the rows of its word went to the game again;
+        // the box above and below them stayed faint. Its colours are the same in every frame, only its alpha grows.
+        const int w = 60, h = 40;
+        const auto frame = [&](uint8_t alpha, bool word, std::vector<uint32_t>& px, std::vector<Glass>& shapes) {
+            px.assign(w * h, Key);
+            for (int y = 5; y < 35; ++y) for (int x = 4; x < 56; ++x) px[y * w + x] = 0x0F1528;
+            if (word) for (int y = 15; y < 22; ++y) for (int x = 20; x < 40; ++x) px[y * w + x] = 0xDEE8FA;
+            shapes = {{4, 5, 56, 35, 0, 0x0F1528, alpha}};
+        };
+        std::vector<uint32_t> onScreen, shown, px; std::vector<Glass> was, now;
+        bool first = true;
+        for (const auto& [alpha, word] : {std::pair<uint8_t, bool>{40, false}, {110, true}, {160, true}, {204, true}, {204, true}}) {
+            frame(alpha, word, px, now);
+            int top = h, bottom = 0;   // the rows whose colours changed, as MyClient.cpp finds them
+            for (int y = 0; y < h; ++y)
+                if (first || !std::equal(px.begin() + y * w, px.begin() + (y + 1) * w, shown.begin() + y * w)) { top = std::min(top, y); bottom = y + 1; }
+            const bool more = ChangedRows(was, now, h, top, bottom);
+            assert(more == (first || was[0].alpha != now[0].alpha));
+            shown = px; was = now;
+            std::vector<uint32_t> whole = px;
+            Finish(whole.data(), w, h, 0, h, {}, {}, now);
+            if (first) onScreen = whole;
+            else if (bottom > top) std::copy(whole.begin() + top * w, whole.begin() + bottom * w, onScreen.begin() + top * w);
+            assert(onScreen == whole);
+            first = false;
+        }
+        int top = h, bottom = 0;
+        assert(!ChangedRows(was, now, h, top, bottom) && top == h && bottom == 0);   // nothing changed: nothing is sent
+        // one more shape, one gone: the rows of the ones that differ, not of those they share
+        const std::vector<Translucent> a{{0, 1, 5, 3, 1, 9}, {0, 30, 5, 33, 1, 9}}, b{{0, 1, 5, 3, 1, 9}, {0, 10, 5, 12, 1, 9}, {0, 30, 5, 33, 1, 9}};
+        top = h; bottom = 0; assert(ChangedRows(a, b, h, top, bottom) && top == 10 && bottom == 12);
+        top = h; bottom = 0; assert(ChangedRows(b, a, h, top, bottom) && top == 10 && bottom == 12);
+        const std::vector<Ink> i{{0, -4, 5, 90, 7}};
+        top = h; bottom = 0; assert(ChangedRows(std::vector<Ink>{}, i, h, top, bottom) && top == 0 && bottom == h);
+    }
     std::puts("overlay alpha ok");
 }

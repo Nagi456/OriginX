@@ -63,6 +63,13 @@ bool DisableDiagnostic(void* target)
     return true;
 }
 
+bool SetActive(void* target, bool on)
+{
+    if (!target) return false;
+    std::lock_guard lock(mutex);
+    return (on ? MH_EnableHook(target) : MH_DisableHook(target)) == MH_OK;
+}
+
 bool InGameImage(const void* address)
 {
     static const auto range = [] {
@@ -89,7 +96,7 @@ const char* LastError() {
 }
 
 namespace {
-struct Tracked { const char* name; std::atomic<std::uint64_t>* calls; std::uint64_t last; std::atomic<std::uint64_t>* ns = nullptr; std::uint64_t lastNs = 0; std::uint64_t lastCalls = 0; };
+struct Tracked { const char* name; std::atomic<std::uint64_t>* calls; std::uint64_t last; };
 std::mutex trackMutex;
 std::vector<Tracked> tracked;
 std::vector<std::string> disabledNames, disabledSeen;
@@ -127,44 +134,12 @@ bool Disabled(const char* name)
     return true;
 }
 
-void Track(const char* name, std::atomic<std::uint64_t>* calls, std::atomic<std::uint64_t>* ns)
+void Track(const char* name, std::atomic<std::uint64_t>* calls)
 {
     if (!name || !calls) return;
     std::lock_guard lock(trackMutex);
     for (const auto& t : tracked) if (t.calls == calls) return;
-    const std::uint64_t c = calls->load(std::memory_order_relaxed);
-    tracked.push_back({name, calls, c, ns, ns ? ns->load(std::memory_order_relaxed) : 0, c});
-}
-
-std::string TimeReport(double seconds, std::size_t top)
-{
-    struct Row { std::uint64_t ns, calls; const char* name; };
-    std::vector<Row> rows;
-    std::uint64_t all = 0;
-    {
-        std::lock_guard lock(trackMutex);
-        for (auto& t : tracked)
-        {
-            if (!t.ns) continue;
-            const std::uint64_t ns = t.ns->load(std::memory_order_relaxed), c = t.calls->load(std::memory_order_relaxed);
-            rows.push_back({ns - t.lastNs, c - t.lastCalls, t.name});
-            all += ns - t.lastNs;
-            t.lastNs = ns;
-            t.lastCalls = c;
-        }
-    }
-    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.ns > b.ns; });
-    const double per = seconds > 0 ? seconds : 1.0;
-    char item[200];
-    std::snprintf(item, sizeof item, "all hooks %.1f ms/s;", static_cast<double>(all) / 1e6 / per);
-    std::string text = item;
-    for (std::size_t i = 0; i < rows.size() && i < top && rows[i].ns > 0; ++i)
-    {
-        std::snprintf(item, sizeof item, " %s=%.2f ms/s (%.0f calls/s)", rows[i].name, static_cast<double>(rows[i].ns) / 1e6 / per,
-                      static_cast<double>(rows[i].calls) / per);
-        text += item;
-    }
-    return text;
+    tracked.push_back({name, calls, calls->load(std::memory_order_relaxed)});
 }
 
 std::string CallReport(double seconds, std::size_t top)

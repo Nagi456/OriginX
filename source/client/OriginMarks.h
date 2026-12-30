@@ -55,7 +55,6 @@ inline bool Prefix(std::string_view text, unsigned tier, char (&out)[6]) {
 inline Table tables[2];
 inline std::atomic<uint32_t> current{0}, readers{0};
 inline std::atomic<bool> visible{false};
-inline std::atomic<uint64_t> statMarkAlloc{0};
 // One producer. Readers pin before selecting the published table.
 struct Read {
     Read() { ++readers; }

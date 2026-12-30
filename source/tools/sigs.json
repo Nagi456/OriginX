@@ -1723,48 +1723,6 @@
    }
   },
   {
-   "name": "UiUpdateHook",
-   "purpose": "UIScene::frameUpdate（計測のみ）",
-   "breaks": "Perf の HUD 計測行",
-   "fatal": false,
-   "lastUpdated": "1.26.71.1",
-   "symbols": [
-    "?frameUpdate@UIScene@@UEAAXAEAVMinecraftUIFrameUpdateContext@@@Z"
-   ],
-   "builds": {
-    "1.26.51.1": {
-     "rva": "0x4857430",
-     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 48 8B 41 40",
-     "unique": true,
-     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38"
-    },
-    "1.26.60.5": {
-     "rva": "0x4CCF370",
-     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 48 8B 41 40",
-     "unique": true,
-     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38"
-    },
-    "1.26.62.1": {
-     "rva": "0x4CCF540",
-     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 48 8B 41 40",
-     "unique": true,
-     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38"
-    },
-    "1.26.70.3": {
-     "rva": "0x6443520",
-     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 48 8B 41 40",
-     "unique": true,
-     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38"
-    },
-    "1.26.71.1": {
-     "rva": "0x64688D0",
-     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 48 8B 41 40",
-     "unique": true,
-     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38"
-    }
-   }
-  },
-  {
    "name": "UiRenderHook",
    "purpose": "UIScene::render（計測のみ）",
    "breaks": "Perf の HUD 計測行",
@@ -2039,57 +1997,6 @@
    }
   },
   {
-   "name": "HudTickHook",
-   "purpose": "HudScreenController::tick（計測のみ）",
-   "breaks": "Perf の HUD 計測行",
-   "fatal": false,
-   "lastUpdated": "1.26.71.1",
-   "symbols": [
-    "?tick@HudScreenController@@UEAA?AW4DirtyFlag@ui@@XZ",
-    "?tick@HudScreenController@@MEAA?AW4DirtyFlag@ui@@XZ"
-   ],
-   "builds": {
-    "1.26.51.1": {
-     "rva": "0x4EA00A0",
-     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC B8 03 00 00 48 8D AC 24 80 00 00 00 44 0F 29 85 20 03 00 00",
-     "unique": true,
-     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC B8"
-    },
-    "1.26.45.1": {
-     "rva": "0x4EE81F0",
-     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 88 03 00 00 48 8D AC 24 80 00 00 00 44 0F 29 85 F0 02 00 00",
-     "unique": true,
-     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 88"
-    },
-    "1.26.60.5": {
-     "rva": "0x4B5EB90",
-     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC C8 03 00 00 48 8D AC 24 80 00 00 00 44 0F 29 85 30 03 00 00 0F 29 BD 20 03 00 00 0F 29 B5 10 03 00 00 48 C7 85 08 03 00 00 FE FF FF FF 48 89 CE 48 8B 89 F0 0B 00 00 E8 ?? ?? ?? ?? 48 89 F1 E8 ?? ?? ?? ?? 8B 8E 94 0D 00 00 85 C9 7F ?? FF C1 89 8E 94 0D 00 00 48 89 B5 00 03 00 00 48 8B 8E 18 0E 00 00 48 8B 91 C0 00 00 00 48 85 D2 89 85 CC 02 00 00 0F 84 ?? ?? ?? ?? 83 7A 08 00 0F 84 ?? ?? ?? ?? 0F 57 C0 0F 29 85 D0 00 00 00 8B 42 08 85 C0 74 ?? 44 8D 40 01 F0 44 0F B1 42 08 75 ?? 0F 10 81 B8 00 00 00 48 8B 89 B8 00 00 00 0F 29 85 D0 00 00 00 EB ?? 48 8B 8D D0 00 00 00 48 8B 01 48 8B 40 78 FF 15 ?? ?? ?? ?? 90 48 8B B5 D8 00 00 00 48 85 F6 74 ?? F0 FF 4E 08 75 ?? 48 8B 06 48 8B 00 48 89 F1 FF 15 ?? ?? ?? ?? F0 FF 4E 0C 75 ?? 48 8B 06 48 8B 40 08 48 89 F1 FF 15 ?? ?? ?? ?? 48 8B 85 00 03 00 00 48 8B 80 48 0D 00 00 48 8B 48 48 48 85 C9 0F 84 ?? ?? ?? ?? 80 39 00 75 ?? C7 04 25 00 00 00 00 DE C0 AD DE 48 8B 48 58 48 8B 01 48 8B 80 F0 00 00 00 FF 15 ?? ?? ?? ?? 48 85 C0 74 ?? 48 89 C3 48 8D 48 08 E8 ?? ?? ?? ?? 83 F8 FF 74 ?? 89 C6 48 8B 8B 00 02 00 00 48 8B 01 48 8B 80 60 04 00 00 FF 15 ?? ?? ?? ?? 83 FE 06 0F 84 ?? ?? ?? ?? 83 FE 05 75 ?? 83 F8 06",
-     "unique": true,
-     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC C8",
-     "note": "26.51.1 から tools/findsig.py（文字列・並び・呼び出し元）と、関数の大きさ・呼び出し数・参照数・vtable の照合で特定（2026-11-29）。26.60.5 と 26.62.1 で同じパターン"
-    },
-    "1.26.62.1": {
-     "rva": "0x4B5ED60",
-     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC C8 03 00 00 48 8D AC 24 80 00 00 00 44 0F 29 85 30 03 00 00 0F 29 BD 20 03 00 00 0F 29 B5 10 03 00 00 48 C7 85 08 03 00 00 FE FF FF FF 48 89 CE 48 8B 89 F0 0B 00 00 E8 ?? ?? ?? ?? 48 89 F1 E8 ?? ?? ?? ?? 8B 8E 94 0D 00 00 85 C9 7F ?? FF C1 89 8E 94 0D 00 00 48 89 B5 00 03 00 00 48 8B 8E 18 0E 00 00 48 8B 91 C0 00 00 00 48 85 D2 89 85 CC 02 00 00 0F 84 ?? ?? ?? ?? 83 7A 08 00 0F 84 ?? ?? ?? ?? 0F 57 C0 0F 29 85 D0 00 00 00 8B 42 08 85 C0 74 ?? 44 8D 40 01 F0 44 0F B1 42 08 75 ?? 0F 10 81 B8 00 00 00 48 8B 89 B8 00 00 00 0F 29 85 D0 00 00 00 EB ?? 48 8B 8D D0 00 00 00 48 8B 01 48 8B 40 78 FF 15 ?? ?? ?? ?? 90 48 8B B5 D8 00 00 00 48 85 F6 74 ?? F0 FF 4E 08 75 ?? 48 8B 06 48 8B 00 48 89 F1 FF 15 ?? ?? ?? ?? F0 FF 4E 0C 75 ?? 48 8B 06 48 8B 40 08 48 89 F1 FF 15 ?? ?? ?? ?? 48 8B 85 00 03 00 00 48 8B 80 48 0D 00 00 48 8B 48 48 48 85 C9 0F 84 ?? ?? ?? ?? 80 39 00 75 ?? C7 04 25 00 00 00 00 DE C0 AD DE 48 8B 48 58 48 8B 01 48 8B 80 F0 00 00 00 FF 15 ?? ?? ?? ?? 48 85 C0 74 ?? 48 89 C3 48 8D 48 08 E8 ?? ?? ?? ?? 83 F8 FF 74 ?? 89 C6 48 8B 8B 00 02 00 00 48 8B 01 48 8B 80 60 04 00 00 FF 15 ?? ?? ?? ?? 83 FE 06 0F 84 ?? ?? ?? ?? 83 FE 05 75 ?? 83 F8 06",
-     "unique": true,
-     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC C8",
-     "note": "26.51.1 から tools/findsig.py（文字列・並び・呼び出し元）と、関数の大きさ・呼び出し数・参照数・vtable の照合で特定（2026-11-29）。26.60.5 と 26.62.1 で同じパターン"
-    },
-    "1.26.70.3": {
-     "rva": "0x6765480",
-     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC B8 03 00 00 48 8D AC 24 80 00 00 00 44 0F 29 85 20 03 00 00",
-     "unique": true,
-     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC B8"
-    },
-    "1.26.71.1": {
-     "rva": "0x678A880",
-     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC B8 03 00 00 48 8D AC 24 80 00 00 00 44 0F 29 85 20 03 00 00",
-     "unique": true,
-     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC B8"
-    }
-   }
-  },
-  {
    "name": "TessColorObjectHook",
    "purpose": "Tessellator::color(Color)",
    "breaks": "Block Outline の色（補助）",
@@ -2280,102 +2187,6 @@
      "pattern": "41 57 41 56 56 57 55 53 48 81 EC D8 00 00 00 44 0F 29 BC 24 C0 00 00 00",
      "unique": true,
      "check": "41 57 41 56 56 57 55 53 48 81 EC D8 00 00 00 44"
-    }
-   }
-  },
-  {
-   "name": "ItemUpdateHook",
-   "purpose": "InventoryItemRenderer::update（計測のみ）",
-   "breaks": "Perf の HUD 計測行",
-   "fatal": false,
-   "lastUpdated": "1.26.71.1",
-   "symbols": [
-    "?update@InventoryItemRenderer@@UEAA_NAEAVIClientInstance@@AEAVUIControl@@AEBVUIScene@@@Z"
-   ],
-   "builds": {
-    "1.26.51.1": {
-     "rva": "0x8DDA3A0",
-     "pattern": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 4C 89 C3 48 89 D7 48 89 CE 48 8B 02",
-     "unique": true,
-     "check": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45"
-    },
-    "1.26.60.5": {
-     "rva": "0x5755400",
-     "pattern": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 4C 89 C3 48 89 D7 48 89 CE 48 8B 02",
-     "unique": true,
-     "check": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45"
-    },
-    "1.26.45.1": {
-     "rva": "0x5AACFB0",
-     "pattern": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 4C 89 C3 48 89 D7 48 89 CE 48 8B 02",
-     "unique": true,
-     "check": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45"
-    },
-    "1.26.62.1": {
-     "rva": "0x5755BC0",
-     "pattern": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 4C 89 C3 48 89 D7 48 89 CE 48 8B 02",
-     "unique": true,
-     "check": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45"
-    },
-    "1.26.70.3": {
-     "rva": "0xA525D90",
-     "pattern": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 4C 89 C3 48 89 D7 48 89 CE 48 8B 02",
-     "unique": true,
-     "check": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45"
-    },
-    "1.26.71.1": {
-     "rva": "0xA54BF10",
-     "pattern": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 4C 89 C3 48 89 D7 48 89 CE 48 8B 02",
-     "unique": true,
-     "check": "55 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45"
-    }
-   }
-  },
-  {
-   "name": "ItemRenderHook",
-   "purpose": "InventoryItemRenderer::render（計測のみ）",
-   "breaks": "Perf の HUD 計測行",
-   "fatal": false,
-   "lastUpdated": "1.26.71.1",
-   "symbols": [
-    "?render@InventoryItemRenderer@@UEAAXAEAVMinecraftUIRenderContext@@AEAVIClientInstance@@AEAVUIControl@@H@Z"
-   ],
-   "builds": {
-    "1.26.51.1": {
-     "rva": "0x8DDB400",
-     "pattern": "55 41 57 41 56 41 54 56 57 53 48 81 EC 40 01 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 B0 00 00 00 48 C7 85 A8 00 00 00 FE FF FF FF 48 8B 81 00 01 00 00",
-     "unique": true,
-     "check": "55 41 57 41 56 41 54 56 57 53 48 81 EC 40 01 00"
-    },
-    "1.26.60.5": {
-     "rva": "0x5756490",
-     "pattern": "55 41 57 41 56 41 54 56 57 53 48 81 EC 40 01 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 B0 00 00 00 48 C7 85 A8 00 00 00 FE FF FF FF 48 8B 81 00 01 00 00",
-     "unique": true,
-     "check": "55 41 57 41 56 41 54 56 57 53 48 81 EC 40 01 00"
-    },
-    "1.26.45.1": {
-     "rva": "0x5AAE1D0",
-     "pattern": "55 41 57 41 56 41 54 56 57 53 48 81 EC 40 01 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 B0 00 00 00 48 C7 85 A8 00 00 00 FE FF FF FF 48 8B 81 00 01 00 00",
-     "unique": true,
-     "check": "55 41 57 41 56 41 54 56 57 53 48 81 EC 40 01 00"
-    },
-    "1.26.62.1": {
-     "rva": "0x5756C50",
-     "pattern": "55 41 57 41 56 41 54 56 57 53 48 81 EC 40 01 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 B0 00 00 00 48 C7 85 A8 00 00 00 FE FF FF FF 48 8B 81 00 01 00 00",
-     "unique": true,
-     "check": "55 41 57 41 56 41 54 56 57 53 48 81 EC 40 01 00"
-    },
-    "1.26.70.3": {
-     "rva": "0xA526B90",
-     "pattern": "55 41 57 41 56 56 57 53 48 81 EC 48 01 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 B0 00 00 00 48 C7 85 A8 00 00 00 FE FF FF FF 48 8B 81 00 01 00 00",
-     "unique": true,
-     "check": "55 41 57 41 56 56 57 53 48 81 EC 48 01 00 00 48"
-    },
-    "1.26.71.1": {
-     "rva": "0xA54CD10",
-     "pattern": "55 41 57 41 56 56 57 53 48 81 EC 48 01 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 B0 00 00 00 48 C7 85 A8 00 00 00 FE FF FF FF 48 8B 81 00 01 00 00",
-     "unique": true,
-     "check": "55 41 57 41 56 56 57 53 48 81 EC 48 01 00 00 48"
     }
    }
   },
@@ -2839,7 +2650,7 @@
   {
    "name": "?getGlobalResourcePacksPath@ResourcePackPaths@@YA?AV?$PathBuffer@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Core@@XZ",
    "purpose": "ResourcePackPaths::getGlobalResourcePacksPath。ゲームが読むパック一覧ファイルの場所（今のアカウントのフォルダー）",
-   "breaks": "テクスチャ切替（別アカウントのフォルダーに書くことがある）",
+   "breaks": "専用のパック一覧（client/PackList.cpp。無いとみんなの一覧に書く）、テクスチャ切替（別アカウントのフォルダーに書くことがある）",
    "fatal": false,
    "lastUpdated": "1.26.71.1",
    "symbols": [
@@ -4448,7 +4259,7 @@
    "purpose": "BlockSerializationUtils::tryGetBlockFromNBT",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.62.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "?tryGetBlockFromNBT@BlockSerializationUtils@@YA?AU?$pair@W4NBTState@BlockSerializationUtils@@PEBVBlock@@@std@@AEBVCompoundTag@@PEAUNbtToBlockCache@1@@Z"
    ],
@@ -4476,6 +4287,18 @@
      "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18 02 00 00 48 8D AC 24 80 00 00 00 48 C7 85 90 01 00 00 FE FF FF FF 4C 89 C7 49 89 D6",
      "unique": true,
      "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18"
+    },
+    "1.26.70.3": {
+     "rva": "0x4F9E210",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38 03 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 A0 02 00 00 48 C7 85 98 02 00 00 FE FF FF FF 4C 89 C6 49 89 D5",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38"
+    },
+    "1.26.71.1": {
+     "rva": "0x4FC36C0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38 03 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 A0 02 00 00 48 C7 85 98 02 00 00 FE FF FF FF 4C 89 C6 49 89 D5",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38"
     }
    }
   },
@@ -4570,7 +4393,7 @@
   },
   {
    "name": "TessellatorBegin",
-   "purpose": "Tessellator::begin(DebugContextCallback, PrimitiveMode, int, bool)。Hitbox の線をゲームの世界の中に描く（client/HitboxWorld.cpp）",
+   "purpose": "Tessellator::begin(DebugContextCallback, PrimitiveMode, int, bool)。Hitbox の線をゲームの世界の中に描く（client/WorldLines.cpp）",
    "breaks": "Hitbox（前の描き方に戻る：体の後ろの線も見え、赤と青の線は出ない）",
    "fatal": false,
    "lastUpdated": "1.26.71.1",
@@ -4618,7 +4441,7 @@
   },
   {
    "name": "TessellatorVertex",
-   "purpose": "Tessellator::vertex(float, float, float)。Hitbox の線をゲームの世界の中に描く（client/HitboxWorld.cpp）",
+   "purpose": "Tessellator::vertex(float, float, float)。Hitbox の線をゲームの世界の中に描く（client/WorldLines.cpp）",
    "breaks": "Hitbox（前の描き方に戻る：体の後ろの線も見え、赤と青の線は出ない）",
    "fatal": false,
    "lastUpdated": "1.26.71.1",
@@ -4935,7 +4758,7 @@
    "purpose": "LevelRendererCamera::renderBlockEntities（毎フレームのブロックエンティティ描画）",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.51.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "?renderBlockEntities@LevelRendererCamera@@UEAAXAEAVBaseActorRenderContext@@_N@Z"
    ],
@@ -4946,6 +4769,36 @@
      "unique": true,
      "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 98",
      "note": "26.51.1: LevelRendererPlayer の vtable（extractNameTags 0x46B2F00 が slot 12、0xE8DE710）の slot 16 が 0x46B9FD0 で、ここへの jmp（LevelRendererPlayer の override は MCFOLD）。slot 1 の getCameraType は 2 を返す。"
+    },
+    "1.26.45.1": {
+     "rva": "0x315A790",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 98 00 00 00 44 89 C3",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 98"
+    },
+    "1.26.60.5": {
+     "rva": "0x5369270",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 98 00 00 00 44 89 C3 48 89 D6",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 98"
+    },
+    "1.26.62.1": {
+     "rva": "0x53695E0",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 98 00 00 00 44 89 C3 48 89 D6",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 98"
+    },
+    "1.26.70.3": {
+     "rva": "0x5CF22A0",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 88 00 00 00 44 89 C3",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 88"
+    },
+    "1.26.71.1": {
+     "rva": "0x5D17750",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 88 00 00 00 44 89 C3",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 88"
     }
    }
   },
@@ -4954,7 +4807,7 @@
    "purpose": "RenderDragon の材料インスタンスに vec4 の uniform を入れる関数（手持ちの描画コマンドの実行 0x5EABA60 が ChangeColor などを入れる）",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.51.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "MyClient::SetUniformVec4(dragon material instance)"
    ],
@@ -4965,6 +4818,38 @@
      "unique": true,
      "check": "41 57 41 56 56 57 55 53 48 83 EC 28 48 89 CE 44",
      "note": "(instance, u16* 番号, {u64 個数, float* 値})。値を 個数×16 バイト、instance+0x28 のデータの、+0x30 の表の番号の位置へ写す。0x535CDC0 は同じ形の mat4 版（最後の shl が 6）で、パターンの末尾 49 C1 E0 04 で分かれる"
+    },
+    "1.26.45.1": {
+     "rva": "0x544E6C0",
+     "pattern": "41 57 41 56 56 57 55 53 48 83 EC 28 48 89 CE 44 0F B7 32 4C 8B 79 30 41 C1 E6 04 43 0F B7 4C 37 08 48 39 4E 20 0F 86 ?? ?? ?? ?? 4C 89 C7 4D 8B 00 4D 85 C0 0F 84 ?? ?? ?? ?? 48 89 D3 48 03 4E 28 48 8B 57 08 49 C1 E0 04",
+     "unique": true,
+     "check": "41 57 41 56 56 57 55 53 48 83 EC 28 48 89 CE 44"
+    },
+    "1.26.60.5": {
+     "rva": "0x56795F0",
+     "pattern": "41 57 41 56 56 57 55 53 48 83 EC 28 48 89 CE 44 0F B7 32 4C 8B 79 30 41 C1 E6 04 43 0F B7 4C 37 08 48 39 4E 20 0F 86 ?? ?? ?? ?? 4C 89 C7 4D 8B 00 4D 85 C0 0F 84 ?? ?? ?? ?? 48 89 D3 48 03 4E 28 48 8B 57 08 49 C1 E0 04",
+     "unique": true,
+     "check": "41 57 41 56 56 57 55 53 48 83 EC 28 48 89 CE 44"
+    },
+    "1.26.62.1": {
+     "rva": "0x5679DB0",
+     "pattern": "41 57 41 56 56 57 55 53 48 83 EC 28 48 89 CE 44 0F B7 32 4C 8B 79 30 41 C1 E6 04 43 0F B7 4C 37 08 48 39 4E 20 0F 86 ?? ?? ?? ?? 4C 89 C7 4D 8B 00 4D 85 C0 0F 84 ?? ?? ?? ?? 48 89 D3 48 03 4E 28 48 8B 57 08 49 C1 E0 04",
+     "unique": true,
+     "check": "41 57 41 56 56 57 55 53 48 83 EC 28 48 89 CE 44"
+    },
+    "1.26.70.3": {
+     "rva": "0xC1FF50",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 28 48 89 D0 48 8B 79 30 44 0F B7 51 3A 44 89 D2 C1 E2 04 48 89 FB 45 85 D2 74 2E 4D 8B 00 49 89 D2 48 89 FB 66 66 66 66 2E 0F 1F 84 00 00 00 00 00 4C 8B 1B 4D 39 43 28 74 0F 48 83 C3 10 49 83 C2 F0 75 ED E9 5F 01 00 00 48 01 FA 48 39 D3 0F 83 53 01 00 00 48 29 FB 49 89 DE 49 C1 EE 04 66 44 89 30 C6 40 02 01 49 8B 11 4D 8B 41 08 41 89 DD 41 81 E5 F0 FF 0F 00 46 0F B7 54 2F 08 4C 03 51 20 49 C1 E0 04",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 28",
+     "note": "26.70 から (this, out 番号 3 バイト, 名前のハッシュ*, {値*, 個数}*)。中で名前を探してから入れる。26.62 までは (this, 番号*, {個数, 値*}*)。client/Schematic.cpp の SchemUniformHook"
+    },
+    "1.26.71.1": {
+     "rva": "0xC44E90",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 28 48 89 D0 48 8B 79 30 44 0F B7 51 3A 44 89 D2 C1 E2 04 48 89 FB 45 85 D2 74 2E 4D 8B 00 49 89 D2 48 89 FB 66 66 66 66 2E 0F 1F 84 00 00 00 00 00 4C 8B 1B 4D 39 43 28 74 0F 48 83 C3 10 49 83 C2 F0 75 ED E9 5F 01 00 00 48 01 FA 48 39 D3 0F 83 53 01 00 00 48 29 FB 49 89 DE 49 C1 EE 04 66 44 89 30 C6 40 02 01 49 8B 11 4D 8B 41 08 41 89 DD 41 81 E5 F0 FF 0F 00 46 0F B7 54 2F 08 4C 03 51 20 49 C1 E0 04",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 28",
+     "note": "26.70 から (this, out 番号 3 バイト, 名前のハッシュ*, {値*, 個数}*)。中で名前を探してから入れる。26.62 までは (this, 番号*, {個数, 値*}*)。client/Schematic.cpp の SchemUniformHook"
     }
    }
   },
@@ -4973,7 +4858,7 @@
    "purpose": "BlockTessellator::tessellateInWorld（1 ブロックを置いた時の形で頂点にする）",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.51.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "MyClient::BlockTessellator::tessellateInWorld(tessellator, block, position, cached)"
    ],
@@ -4984,6 +4869,36 @@
      "unique": true,
      "check": "41 57 41 56 56 57 55 53 48 81 EC B8 00 00 00 0F",
      "note": "26.51.1: (this, Tessellator&, Block const&, BlockPos const&, bool) -> bool。形の番号の表（0x9E まで）で分かれ、最後に region->getExtraBlock(pos) の水を足す"
+    },
+    "1.26.45.1": {
+     "rva": "0x238D140",
+     "pattern": "41 57 41 56 56 57 55 53 48 81 EC B8 00 00 00 0F 29 B4 24 A0 00 00 00",
+     "unique": true,
+     "check": "41 57 41 56 56 57 55 53 48 81 EC B8 00 00 00 0F"
+    },
+    "1.26.60.5": {
+     "rva": "0x681AAD0",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC B8 00 00 00 0F 29 B4 24 A0 00 00 00 4C 89 CF",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC B8"
+    },
+    "1.26.62.1": {
+     "rva": "0x681B6D0",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC B8 00 00 00 0F 29 B4 24 A0 00 00 00 4C 89 CF",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC B8"
+    },
+    "1.26.70.3": {
+     "rva": "0x5F9F8F0",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC A8 00 00 00 0F 29 B4 24 90 00 00 00 4C 89 CF",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC A8"
+    },
+    "1.26.71.1": {
+     "rva": "0x5FC4DA0",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC A8 00 00 00 0F 29 B4 24 90 00 00 00 4C 89 CF",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC A8"
     }
    }
   },
@@ -4992,7 +4907,7 @@
    "purpose": "BlockTessellator のコンストラクタ（自分用に 1 つ作る。大きさ 0x479E0）",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.51.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "MyClient::BlockTessellator::BlockTessellator(region)"
    ],
@@ -5003,6 +4918,36 @@
      "unique": true,
      "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38",
      "note": "26.51.1: (this, BlockSource*)。大きさは呼び出し元 0x47EF857 の new から。region は null でよい"
+    },
+    "1.26.45.1": {
+     "rva": "0x2379AB0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 48 01 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 B0 00 00 00 48 C7 85 A8 00 00 00 FE FF FF FF 48 89 D6 49 89 CF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 48"
+    },
+    "1.26.60.5": {
+     "rva": "0x680A450",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38 01 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 A0 00 00 00 48 C7 85 98 00 00 00 FE FF FF FF 48 89 D6 49 89 CF 66 C7 01 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38"
+    },
+    "1.26.62.1": {
+     "rva": "0x680B050",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38 01 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 A0 00 00 00 48 C7 85 98 00 00 00 FE FF FF FF 48 89 D6 49 89 CF 66 C7 01 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38"
+    },
+    "1.26.70.3": {
+     "rva": "0x5F8D5E0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38 01 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 A0 00 00 00 48 C7 85 98 00 00 00 FE FF FF FF 48 89 D6 49 89 CF 66 C7 01 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38"
+    },
+    "1.26.71.1": {
+     "rva": "0x5FB2A90",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38 01 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 A0 00 00 00 48 C7 85 98 00 00 00 FE FF FF FF 48 89 D6 49 89 CF 66 C7 01 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38"
     }
    }
   },
@@ -5011,7 +4956,7 @@
    "purpose": "BlockTessellator::setRegion（見る世界を渡し、20×20×20 の覚え書きを消す）",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.51.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "MyClient::BlockTessellator::setRegion(region)"
    ],
@@ -5022,15 +4967,45 @@
      "unique": true,
      "check": "56 57 53 48 83 EC 20 48 89 D7 48 89 CE 48 89 51",
      "note": "26.51.1: (this, BlockSource&)。+8 / +0x6C8 / +0x478C0 に region、+0x6B8 の角を -2 に戻す"
+    },
+    "1.26.45.1": {
+     "rva": "0x237A980",
+     "pattern": "56 57 53 48 83 EC 20 48 89 D7 48 89 CE 48 89 51 08",
+     "unique": true,
+     "check": "56 57 53 48 83 EC 20 48 89 D7 48 89 CE 48 89 51"
+    },
+    "1.26.60.5": {
+     "rva": "0x680B210",
+     "pattern": "41 57 41 56 56 57 53 48 83 EC 50 48 89 D7 48 89 CE 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 48 48 89 51 08",
+     "unique": true,
+     "check": "41 57 41 56 56 57 53 48 83 EC 50 48 89 D7 48 89"
+    },
+    "1.26.62.1": {
+     "rva": "0x680BE10",
+     "pattern": "41 57 41 56 56 57 53 48 83 EC 50 48 89 D7 48 89 CE 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 48 48 89 51 08",
+     "unique": true,
+     "check": "41 57 41 56 56 57 53 48 83 EC 50 48 89 D7 48 89"
+    },
+    "1.26.70.3": {
+     "rva": "0x5F8E390",
+     "pattern": "41 57 41 56 56 57 53 48 83 EC 50 48 89 D7 48 89 CE 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 48 48 89 51 08",
+     "unique": true,
+     "check": "41 57 41 56 56 57 53 48 83 EC 50 48 89 D7 48 89"
+    },
+    "1.26.71.1": {
+     "rva": "0x5FB3840",
+     "pattern": "41 57 41 56 56 57 53 48 83 EC 50 48 89 D7 48 89 CE 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 48 48 89 51 08",
+     "unique": true,
+     "check": "41 57 41 56 56 57 53 48 83 EC 50 48 89 D7 48 89"
     }
    }
   },
   {
    "name": "SchemTessBegin",
-   "purpose": "Tessellator::begin",
+   "purpose": "Tessellator::begin()",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.51.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "MyClient::Tessellator::begin()"
    ],
@@ -5041,6 +5016,36 @@
      "unique": true,
      "check": "56 48 83 EC 20 80 B9 A0 02 00 00 00 0F 85 C7 00",
      "note": "26.51.1: +0x255 か +0x2A0 が立っている間は何もしない。頂点と「次の値」を空にし、+0x2A0 = 1、+0x255 = 1"
+    },
+    "1.26.45.1": {
+     "rva": "0x1F40FE0",
+     "pattern": "56 48 83 EC 20 80 B9 90 02 00 00 00",
+     "unique": true,
+     "check": "56 48 83 EC 20 80 B9 90 02 00 00 00 0F 85 C7 00"
+    },
+    "1.26.60.5": {
+     "rva": "0x5417440",
+     "pattern": "56 48 83 EC 20 48 89 CE 80 B9 A0 02 00 00 00",
+     "unique": true,
+     "check": "56 48 83 EC 20 48 89 CE 80 B9 A0 02 00 00 00 0F"
+    },
+    "1.26.62.1": {
+     "rva": "0x54177B0",
+     "pattern": "56 48 83 EC 20 48 89 CE 80 B9 A0 02 00 00 00",
+     "unique": true,
+     "check": "56 48 83 EC 20 48 89 CE 80 B9 A0 02 00 00 00 0F"
+    },
+    "1.26.70.3": {
+     "rva": "0x2211D20",
+     "pattern": "56 48 83 EC 20 48 89 CE 80 B9 A0 02 00 00 00",
+     "unique": true,
+     "check": "56 48 83 EC 20 48 89 CE 80 B9 A0 02 00 00 00 0F"
+    },
+    "1.26.71.1": {
+     "rva": "0x2236D40",
+     "pattern": "56 48 83 EC 20 48 89 CE 80 B9 A0 02 00 00 00",
+     "unique": true,
+     "check": "56 48 83 EC 20 48 89 CE 80 B9 A0 02 00 00 00 0F"
     }
    }
   },
@@ -5049,7 +5054,7 @@
    "purpose": "Block の描画レイヤー（BlockTessellator::mRenderingLayer に入れる）",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.51.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "MyClient::RenderLayerOf(block)"
    ],
@@ -5060,6 +5065,36 @@
      "unique": true,
      "check": "56 48 83 EC 20 48 89 CE E8 03 4E 83 FC 48 8B 4E",
      "note": "26.51.1: (Block const&) -> 下位 8 ビット"
+    },
+    "1.26.45.1": {
+     "rva": "0xFD1B50",
+     "pattern": "56 48 83 EC 20 48 89 CE E8 ?? ?? ?? ?? 48 8B 4E 68",
+     "unique": true,
+     "check": "56 48 83 EC 20 48 89 CE E8 03 02 00 00 48 8B 4E"
+    },
+    "1.26.60.5": {
+     "rva": "0x6A39970",
+     "pattern": "56 48 83 EC 20 48 89 CE E8 ?? ?? ?? ?? 48 8B 4E 68",
+     "unique": true,
+     "check": "56 48 83 EC 20 48 89 CE E8 43 BD 72 FC 48 8B 4E"
+    },
+    "1.26.62.1": {
+     "rva": "0x6A3A570",
+     "pattern": "56 48 83 EC 20 48 89 CE E8 ?? ?? ?? ?? 48 8B 4E 68",
+     "unique": true,
+     "check": "56 48 83 EC 20 48 89 CE E8 A3 B0 72 FC 48 8B 4E"
+    },
+    "1.26.70.3": {
+     "rva": "0x626EB50",
+     "pattern": "56 48 83 EC 20 48 89 CE E8 ?? ?? ?? ?? 48 8B 4E 68",
+     "unique": true,
+     "check": "56 48 83 EC 20 48 89 CE E8 E3 13 A0 FE 48 8B 4E"
+    },
+    "1.26.71.1": {
+     "rva": "0x6294000",
+     "pattern": "56 48 83 EC 20 48 89 CE E8 ?? ?? ?? ?? 48 8B 4E 68",
+     "unique": true,
+     "check": "56 48 83 EC 20 48 89 CE E8 E3 13 A0 FE 48 8B 4E"
     }
    }
   },
@@ -5068,7 +5103,7 @@
    "purpose": "mce::Mesh のデストラクタ",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.51.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "MyClient::mce::Mesh::~Mesh()"
    ],
@@ -5079,6 +5114,36 @@
      "unique": true,
      "check": "55 56 57 53 48 83 EC 38 48 8D 6C 24 30 48 C7 45",
      "note": "26.51.1: (this)。メモリそのものは返さない"
+    },
+    "1.26.45.1": {
+     "rva": "0x429B050",
+     "pattern": "55 56 57 53 48 83 EC 38 48 8D 6C 24 30 48 C7 45 00 FE FF FF FF 48 89 CE E8 ?? ?? ?? ?? 48 8B 8E 50 02 00 00",
+     "unique": true,
+     "check": "55 56 57 53 48 83 EC 38 48 8D 6C 24 30 48 C7 45"
+    },
+    "1.26.60.5": {
+     "rva": "0x4DEA7C0",
+     "pattern": "56 57 48 83 EC 28 48 89 CE E8 ?? ?? ?? ?? 48 8B 8E 48 02 00 00",
+     "unique": true,
+     "check": "56 57 48 83 EC 28 48 89 CE E8 42 F4 FF FF 48 8B"
+    },
+    "1.26.62.1": {
+     "rva": "0x4DEA990",
+     "pattern": "56 57 48 83 EC 28 48 89 CE E8 ?? ?? ?? ?? 48 8B 8E 48 02 00 00",
+     "unique": true,
+     "check": "56 57 48 83 EC 28 48 89 CE E8 42 F4 FF FF 48 8B"
+    },
+    "1.26.70.3": {
+     "rva": "0x4B3F550",
+     "pattern": "55 56 57 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF 48 89 CE E8 ?? ?? ?? ?? 90 48 8B 8E 48 02 00 00",
+     "unique": true,
+     "check": "55 56 57 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8"
+    },
+    "1.26.71.1": {
+     "rva": "0x4B64A00",
+     "pattern": "55 56 57 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF 48 89 CE E8 ?? ?? ?? ?? 90 48 8B 8E 48 02 00 00",
+     "unique": true,
+     "check": "55 56 57 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8"
     }
    }
   },
@@ -5087,7 +5152,7 @@
    "purpose": "BlockSource からまわりのバイオームを取る（草や葉の色）",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.51.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "MyClient::BlockSource::biomeArea(out, position, 16, 4)"
    ],
@@ -5098,6 +5163,36 @@
      "unique": true,
      "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68",
      "note": "26.51.1: (this, 戻り値, BlockPos const&, int, int)。戻り値は {int, int, vector<uint>}。読み込まれていないチャンクは飛ばす"
+    },
+    "1.26.45.1": {
+     "rva": "0x24944F0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 44 89 CE 4C 89 C7 48 89 CB",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68"
+    },
+    "1.26.60.5": {
+     "rva": "0x32DC9D0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 44 89 CE 4C 89 C7 49 89 D6",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68"
+    },
+    "1.26.62.1": {
+     "rva": "0x32DC930",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 44 89 CE 4C 89 C7 49 89 D6",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68"
+    },
+    "1.26.70.3": {
+     "rva": "0x3FD3240",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 44 89 CE 4C 89 C7 49 89 D6",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68"
+    },
+    "1.26.71.1": {
+     "rva": "0x3FF86F0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 44 89 CE 4C 89 C7 49 89 D6",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68"
     }
    }
   },
@@ -5106,7 +5201,7 @@
    "purpose": "BiomeTintCache にまわりのバイオームを渡す",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.51.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "MyClient::BiomeTintCache::take(area)"
    ],
@@ -5117,6 +5212,36 @@
      "unique": true,
      "check": "41 56 56 57 53 48 83 EC 28 48 89 D6 48 89 CF 48",
      "note": "26.51.1: (BlockTessellator + 0x42D90, area)。area の vector は移される"
+    },
+    "1.26.45.1": {
+     "rva": "0x77ADF20",
+     "pattern": "41 56 56 57 53 48 83 EC 28 48 89 D6 48 89 CF 48 8D 81 38 4B 00 00",
+     "unique": true,
+     "check": "41 56 56 57 53 48 83 EC 28 48 89 D6 48 89 CF 48"
+    },
+    "1.26.60.5": {
+     "rva": "0x6A1CFF0",
+     "pattern": "56 57 53 48 83 EC 30 48 89 D6 48 89 CF 48 8D 81 38 4B 00 00",
+     "unique": true,
+     "check": "56 57 53 48 83 EC 30 48 89 D6 48 89 CF 48 8D 81"
+    },
+    "1.26.62.1": {
+     "rva": "0x6A1DBF0",
+     "pattern": "56 57 53 48 83 EC 30 48 89 D6 48 89 CF 48 8D 81 38 4B 00 00",
+     "unique": true,
+     "check": "56 57 53 48 83 EC 30 48 89 D6 48 89 CF 48 8D 81"
+    },
+    "1.26.70.3": {
+     "rva": "0x2EF9360",
+     "pattern": "56 57 53 48 83 EC 30 48 89 D6 48 89 CF 48 8D 81 38 4B 00 00",
+     "unique": true,
+     "check": "56 57 53 48 83 EC 30 48 89 D6 48 89 CF 48 8D 81"
+    },
+    "1.26.71.1": {
+     "rva": "0x2F1E450",
+     "pattern": "56 57 53 48 83 EC 30 48 89 D6 48 89 CF 48 8D 81 38 4B 00 00",
+     "unique": true,
+     "check": "56 57 53 48 83 EC 30 48 89 D6 48 89 CF 48 8D 81"
     }
    }
   },
@@ -5125,7 +5250,7 @@
    "purpose": "BiomeTintCache をその区画の分だけ計算する",
    "breaks": "Schematic",
    "fatal": false,
-   "lastUpdated": "1.26.51.1",
+   "lastUpdated": "1.26.71.1",
    "symbols": [
     "MyClient::BiomeTintCache::fill(origin, function)"
    ],
@@ -5136,6 +5261,36 @@
      "unique": true,
      "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68",
      "note": "26.51.1: (BlockTessellator + 0x42D90, BlockPos const&, 空の std::function)。ゲームは区画ごとに 0x1C944E1 で呼ぶ。+0x4B1C が計算済みの印"
+    },
+    "1.26.45.1": {
+     "rva": "0x77AC690",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68 48 8D 6C 24 60 48 C7 45 00 FE FF FF FF 48 89 D7 48 89 CE 8B 42 08",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 68"
+    },
+    "1.26.60.5": {
+     "rva": "0x6A1B8C0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 38 48 8D 6C 24 30 48 C7 45 00 FE FF FF FF 48 89 D7 48 89 CE 8B 42 08 89 81 18 4B 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 38"
+    },
+    "1.26.62.1": {
+     "rva": "0x6A1C4C0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 38 48 8D 6C 24 30 48 C7 45 00 FE FF FF FF 48 89 D7 48 89 CE 8B 42 08 89 81 18 4B 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 38"
+    },
+    "1.26.70.3": {
+     "rva": "0x2EF7C30",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 38 48 8D 6C 24 30 48 C7 45 00 FE FF FF FF 48 89 D7 48 89 CE 8B 42 08 89 81 18 4B 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 38"
+    },
+    "1.26.71.1": {
+     "rva": "0x2F1CD20",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 38 48 8D 6C 24 30 48 C7 45 00 FE FF FF FF 48 89 D7 48 89 CE 8B 42 08 89 81 18 4B 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 38"
     }
    }
   },
@@ -5438,6 +5593,294 @@
      "unique": true,
      "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 78",
      "note": "名前「mob_effects_renderer」を比べる部品の生成関数 → 一致した時の飛び先が書くクラス表の 16 番目。中で textures/ui/hud_mob_effect_background を使う（2026-12-24）"
+    }
+   }
+  },
+  {
+   "name": "GlassFaceHook",
+   "purpose": "BlockTessellator::_getTexture。ブロックの面の絵を選ぶ",
+   "breaks": "Connected Glass",
+   "fatal": false,
+   "lastUpdated": "1.26.71.1",
+   "symbols": [
+    "MyClient::BlockTessellator::_getTexture(pos, block, face, variant, graphics)"
+   ],
+   "builds": {
+    "1.26.45.1": {
+     "rva": "0x2382850",
+     "pattern": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D 89 C6 48 89 D3 49 89 CF 48 8B B4 24 98 00 00 00 8B BC 24 90 00 00 00",
+     "unique": true,
+     "check": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D",
+     "note": "面ごとに61か所から呼ばれる。+8 が region、答えの +4 から u0 v0 u1 v1（2026-12-26 に6つの版の中身で確認）"
+    },
+    "1.26.51.1": {
+     "rva": "0x602C0E0",
+     "pattern": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D 89 C6 48 89 D3 49 89 CF 48 8B B4 24 98 00 00 00 8B BC 24 90 00 00 00",
+     "unique": true,
+     "check": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D",
+     "note": "面ごとに61か所から呼ばれる。+8 が region、答えの +4 から u0 v0 u1 v1（2026-12-26 に6つの版の中身で確認）"
+    },
+    "1.26.60.5": {
+     "rva": "0x68103A0",
+     "pattern": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D 89 C6 48 89 D3 49 89 CF 48 8B B4 24 98 00 00 00 8B BC 24 90 00 00 00",
+     "unique": true,
+     "check": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D",
+     "note": "面ごとに61か所から呼ばれる。+8 が region、答えの +4 から u0 v0 u1 v1（2026-12-26 に6つの版の中身で確認）"
+    },
+    "1.26.62.1": {
+     "rva": "0x6810FA0",
+     "pattern": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D 89 C6 48 89 D3 49 89 CF 48 8B B4 24 98 00 00 00 8B BC 24 90 00 00 00",
+     "unique": true,
+     "check": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D",
+     "note": "面ごとに61か所から呼ばれる。+8 が region、答えの +4 から u0 v0 u1 v1（2026-12-26 に6つの版の中身で確認）"
+    },
+    "1.26.70.3": {
+     "rva": "0x5F951C0",
+     "pattern": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D 89 C6 48 89 D3 49 89 CF 48 8B B4 24 98 00 00 00 8B BC 24 90 00 00 00",
+     "unique": true,
+     "check": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D",
+     "note": "面ごとに61か所から呼ばれる。+8 が region、答えの +4 から u0 v0 u1 v1（2026-12-26 に6つの版の中身で確認）"
+    },
+    "1.26.71.1": {
+     "rva": "0x5FBA670",
+     "pattern": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D 89 C6 48 89 D3 49 89 CF 48 8B B4 24 98 00 00 00 8B BC 24 90 00 00 00",
+     "unique": true,
+     "check": "41 57 41 56 56 57 55 53 48 83 EC 38 44 89 CD 4D",
+     "note": "面ごとに61か所から呼ばれる。+8 が region、答えの +4 から u0 v0 u1 v1（2026-12-26 に6つの版の中身で確認）"
+    }
+   }
+  },
+  {
+   "name": "ActorBatchHook",
+   "purpose": "DataDrivenRendererV2::tryAddActor。まとめて描く生き物の列に入れる所",
+   "breaks": "Freelook で見回す時に自分の頭が動かないこと",
+   "fatal": false,
+   "lastUpdated": "1.26.71.1",
+   "symbols": [
+    "MyClient::DataDrivenRendererV2::tryAddActor(actor, renderer, shadow context)"
+   ],
+   "builds": {
+    "1.26.45.1": {
+     "rva": "0x2330FA0",
+     "pattern": "41 56 56 57 55 53 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 38 4C 8B 11",
+     "unique": true,
+     "check": "41 56 56 57 55 53 48 83 EC 40 48 8B 05 CF F0 1D"
+    },
+    "1.26.51.1": {
+     "rva": "0x5FE3100",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 68 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 60 48 8B 01",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 68"
+    },
+    "1.26.60.5": {
+     "rva": "0x6EBA680",
+     "pattern": "41 56 56 57 55 53 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 38 4C 8B 51 08",
+     "unique": true,
+     "check": "41 56 56 57 55 53 48 83 EC 40 48 8B 05 2F DA 44"
+    },
+    "1.26.62.1": {
+     "rva": "0x6EBB280",
+     "pattern": "41 56 56 57 55 53 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 38 4C 8B 51 08",
+     "unique": true,
+     "check": "41 56 56 57 55 53 48 83 EC 40 48 8B 05 2F EE 44"
+    },
+    "1.26.70.3": {
+     "rva": "0x5F51FB0",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 68 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 60 48 8B 41 08",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 68"
+    },
+    "1.26.71.1": {
+     "rva": "0x5F77460",
+     "pattern": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 68 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 60 48 8B 41 08",
+     "unique": true,
+     "check": "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 68"
+    }
+   }
+  },
+  {
+   "name": "GetI18n",
+   "purpose": "getI18n。ゲームの文章（全部の画面・アイテム名）の言語を持つもの。Game Language が chooseLanguage を呼ぶ",
+   "breaks": "Game Language で文章の言語が変わること（切り替えは断られる）",
+   "fatal": false,
+   "lastUpdated": "1.26.71.1",
+   "symbols": [
+    "?getI18n@@YAAEAVI18n@@XZ"
+   ],
+   "builds": {
+    "1.26.51.1": {
+     "rva": "0x44E6A0",
+     "pattern": "55 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 65 48 8B 14 25 58 00 00 00 48 8B 0C CA 3B 81 04 00 00 00 7F 0D 48 8D 05 ?? ?? ?? ?? 48 83 C4 30 5D C3 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? FF 75 DE 48 8D 0D ?? ?? ?? ?? E8 4F 00 00 00 48 8D 0D D8 0A 00 00",
+     "unique": true,
+     "check": "55 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF"
+    },
+    "1.26.60.5": {
+     "rva": "0x498290",
+     "pattern": "55 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 65 48 8B 14 25 58 00 00 00 48 8B 0C CA 3B 81 04 00 00 00 7F 0D 48 8D 05 ?? ?? ?? ?? 48 83 C4 30 5D C3 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? FF 75 DE 48 8D 0D ?? ?? ?? ?? E8 4F 00 00 00 90 48 8D 0D D7 0A 00 00",
+     "unique": true,
+     "check": "55 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF"
+    },
+    "1.26.62.1": {
+     "rva": "0x498290",
+     "pattern": "55 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 65 48 8B 14 25 58 00 00 00 48 8B 0C CA 3B 81 04 00 00 00 7F 0D 48 8D 05 ?? ?? ?? ?? 48 83 C4 30 5D C3 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? FF 75 DE 48 8D 0D ?? ?? ?? ?? E8 4F 00 00 00 90 48 8D 0D D7 0A 00 00",
+     "unique": true,
+     "check": "55 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF"
+    },
+    "1.26.70.3": {
+     "rva": "0xDEC5A0",
+     "pattern": "55 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 65 48 8B 14 25 58 00 00 00 48 8B 0C CA 3B 81 04 00 00 00 7F 0D 48 8D 05 ?? ?? ?? ?? 48 83 C4 30 5D C3 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? FF 75 DE 48 8D 0D ?? ?? ?? ?? E8 4F 00 00 00 90 48 8D 0D D7 0A 00 00",
+     "unique": true,
+     "check": "55 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF"
+    },
+    "1.26.71.1": {
+     "rva": "0xE11510",
+     "pattern": "55 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF FF FF 8B 05 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 65 48 8B 14 25 58 00 00 00 48 8B 0C CA 3B 81 04 00 00 00 7F 0D 48 8D 05 ?? ?? ?? ?? 48 83 C4 30 5D C3 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? FF 75 DE 48 8D 0D ?? ?? ?? ?? E8 4F 00 00 00 90 48 8D 0D D7 0A 00 00",
+     "unique": true,
+     "check": "55 48 83 EC 30 48 8D 6C 24 30 48 C7 45 F8 FE FF"
+    }
+   }
+  },
+  {
+   "name": "PlayPageHook",
+   "purpose": "ゲームの画面（Ore UI）のファイルを、Web エンジンの求めに応じて渡す所（cohtml::IAsyncResourceHandler::OnResourceRequest）",
+   "breaks": "PLAY 画面をホーム画面の見た目にすること（マイクラのままの見た目になる）",
+   "fatal": false,
+   "lastUpdated": "1.26.71.1",
+   "symbols": [
+    "MyClient::ResourceBroker::OnResourceRequest(request, response)"
+   ],
+   "builds": {
+    "1.26.45.1": {
+     "rva": "0x5F33060",
+     "pattern": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00 00 48 8D AC 24 80 00 00 00 48 C7 45 38 FE FF FF FF 4C 89 C6 48 89 D7 48 89 CB 48 8B 0D ?? ?? ?? ?? 48 8B 01 48 8B 40 10 FF 15 ?? ?? ?? ?? 88 45 37 48 8B 0D ?? ?? ?? ?? 48 8B 01 48 8B 40 18 B2 36 FF 15 ?? ?? ?? ?? 48 85 FF 0F 94 C0 48 85 F6 0F 94 C1 08 C1 75 ?? 48 8B 07 48 8B 40 18 48 89 F9 FF 15 ?? ?? ?? ?? 4C 8B 7B 08 48 8B 5B 10 49 39 DF 74 ?? 49 89 C6 4C 8B 25 ?? ?? ?? ?? 66 90 49 83 7F 18 10 4C 89 FA 72 ?? 49 8B 17 4D 8B 47 10 4C 89 F1 41 FF D4 85 C0 74 ?? 49 83 C7 28 49 39 DF 75 ?? 48 85 F6 74 ?? 48 8B 06 48 8B 40 40 48 89 F1 BA 01 00 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00"
+    },
+    "1.26.51.1": {
+     "rva": "0x5C64EE0",
+     "pattern": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00 00 48 8D AC 24 80 00 00 00 48 C7 45 38 FE FF FF FF 4C 89 C6 48 89 D7 49 89 CE 48 8B 0D ?? ?? ?? ?? 48 8B 01 48 8B 40 10 B2 36 FF 15 ?? ?? ?? ?? 88 45 37 48 85 FF 0F 94 C0 48 85 F6 0F 94 C1 08 C1 75 ?? 48 8B 07 48 8B 40 18 48 89 F9 FF 15 ?? ?? ?? ?? 4D 8B 7E 08 4D 8B 76 10 4D 39 F7 74 ?? 48 89 C3 4C 8B 25 ?? ?? ?? ?? 66 0F 1F 44 00 00 49 83 7F 18 10 4C 89 FA 72 ?? 49 8B 17 4D 8B 47 10 48 89 D9 41 FF D4 85 C0 74 ?? 49 83 C7 28 4D 39 F7 75 ?? 48 85 F6 74 ?? 48 8B 06 48 8B 40 40 48 89 F1 BA 01 00 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00"
+    },
+    "1.26.60.5": {
+     "rva": "0x64EA420",
+     "pattern": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00 00 48 8D AC 24 80 00 00 00 48 C7 45 38 FE FF FF FF 4C 89 C6 48 89 D7 49 89 CE 48 8B 0D ?? ?? ?? ?? 48 8B 01 48 8B 40 10 B2 36 FF 15 ?? ?? ?? ?? 88 45 37 48 85 FF 0F 94 C0 48 85 F6 0F 94 C1 08 C1 75 ?? 48 8B 07 48 8B 40 18 48 89 F9 FF 15 ?? ?? ?? ?? 90 4D 8B 7E 08 4D 8B 76 10 4D 39 F7 74 ?? 48 89 C3 4C 8B 25 ?? ?? ?? ?? 0F 1F 44 00 00 49 83 7F 18 10 4C 89 FA 72 ?? 49 8B 17 4D 8B 47 10 48 89 D9 41 FF D4 85 C0 74 ?? 49 83 C7 28 4D 39 F7 75 ?? 48 85 F6 74 ?? 48 8B 06 48 8B 40 40 48 89 F1 BA 01 00 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00"
+    },
+    "1.26.62.1": {
+     "rva": "0x64EB020",
+     "pattern": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00 00 48 8D AC 24 80 00 00 00 48 C7 45 38 FE FF FF FF 4C 89 C6 48 89 D7 49 89 CE 48 8B 0D ?? ?? ?? ?? 48 8B 01 48 8B 40 10 B2 36 FF 15 ?? ?? ?? ?? 88 45 37 48 85 FF 0F 94 C0 48 85 F6 0F 94 C1 08 C1 75 ?? 48 8B 07 48 8B 40 18 48 89 F9 FF 15 ?? ?? ?? ?? 90 4D 8B 7E 08 4D 8B 76 10 4D 39 F7 74 ?? 48 89 C3 4C 8B 25 ?? ?? ?? ?? 0F 1F 44 00 00 49 83 7F 18 10 4C 89 FA 72 ?? 49 8B 17 4D 8B 47 10 48 89 D9 41 FF D4 85 C0 74 ?? 49 83 C7 28 4D 39 F7 75 ?? 48 85 F6 74 ?? 48 8B 06 48 8B 40 40 48 89 F1 BA 01 00 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00"
+    },
+    "1.26.70.3": {
+     "rva": "0x732F520",
+     "pattern": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00 00 48 8D AC 24 80 00 00 00 48 C7 45 38 FE FF FF FF 4C 89 C6 48 89 D7 49 89 CE 48 8B 0D ?? ?? ?? ?? 48 8B 01 48 8B 40 10 B2 36 FF 15 ?? ?? ?? ?? 88 45 37 48 85 FF 0F 94 C0 48 85 F6 0F 94 C1 08 C1 75 ?? 48 8B 07 48 8B 40 18 48 89 F9 FF 15 ?? ?? ?? ?? 90 4D 8B 7E 08 4D 8B 76 10 4D 39 F7 74 ?? 48 89 C3 4C 8B 25 ?? ?? ?? ?? 0F 1F 44 00 00 49 83 7F 18 10 4C 89 FA 72 ?? 49 8B 17 4D 8B 47 10 48 89 D9 41 FF D4 85 C0 74 ?? 49 83 C7 28 4D 39 F7 75 ?? 48 85 F6 74 ?? 48 8B 06 48 8B 40 40 48 89 F1 BA 01 00 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00"
+    },
+    "1.26.71.1": {
+     "rva": "0x7354880",
+     "pattern": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00 00 48 8D AC 24 80 00 00 00 48 C7 45 38 FE FF FF FF 4C 89 C6 48 89 D7 49 89 CE 48 8B 0D ?? ?? ?? ?? 48 8B 01 48 8B 40 10 B2 36 FF 15 ?? ?? ?? ?? 88 45 37 48 85 FF 0F 94 C0 48 85 F6 0F 94 C1 08 C1 75 ?? 48 8B 07 48 8B 40 18 48 89 F9 FF 15 ?? ?? ?? ?? 90 4D 8B 7E 08 4D 8B 76 10 4D 39 F7 74 ?? 48 89 C3 4C 8B 25 ?? ?? ?? ?? 0F 1F 44 00 00 49 83 7F 18 10 4C 89 FA 72 ?? 49 8B 17 4D 8B 47 10 48 89 D9 41 FF D4 85 C0 74 ?? 49 83 C7 28 4D 39 F7 75 ?? 48 85 F6 74 ?? 48 8B 06 48 8B 40 40 48 89 F1 BA 01 00 00 00",
+     "unique": true,
+     "check": "55 41 57 41 56 41 54 56 57 53 48 81 EC C0 00 00"
+    }
+   }
+  },
+  {
+   "name": "PackFolderHook",
+   "purpose": "ふつうのフォルダーのパックから、ファイルを 1 つ読む所（DirectoryPackAccessStrategy::getAsset）",
+   "breaks": "起動直後の一瞬、ホーム画面のロゴと背景とボタンの角が、マイクラの元の絵になる（ほかは動く）",
+   "fatal": false,
+   "lastUpdated": "1.26.71.1",
+   "symbols": [
+    "MyClient::DirectoryPack::getAsset(path, result, trustedOnly)"
+   ],
+   "builds": {
+    "1.26.45.1": {
+     "rva": "0x1B6A7F0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 B8 98 10 00 00 E8 ?? ?? ?? ?? 48 29 C4 48 8D AC 24 80 00 00 00 48 C7 85 10 10 00 00 FE FF FF FF 45 88 CF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 B8 98 10 00"
+    },
+    "1.26.51.1": {
+     "rva": "0x19C3050",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 B8 98 10 00 00 E8 ?? ?? ?? ?? 48 29 C4 48 8D AC 24 80 00 00 00 48 C7 85 10 10 00 00 FE FF FF FF 45 88 CF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 B8 98 10 00"
+    },
+    "1.26.60.5": {
+     "rva": "0x27A1090",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 B8 58 10 00 00 E8 ?? ?? ?? ?? 48 29 C4 48 8D AC 24 80 00 00 00 48 C7 85 D0 0F 00 00 FE FF FF FF 45 88 CF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 B8 58 10 00"
+    },
+    "1.26.62.1": {
+     "rva": "0x27A0FF0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 B8 58 10 00 00 E8 ?? ?? ?? ?? 48 29 C4 48 8D AC 24 80 00 00 00 48 C7 85 D0 0F 00 00 FE FF FF FF 45 88 CF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 B8 58 10 00"
+    },
+    "1.26.70.3": {
+     "rva": "0x2D4DC70",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 B8 58 10 00 00 E8 ?? ?? ?? ?? 48 29 C4 48 8D AC 24 80 00 00 00 48 C7 85 D0 0F 00 00 FE FF FF FF 45 88 CF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 B8 58 10 00"
+    },
+    "1.26.71.1": {
+     "rva": "0x2D72CA0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 B8 58 10 00 00 E8 ?? ?? ?? ?? 48 29 C4 48 8D AC 24 80 00 00 00 48 C7 85 D0 0F 00 00 FE FF FF FF 45 88 CF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 B8 58 10 00"
+    }
+   }
+  },
+  {
+   "name": "PackOwnHook",
+   "purpose": "暗号化されたファイルも持てるフォルダーのパック（ゲーム自身のパック）から、ファイルを 1 つ読む所（DirectoryPackWithEncryptionAccessStrategy::getAsset）",
+   "breaks": "起動直後の一瞬、ホーム画面のロゴと背景とボタンの角が、マイクラの元の絵になる（ほかは動く）",
+   "fatal": false,
+   "lastUpdated": "1.26.71.1",
+   "symbols": [
+    "MyClient::DirectoryPackWithEncryption::getAsset(path, result, trustedOnly)"
+   ],
+   "builds": {
+    "1.26.45.1": {
+     "rva": "0x1B60DD0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC B8 0C 00 00 48 8D AC 24 80 00 00 00 48 C7 85 30 0C 00 00 FE FF FF FF 4C 89 C3",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC B8"
+    },
+    "1.26.51.1": {
+     "rva": "0x19B9830",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC A8 0C 00 00 48 8D AC 24 80 00 00 00 48 C7 85 20 0C 00 00 FE FF FF FF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC A8"
+    },
+    "1.26.60.5": {
+     "rva": "0x27985F0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18 0D 00 00 48 8D AC 24 80 00 00 00 48 C7 85 90 0C 00 00 FE FF FF FF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18"
+    },
+    "1.26.62.1": {
+     "rva": "0x2798550",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18 0D 00 00 48 8D AC 24 80 00 00 00 48 C7 85 90 0C 00 00 FE FF FF FF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18"
+    },
+    "1.26.70.3": {
+     "rva": "0x2D451B0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18 0D 00 00 48 8D AC 24 80 00 00 00 48 C7 85 90 0C 00 00 FE FF FF FF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18"
+    },
+    "1.26.71.1": {
+     "rva": "0x2D6A1E0",
+     "pattern": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18 0D 00 00 48 8D AC 24 80 00 00 00 48 C7 85 90 0C 00 00 FE FF FF FF",
+     "unique": true,
+     "check": "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18"
     }
    }
   }

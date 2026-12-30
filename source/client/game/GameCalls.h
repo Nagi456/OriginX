@@ -26,6 +26,7 @@ class LevelData;
 class LocalPlayer;
 class PackSourceFactory;
 class ResourceLoadManager;
+class CubemapBackgroundResources;
 class ResourcePack;
 class ResourcePackManager;
 class RepositorySources;
@@ -91,6 +92,11 @@ inline IContentManager& ContentManager(IMinecraftGame& game)
 inline Borrowed<ResourceLoadManager> LoadManager(IMinecraftGame& game)
 {
     return ClientLayout::Call<Borrowed<ResourceLoadManager>>(game, GameLoadManager);
+}
+// The title screen's background (TitleSky.h).
+inline Borrowed<CubemapBackgroundResources> TitleBackground(IMinecraftGame& game)
+{
+    return ClientLayout::Call<Borrowed<CubemapBackgroundResources>>(game, GameTitleSky);
 }
 inline std::uint64_t ClientInstanceCount(const IMinecraftGame& game)
 {

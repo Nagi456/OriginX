@@ -17,10 +17,12 @@ class MemoryGuards(unittest.TestCase):
     def test_looks_are_given_back_before_the_game_clears_the_world(self):
         # The game may forget all looks when a world is left; giving ours back later would take one of the next world's.
         text = (ROOT / 'client/MyClientData.cpp').read_text()
-        leave = text[text.index('void OnExit('):text.index('struct ClientInstanceGate {};')]
-        self.assertIn('closetLooks.Left(GiveLookBack{client})', leave)
+        leave = text[text.index('void OnExit('):text.index('struct ClientInstanceInnerGate {};')]
+        self.assertIn('if (client) closetLooks.Left(GiveLookBack{*client})', leave)
         hook = text[text.index('MYCLIENT_TYPE_INSTANCE_HOOK(LevelExitHook'):]
-        self.assertLess(hook.index('OnExit(reinterpret_cast<ClientInstance&>(*this))'), hook.index('origin()'))
+        # The client OriginX knows, taken before it is forgotten; never the hook's `this` (test_hook_this.py).
+        steps = [hook.index(step) for step in ('= MyClientGame::Client();', 'NoteClient(nullptr)', 'OnExit(client)', 'origin()')]
+        self.assertEqual(steps, sorted(steps))
     def test_aabb_callers_check_missing_box(self):
         for name in ('client/MyClientData.cpp', 'client/FeatureAdapter.cpp'):
             self.assertNotIn('*MyClientGame::AabbOf(', (ROOT/name).read_text())

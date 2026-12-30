@@ -103,48 +103,4 @@ inline bool PackageFileDamaged(const std::string& log)
 
 } // namespace PackageCache
 
-// What the switch script's check mode wrote (switch-check.log).
-struct SwitchCheck
-{
-    std::string installedVersion;   // "1.26.5101.0"
-    std::string signatureKind;      // "Store", "None", "Developer", ...
-    std::string folderRegistration; // InstallLocation when registered from a folder, else ""
-    bool alreadyNormal = false;     // "Normal launch is already <id>"
-    bool developmentMode = false;   // "Development mode registration: True" (decision A, 2026-11-19)
-    bool loose() const { return signatureKind == "None" || signatureKind == "Developer" || developmentMode; }
-};
-inline SwitchCheck ParseSwitchCheck(const std::string& text)
-{
-    SwitchCheck result;
-    size_t start = 0;
-    while (start <= text.size())
-    {
-        size_t end = text.find('\n', start);
-        if (end == std::string::npos) end = text.size();
-        std::string line = text.substr(start, end - start);
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-        auto after = [&](const char* key) -> const char* {
-            const size_t n = std::char_traits<char>::length(key);
-            return line.compare(0, n, key) == 0 ? line.c_str() + n : nullptr;
-        };
-        if (const char* v = after("Installed: "))
-        {
-            const std::string rest = v;
-            const size_t open = rest.find(" ("), close = rest.rfind(')');
-            if (open != std::string::npos && close != std::string::npos && close > open)
-            {
-                result.installedVersion = rest.substr(0, open);
-                result.signatureKind = rest.substr(open + 2, close - open - 2);
-            }
-            else result.installedVersion = rest;
-        }
-        else if (const char* v = after("Folder registration: ")) result.folderRegistration = v;
-        else if (after("Normal launch is already ")) result.alreadyNormal = true;
-        else if (const char* v = after("Development mode registration: ")) result.developmentMode = std::string(v) == "True";
-        if (end == text.size()) break;
-        start = end + 1;
-    }
-    return result;
-}
-
 } // namespace MyClientLauncher

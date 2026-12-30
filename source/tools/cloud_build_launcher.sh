@@ -38,7 +38,7 @@ x86_64-w64-mingw32-g++-posix -std=c++17 -O2 -Wall -Wextra -Wno-unknown-pragmas \
   launcher/MyClientLauncher.cpp launcher/vendor/tinyxml2/tinyxml2.cpp build/myclient_res.o build/helper_res.o \
   -o build/MyClientLauncher.exe \
   -municode -mwindows -luser32 -lgdi32 -lcomdlg32 -lshell32 -lole32 -luuid -lbcrypt -lversion -lwinhttp \
-  -lws2_32 -lwindowscodecs -lmsimg32 || fail "MyClientLauncher.exe"
+  -lws2_32 -lwindowscodecs -lcrypt32 -lmsimg32 || fail "MyClientLauncher.exe"
 echo "build $build"
 # compared by the author with the hash worked out again on their PC before signing (docs/signing.md §3)
 sha256sum build/MyClientLauncher.exe

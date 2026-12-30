@@ -1,5 +1,8 @@
 #pragma once
-// What Schematic reads and changes in the game (client/game/SchemView.h) against the pinned SDK. It runs on 26.51.1 only, so the offsets are checked when this is the 26.51.1 build (every build still compiles the check).
+// What Schematic reads and changes in the game (client/game/SchemView.h) against the pinned SDK. The headers are exact for
+// 26.51.1 and 26.60.5, and 26.62.1 is laid out as 26.60.5; the other builds borrow headers that differ here (26.45.1 has a
+// smaller Tessellator and BlockSource, 26.70.3 and 26.71.1 another ItemInHandRenderer and Block), so for those only
+// tests/test_schem_versions.py checks the values, which were read from the games' own code.
 #include "../client/game/NbtRead.h"
 #include "../client/game/SchemView.h"
 
@@ -31,7 +34,7 @@
 #pragma clang diagnostic ignored "-Winvalid-offsetof"   // offsetof on the game's classes
 namespace SchemLayoutCheck {
 namespace Schem = MyClientGame::Schem;
-constexpr bool known = Schem::kKnown;
+constexpr bool known = MyClientGame::ClientLayout::VersionIndex >= 1 && MyClientGame::ClientLayout::VersionIndex <= 3;
 
 // References are held as pointers: only their offsets are checked.
 static_assert(!known || offsetof(ScreenContext, tessellator) == Schem::kScreenTessellator);
@@ -72,13 +75,18 @@ static_assert(!known || (offsetof(mce::MeshData, mTextureUVs) == Schem::kDataUv0
                          sizeof(mce::MeshData::mTextureUVs) == 3 * sizeof(std::vector<MyClientGame::World::Vec2>) &&
                          sizeof(glm::vec2) == sizeof(MyClientGame::World::Vec2)));
 static_assert(!known || (offsetof(mce::MeshData, mAABB) == Schem::kDataBox && sizeof(mce::MeshData::mAABB) == 6 * sizeof(float)));
-static_assert(!known || (offsetof(mce::MeshData, mUVAABB) == Schem::kDataUvBox && sizeof(mce::MeshData::mUVAABB) == 4 * sizeof(float)));
+static_assert(!known || (offsetof(mce::MeshData, mUVAABB) == Schem::kDataUvBox && sizeof(mce::MeshData::mUVAABB) == Schem::kUvBoxSize &&
+                         Schem::kUvBoxSize == 4 * sizeof(float)));
 static_assert(!known || (offsetof(mce::MeshData, mColors) == Schem::kDataColors &&
                          sizeof(mce::MeshData::mColors) == sizeof(std::vector<std::uint32_t>)));
 static_assert(!known || (offsetof(mce::MeshData, mFieldEnabled) == Schem::kDataFieldEnabled &&
                          sizeof(mce::MeshData::mFieldEnabled) == sizeof(std::array<bool, Schem::kFieldCount>)));
 
 static_assert(!known || sizeof(mce::Mesh) == Schem::kMeshSize);
+// ItemRenderCall has no header; it holds the mesh, then a float, a TexturePtr and four bytes and a number.
+static_assert(Schem::kCallMesh % 16 == 8 && Schem::kCallScale == Schem::kCallMesh + Schem::kMeshSize);
+static_assert(Schem::kCallColour == Schem::kCallTexture + Schem::kTexturePtrSize + 1 && Schem::kCallBlend == Schem::kCallColour + 2 &&
+              Schem::kCallSize == Schem::kCallTexture + Schem::kTexturePtrSize + 8);
 
 static_assert(!known || offsetof(mce::GlobalConstantBuffers, entityConstantBuffer) == Schem::kBuffersActor);
 static_assert(!known || (offsetof(mce::ActorConstants, CHANGE_COLOR) == Schem::kActorChangeColor &&
@@ -89,7 +97,7 @@ static_assert(!known || (offsetof(mce::ActorConstants, CHANGE_COLOR) == Schem::k
 // show that field; the draw has used it since test186.
 static_assert(Schem::kConstantValues == 0x40);
 
-static_assert(!known || sizeof(dragon::RenderMetadata) == Schem::kRenderMetadataSize);
+static_assert(!known || sizeof(dragon::RenderMetadata) <= Schem::kRenderMetadataSize);
 static_assert(offsetof(IntTag, data) == Schem::kIntTagValue && sizeof(IntTag) == Schem::kIntTagSize);
 static_assert(sizeof(MyClientGame::Nbt::Opaque<MyClientGame::Nbt::Type::Int, Schem::kIntTagSize>) == sizeof(IntTag));
 

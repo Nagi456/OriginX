@@ -255,6 +255,39 @@ inline void Finish(uint32_t* px, int width, int height, int top, int bottom, con
     SmoothGlass(at, width, bottom - top, rows(shapes));
 }
 
+// How see-through a box is does not show in the picture's colours before Finish, so a box that only fades (the Replays button,
+// 2026-12-30) looks unchanged there. Compares the shapes of the picture on the screen with this frame's and widens
+// [top, bottom) by the rows of those that differ. top = height, bottom = 0 means no rows yet. True if there were any.
+inline bool Same(const Translucent& a, const Translucent& b)
+{
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom && a.color == b.color && a.alpha == b.alpha;
+}
+inline bool Same(const Ink& a, const Ink& b)
+{
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom && a.color == b.color;
+}
+inline bool Same(const Glass& a, const Glass& b)
+{
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom && a.radius == b.radius && a.color == b.color &&
+           a.alpha == b.alpha && a.corners == b.corners;
+}
+template <class T>
+bool ChangedRows(const std::vector<T>& was, const std::vector<T>& now, int height, int& top, int& bottom)
+{
+    size_t from = 0, wasEnd = was.size(), nowEnd = now.size();
+    while (from < wasEnd && from < nowEnd && Same(was[from], now[from])) ++from;
+    while (wasEnd > from && nowEnd > from && Same(was[wasEnd - 1], now[nowEnd - 1])) { --wasEnd; --nowEnd; }
+    bool any = false;
+    const auto add = [&](const T& t) {
+        const int a = std::max(t.top, 0), b = std::min(t.bottom, height);
+        if (b <= a) return;
+        top = std::min(top, a); bottom = std::max(bottom, b); any = true;
+    };
+    for (size_t i = from; i < wasEnd; ++i) if (i >= nowEnd || !Same(was[i], now[i])) add(was[i]);
+    for (size_t i = from; i < nowEnd; ++i) if (i >= wasEnd || !Same(was[i], now[i])) add(now[i]);
+    return any;
+}
+
 // The see-through G menu (test335, Settings: Menu opacity). The menu is drawn and blended solid as ever; this runs last, on
 // finished rows: a solid pixel in the panel with one of the menu's own surface colours gets that surface's alpha, one far
 // from all of them (text, icons, pictures) stays solid, and those between (soft edges) lie between. `dim` as in Backdrop,

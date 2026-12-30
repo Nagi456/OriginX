@@ -1,5 +1,4 @@
 #include "MotionBlur.h"
-#include "HudSession.h"
 #include "MinecraftDataProvider.h"
 #include "GameDataMirror.h"
 #include "BridgeChannel.h"
@@ -64,8 +63,7 @@ MyClientParty::Shared partySnapshot{};
 ULONGLONG partyOpenAttempt = 0;
 MyClientFeatures::Telemetry featureSnapshot{};
 MyClientFeatures::Server serverSnapshot{};
-MyClientFeatures::Stats statsSnapshot{}, statsPrevious{}, statsRate{};
-ULONGLONG statsPreviousAt = 0;
+MyClientFeatures::Stats statsSnapshot{};
 ULONGLONG featureOpenAttempt = 0;
 DWORD processId = 0;
 char armorItems[4][32] = {};   // Armor HUD icons: item id per slot from the DLL
@@ -73,6 +71,7 @@ ULONGLONG clockAt = 0, clockMovedAt = 0;   // Day Timer: last clock from the DLL
 int32_t clockTime = 0;
 uint32_t healthField = 0;   // Health Warning, fresh with clockAt (MyClientFeatures::DecodeHealth)
 MyClientFeatures::Debug debugSnapshot{};   // Debug Menu, fresh with clockAt
+MyClientFeatures::LookMore lookMoreSnapshot{};
 MyClientFeatures::Look lookSnapshot{};   // Block Details, fresh with clockAt
 MinecraftDataProvider::Gpu gpuSnapshot{};   // Debug Menu: the game's GPU (stays while the DLL channel is open)
 ULONGLONG lastOpenAttempt = 0;
@@ -89,6 +88,7 @@ bool replayRequested = false;
 bool replayBuffer = false;   // keep the session from joining so recording can start mid-game
 bool hitEffectCrit = false, hitEffectMagic = false;   // Hit Effect module (DLL spawns the particles)
 MyClientFeatures::Tools toolsField{};                  // the player's tools (PlayerTools.h)
+uint32_t chunkLookField = 0;                           // Chunk Border
 MyClientFeatures::Effects effectsSnapshot{};
 MyClientTools::HeldBack heldBack;                       // CPS Limiter: clicks kept from the game
 uint32_t motionBlurField = 0;                          // Motion Blur (MyClientMotionBlur::Encode)
@@ -124,17 +124,11 @@ uint32_t texturesSeq = 0;
 uint32_t outlineRgb = 0x50B4FF;
 uint32_t zoomKey = 'C';
 uint32_t zoomFactorX100 = 300;
-TargetBlockData target;
-BlockOutlineData block;
-BlockOutlineScreenData screen;
 
 void ClearSnapshot()
 {
     arrowsKnown = false;
     arrows = 0;
-    target = {};
-    block = {};
-    screen = {};
 }
 }
 
@@ -149,7 +143,7 @@ bool Initialize(HWND window)
 void Shutdown()
 {
     if (features.Data() && features.Lock()) { features.Data()->command = {}; features.Unlock(); }
-    features.Close(); comboSnapshot = {}; comboAt = 0; featureSnapshot = {}; serverSnapshot = {}; statsSnapshot = {}; statsPrevious = {}; statsRate = {}; statsPreviousAt = 0; featureOpenAttempt = 0;
+    features.Close(); comboSnapshot = {}; comboAt = 0; featureSnapshot = {}; serverSnapshot = {}; statsSnapshot = {}; featureOpenAttempt = 0;
     resources.Close(); resourceSnapshot = {}; resourceOpenAttempt = 0;
     mapChannel.Close(); mapSnapshot={}; mapOpenAttempt=0;
     mapFacesChannel.Close(); mapFacesSnapshot={}; mapFacesOpenAttempt=0;
@@ -290,7 +284,7 @@ void Tick(HWND window)
             gameLanguageOtherVersion = MyClientFeatures::Channel::ReadHeader(processId, header) &&
                                        MyClientFeatures::OtherVersion(header[0], header[1], header[2]) && header[3] == processId;
     }
-    if (!features.Data()) { comboSnapshot = {}; comboAt = 0; blockAnimationFlags = 0; gameLanguageCode[0] = 0; gameLanguageFlags = 0; featureSnapshot = {}; serverSnapshot = {}; statsSnapshot = {}; statsRate = {}; statsPreviousAt = 0; }
+    if (!features.Data()) { comboSnapshot = {}; comboAt = 0; blockAnimationFlags = 0; gameLanguageCode[0] = 0; gameLanguageFlags = 0; featureSnapshot = {}; serverSnapshot = {}; statsSnapshot = {}; }
     if (features.Data() && features.Lock(2)) {
         const auto snapshot = *features.Data();
         features.Unlock();
@@ -315,6 +309,7 @@ void Tick(HWND window)
             healthField = snapshot.clockReserved;
             debugSnapshot = snapshot.debug;
             lookSnapshot = snapshot.look;
+            lookMoreSnapshot = snapshot.lookMore;
             {
                 char name[sizeof(snapshot.gpuName)];
                 std::memcpy(name, snapshot.gpuName, sizeof(name)); name[sizeof(name) - 1] = 0;
@@ -322,26 +317,12 @@ void Tick(HWND window)
             }
             debugSnapshot.lookBlock[sizeof(debugSnapshot.lookBlock) - 1] = 0;
             debugSnapshot.biome[sizeof(debugSnapshot.biome) - 1] = 0;
-            // Per-second call counts of the DLL's game hooks (shown in the detail screens for diagnosis).
-            if (!statsPreviousAt) { statsPrevious = statsSnapshot; statsPreviousAt = now; }
-            else if (now - statsPreviousAt >= 1000) {
-                const double seconds = static_cast<double>(now - statsPreviousAt) / 1000.0;
-                const auto rate = [&](uint32_t current, uint32_t previous) {
-                    return static_cast<uint32_t>(static_cast<double>(static_cast<uint32_t>(current - previous)) / seconds + 0.5);
-                };
-                statsRate = {statsSnapshot.at,
-                             rate(statsSnapshot.lightBuild, statsPrevious.lightBuild), rate(statsSnapshot.lightSplit, statsPrevious.lightSplit),
-                             rate(statsSnapshot.lightCreate, statsPrevious.lightCreate), rate(statsSnapshot.nameTag, statsPrevious.nameTag),
-                             rate(statsSnapshot.nameTagLocal, statsPrevious.nameTagLocal), rate(statsSnapshot.outline, statsPrevious.outline),
-                             rate(statsSnapshot.tessColor, statsPrevious.tessColor), 0, 0, 0};
-                statsPrevious = statsSnapshot; statsPreviousAt = now;
-            }
         }
         else {
             // Game Language: a DLL of another channel version has no language fields, or not at this place (2026-11-28
             // review): say "restart" rather than "waiting" for ever.
             gameLanguageOtherVersion = MyClientFeatures::OtherVersion(snapshot.magic, snapshot.version, snapshot.size) && snapshot.pid == processId;
-            features.Close(); featureSnapshot = {}; serverSnapshot = {}; statsSnapshot = {}; statsRate = {}; statsPreviousAt = 0; gameLanguageCode[0] = 0; gameLanguageFlags = 0;
+            features.Close(); featureSnapshot = {}; serverSnapshot = {}; statsSnapshot = {}; gameLanguageCode[0] = 0; gameLanguageFlags = 0;
         }
     }
     if (!channel.Data())
@@ -394,27 +375,6 @@ void Tick(HWND window)
     arrowsKnown = (f.flags & MYCLIENT_HAS_ARROWS) != 0;
     if (arrowsKnown) inWorldAt = GetTickCount64();
     arrows = f.arrowCount;
-    if (f.flags & MYCLIENT_HAS_TARGET)
-    {
-        target = {true, f.blockX, f.blockY, f.blockZ};
-    }
-    if (f.flags & MYCLIENT_HAS_BOUNDS)
-    {
-        block = {true, f.minX, f.minY, f.minZ, f.maxX, f.maxY, f.maxZ};
-    }
-    if (f.flags & MYCLIENT_HAS_PROJECTION)
-    {
-        RECT clientRect{};
-        if (!GetClientRect(window, &clientRect) || clientRect.right <= 0 ||
-            clientRect.bottom <= 0 || clientRect.right > 32768 || clientRect.bottom > 32768)
-            return;
-        screen.valid = true;
-        for (int i = 0; i < 8; ++i)
-        {
-            screen.points[i].x = HudSession::Project(f.points[i].x, clientRect.right);
-            screen.points[i].y = HudSession::Project(f.points[i].y, clientRect.bottom);
-        }
-    }
 }
 
 // True only while the game is inside a world/server. The DLL's per-frame screen check (Stats.reserved,
@@ -452,30 +412,17 @@ int IsOnTitleScreen()
     return MyClientFeatures::HasFlag(statsSnapshot.reserved, MyClientFeatures::GameOnTitle) ? 1 : 0;
 }
 
+uint32_t GameGuiScale100()
+{
+    return MyClientFeatures::Fresh(statsSnapshot.at, GetTickCount64(), 1000) ? MyClientFeatures::GuiScale100Of(statsSnapshot.reserved) : 0u;
+}
+
 bool GetArrowCount(uint32_t& count)
 {
     count = arrows;
     return arrowsKnown;
 }
 Status GetStatus() { return status; }
-const wchar_t* GetStatusText()
-{
-    switch (status)
-    {
-    case Status::Disconnected: return L"DLL: not connected";
-    case Status::WaitingForData: return L"DLL: waiting for game data";
-    case Status::Live: return L"Game data: receiving";
-    case Status::Stale: return L"Game data: stale";
-    case Status::InvalidData: return L"Game data: incompatible / invalid";
-    }
-    return L"Game data: unknown";
-}
-const TargetBlockData& GetTargetBlockData() { return target; }
-const BlockOutlineData& GetBlockOutlineData() { return block; }
-const BlockOutlineScreenData& GetBlockOutlineScreenData() { return screen; }
-void UpdateBlockOutlineData(const BlockOutlineData& data) { block = data; }
-void UpdateBlockOutlineScreenData(const BlockOutlineScreenData& data) { screen = data; }
-void ClearBlockOutlineData() { block = {}; screen = {}; target = {}; }
 const std::vector<uint8_t>& GetSkin(uint32_t& width, uint32_t& height, uint32_t& changes) {
     width = skinW; height = skinH; changes = skinChanges; return skinRgba;
 }
@@ -684,20 +631,33 @@ bool GetLook(MyClientFeatures::Look& out) {
     out.name[sizeof(out.name) - 1] = out.tags[sizeof(out.tags) - 1] = out.held[sizeof(out.held) - 1] = 0;
     return true;
 }
+bool GetLookMore(MyClientFeatures::LookMore& out) {
+    if (!MyClientFeatures::Fresh(clockAt, GetTickCount64(), 1500)) return false;
+    out = lookMoreSnapshot;
+    out.states[sizeof(out.states) - 1] = out.mob[sizeof(out.mob) - 1] = 0;
+    out.items = (uint8_t)std::min<uint32_t>(out.items, MyClientFeatures::LookItemsMax);
+    for (auto& item : out.item) item.name[sizeof(item.name) - 1] = 0;
+    return true;
+}
 std::string GetArmorItem(unsigned slot) {
     if (slot >= 4 || !MyClientFeatures::Fresh(featureSnapshot.armorAt, GetTickCount64())) return {};
     return armorItems[slot];
 }
-std::wstring GameDirectoryUncached();
+std::wstring GameDirectoryUncached(DWORD pid);
+namespace {
+DWORD expectedGame = 0;   // the game this HUD was started for, until it is connected
+}
 std::wstring GameDirectory() {
     // Asked several times per HUD frame: the answer only changes with the game process, so it is kept.
     static DWORD cachedFor = 0;
     static std::wstring cached;
-    if (processId && processId == cachedFor && !cached.empty()) return cached;
-    cachedFor = processId;
-    cached = GameDirectoryUncached();
+    const DWORD pid = processId ? processId : expectedGame;
+    if (pid && pid == cachedFor && !cached.empty()) return cached;
+    cachedFor = pid;
+    cached = GameDirectoryUncached(pid);
     return cached;
 }
+void ExpectGame(DWORD pid) { expectedGame = pid; }
 namespace {
 uint64_t gameTextureRevision = 0;
 }
@@ -723,9 +683,9 @@ std::wstring GameTextureDirectory() {
     answer = std::move(folder);
     return answer;
 }
-std::wstring GameDirectoryUncached() {
-    if (!processId) return {};
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+std::wstring GameDirectoryUncached(DWORD pid) {
+    if (!pid) return {};
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process) return {};
     wchar_t path[MAX_PATH * 2] = {};
     DWORD size = MAX_PATH * 2;
@@ -769,6 +729,7 @@ void WriteCommand() {
         features.Data()->hitboxEye = hitboxLook.eye;
         features.Data()->hitboxLook = hitboxLook.look;
         features.Data()->hitboxPeriodMs = hitboxLook.periodMs;
+        features.Data()->chunkLook = chunkLookField;
         features.Data()->command = {GetTickCount64(), zoomRequested ? 1u : 0u, zoomKey,
                                     fullbrightRequested ? 1u : 0u, nametagRequested ? 1u : 0u,
                                     outlineRequested ? 1u : 0u, outlineRgb,
@@ -796,18 +757,6 @@ bool GetPingTarget(std::string& host, int& port) {
     char text[64]; uint32_t number = 0;
     if (!MyClientFeatures::PingTarget(serverSnapshot, GetTickCount64(), text, number)) return false;
     host = text; port = static_cast<int>(number);
-    return true;
-}
-// Calls per second of each hooked game function; false while the DLL's counters are not arriving.
-bool GetHookRates(MyClientFeatures::Stats& rates) {
-    if (!MyClientFeatures::Fresh(statsSnapshot.at, GetTickCount64(), 3000) || !statsPreviousAt || !statsRate.at) return false;
-    rates = statsRate; return true;
-}
-// What the DLL says it holds for Block Outline (lease state and colour), for the detail screen.
-bool GetOutlineEcho(bool& leaseFresh, uint32_t& rgb) {
-    if (!MyClientFeatures::Fresh(statsSnapshot.at, GetTickCount64(), 3000)) return false;
-    leaseFresh = (statsSnapshot.outlineEcho & 0x01000000u) != 0;
-    rgb = statsSnapshot.outlineEcho & 0xFFFFFFu;
     return true;
 }
 void SetAutoRq(uint32_t mode) { autoRqMode = mode; WriteCommand(); }
@@ -901,6 +850,7 @@ void SetHitEffect(bool on, bool crit, bool magic) {
 }
 void SetMotionBlur(bool on, uint32_t strength) { motionBlurField = MyClientMotionBlur::Encode(on, strength); }
 void SetTools(const MyClientFeatures::Tools& tools) { toolsField = tools; }
+void SetChunkLook(uint32_t look) { chunkLookField = look; }
 const MyClientTools::HeldBack& ClicksHeldBack() { return heldBack; }
 uint32_t ToolsReady() { return features.Data() ? effectsSnapshot.ready : 0u; }
 bool GetEffects(MyClientFeatures::Effects& out) {
@@ -921,20 +871,6 @@ uint32_t RequestGameLanguage(const char* code) {
         shared.langRequestSeq = shared.langRequestSeq + 1 ? shared.langRequestSeq + 1 : 1;
         gameLanguageRequested = code; gameLanguageRequestedSeq = shared.langRequestSeq; gameLanguageRequestedAt = GetTickCount64();
         sent = shared.langRequestSeq;
-    }
-    features.Unlock();
-    return sent;
-}
-// Toggle sound: the DLL plays it inside the game (FeatureData.h toggleSound). False when no running game takes it.
-bool RequestToggleSound(uint32_t sound) {
-    if (!MyClientFeatures::Fresh(statsSnapshot.at, GetTickCount64(), 1000)) return false;
-    if (!features.Data() || !features.Lock(2)) return false;
-    bool sent = false;
-    if (MyClientFeatures::Valid(*features.Data(), processId)) {
-        auto& shared = *features.Data();
-        const uint32_t number = ((shared.toggleSound >> 4) + 1) & 0x0FFFFFFFu;
-        shared.toggleSound = ((number ? number : 1u) << 4) | (sound & 0xFu);
-        sent = true;
     }
     features.Unlock();
     return sent;
@@ -988,7 +924,6 @@ void SetFullbrightRequested(bool requested) {
     fullbrightRequested = requested;
     WriteCommand();
 }
-bool IsZoomRequested() { return zoomRequested; }
 void SetPartyRequested(bool enabled, const std::vector<std::wstring>& tags) {
     MyClientParty::Config config{};
     config.at = GetTickCount64(); config.enabled = enabled ? 1u : 0u;
@@ -1006,17 +941,17 @@ void SetPartyRequested(bool enabled, const std::vector<std::wstring>& tags) {
     party.Unlock();
 }
 const wchar_t* GetPartyStatusText() {
-    if (!party.Data() || !MyClientParty::Fresh(partySnapshot.at, GetTickCount64(), 2000)) return L"Hive: waiting for DLL / world";
+    if (!party.Data() || !MyClientParty::Fresh(partySnapshot.at, GetTickCount64(), 2000)) return L"Waiting for the game";
     switch (partySnapshot.status) {
-    case MyClientParty::Status::Waiting: return L"Hive: waiting for world";
-    case MyClientParty::Status::Disabled: return L"Hive: off / check registered tags";
-    case MyClientParty::Status::OtherServer: return L"Hive: server address not confirmed";
-    case MyClientParty::Status::Ready: return L"Hive: waiting for registered invitation";
-    case MyClientParty::Status::Sent: return L"Hive: accept command sent (unconfirmed)";
-    case MyClientParty::Status::UnknownFormat: return L"Hive: unknown invite format (ignored)";
-    case MyClientParty::Status::Failed: return L"Hive: command send failed";
+    case MyClientParty::Status::Waiting: return L"Not in a world";
+    case MyClientParty::Status::Disabled: return L"Off, or no players saved";
+    case MyClientParty::Status::OtherServer: return L"Only on The Hive";
+    case MyClientParty::Status::Ready: return L"Waiting for an invite";
+    case MyClientParty::Status::Sent: return L"Accepted an invite";
+    case MyClientParty::Status::UnknownFormat: return L"An invite could not be read";
+    case MyClientParty::Status::Failed: return L"Could not accept an invite";
     }
-    return L"Hive: invalid status";
+    return L"Waiting for the game";
 }
 }
 

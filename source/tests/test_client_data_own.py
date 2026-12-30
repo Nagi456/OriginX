@@ -42,7 +42,7 @@ class ClientDataOwn(unittest.TestCase):
 
     def test_hooks_stand_on_empty_types(self):
         for hook, gate in (("PlayerUpdateSkinHook", "PlayerGate"), ("LevelTickHook", "ClientLevelGate"),
-                           ("LevelExitHook", "ClientInstanceGate")):
+                           ("LevelExitHook", "ClientInstanceInnerGate")):
             self.assertRegex(self.code, rf"MYCLIENT_TYPE_INSTANCE_HOOK\({hook}, MyClientHook::Priority::Normal, {gate},")
             self.assertRegex(self.code, rf"struct {gate} \{{\}};")
 

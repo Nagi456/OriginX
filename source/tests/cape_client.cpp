@@ -51,6 +51,14 @@ int main()
     assert(ReadToken(path) == "v1.abc.def");
     { std::ofstream f(path); f << "{\"name\":\"x\"}"; }
     assert(ReadToken(path).empty());
+    // The key as Windows encrypted it (KeyBox.h, written by launcher 66 and later). The plain one of older launchers is still read.
+    const auto open = [](const std::string& box) { return box == "Qk9Y" ? std::string("v1.from.box") : std::string(); };
+    { std::ofstream f(path); f << "{\n  \"name\": \"nagi\",\n  \"tokenBox\": \"Qk9Y\",\n  \"verifiedAt\": 5\n}\n"; }
+    assert(ReadToken(path, open) == "v1.from.box");
+    { std::ofstream f(path); f << "{\"tokenBox\": \"another PC's\"}"; }
+    assert(ReadToken(path, open).empty());
+    { std::ofstream f(path); f << "{\"token\": \"v1.abc.def\"}"; }
+    assert(ReadToken(path, open) == "v1.abc.def");
     std::remove(path);
     assert(ReadToken("no-such-file.json").empty());
     // Review I3: any 401 ends the login at once; failed calls wait before trying again.

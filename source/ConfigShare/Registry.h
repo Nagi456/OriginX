@@ -52,7 +52,6 @@ inline constexpr Field kFields[] = {
     {20, "mod.hitbox", Category::Modules, Kind::Bool, 0, 1, 1, 0},
     {21, "mod.nick", Category::Modules, Kind::Bool, 0, 1, 1, 0},
     {22, "mod.replay", Category::Modules, Kind::Bool, 0, 1, 1, 0},
-    {23, "mod.menu_sounds", Category::Modules, Kind::Bool, 0, 1, 1, 0},
     {24, "mod.lite", Category::Modules, Kind::Bool, 0, 1, 1, 0},
     {25, "mod.fast_inventory", Category::Modules, Kind::Bool, 0, 1, 1, 0},
     {26, "mod.left_hand", Category::Modules, Kind::Bool, 0, 1, 1, 0},
@@ -86,6 +85,8 @@ inline constexpr Field kFields[] = {
     {54, "mod.camera_tilt", Category::Modules, Kind::Bool, 0, 1, 1, 0},
     {55, "mod.schematic", Category::Modules, Kind::Bool, 0, 1, 1, 0},
     {56, "mod.inventory_hud", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {57, "mod.connected_glass", Category::Modules, Kind::Bool, 0, 1, 1, 0},
+    {58, "mod.home_screen", Category::Modules, Kind::Bool, 0, 1, 1, 0},
     {104, "hud.keystrokes.x", Category::Hud, Kind::Int, 0, 10000, 1, 0},
     {105, "hud.keystrokes.y", Category::Hud, Kind::Int, 0, 10000, 1, 0},
     {106, "hud.keystrokes.scale", Category::Hud, Kind::Int, 50, 300, 1, 0},
@@ -167,6 +168,7 @@ inline constexpr Field kFields[] = {
     {312, "theme.custom2.h", Category::Theme, Kind::Int, 0, 359, 1, 0},
     {313, "theme.custom2.s", Category::Theme, Kind::Int, 0, 100, 1, 0},
     {314, "theme.custom2.v", Category::Theme, Kind::Int, 0, 100, 1, 0},
+    {315, "theme.hud_style", Category::Theme, Kind::Int, 0, 1, 1, 0},   // 0 Minecraft, 1 Classic
     {400, "lite.clouds", Category::Lite, Kind::Bool, 0, 1, 1, 0},
     {401, "lite.sky", Category::Lite, Kind::Bool, 0, 1, 1, EffectLite},
     {402, "lite.fog", Category::Lite, Kind::Bool, 0, 1, 1, EffectLite},
@@ -196,6 +198,8 @@ inline constexpr Field kFields[] = {
 };
 
 inline constexpr size_t kFieldCount = sizeof(kFields) / sizeof(kFields[0]);
+
+constexpr bool IsRetired(uint32_t id) { return id == 23; }   // was in a release, removed since (FieldIds.md)
 
 inline const Field* FindById(uint16_t id)
 {

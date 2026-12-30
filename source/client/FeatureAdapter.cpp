@@ -1,3 +1,4 @@
+#include "client/PcPassCheck.h"
 #include "game/GameOptions.h"
 #include "game/PackRead.h"
 #include "RepositoryVirtualPolicy.h"
@@ -8,9 +9,6 @@
 #include "TextureReloadPolicy.h"
 #include "SelfCheck.h"
 #include "FeatureAdapter.h"
-#include "ToggleSound.h"
-#include <mmsystem.h>
-#pragma comment(lib, "winmm.lib")
 #include "MouseGate.h"
 #include "GameRva.h"
 #include "VtableSibling.h"
@@ -33,12 +31,13 @@
 #include "game/WorldTypes.h"
 #include "game/DrawView.h"
 #include "game/Inventory.h"
+#include "game/JavaChatGui.h"
+#include "game/TitleSky.h"
 #include "game/PeerTypes.h"
 #include "game/ScreenBinding.h"
 #include "game/NbtRead.h"
 #include "GameAccess.h"
 #include "Log.h"
-#include "FpsBenchmarkStage1.h"
 #include "FeatureChannel.h"
 #include "ReplayFormat.h"
 #include <thread>
@@ -46,9 +45,12 @@
 #include "ChatChannel.h"
 #include "Profile.h"
 #include "Compositor.h"
+#include "GlassFaces.h"
 #include "CompositorGeometry.h"
 #include "HitboxLook.h"
+#include "ChunkWorld.h"
 #include "HitboxWorld.h"
+#include "WorldLines.h"
 #include "GameSymbols.h"
 #include "AutoRq.h"
 #include "ComboCounter.h"
@@ -57,6 +59,9 @@
 #include "PlayerTools.h"
 #include "ClientSlots.h"
 #include "LitePack.h"
+#include "EarlyPack.h"
+#include "PackLeftovers.h"
+#include "PackList.h"
 #include <random>
 #include "LeftHand.h"
 #include <atomic>
@@ -241,6 +246,7 @@ std::atomic<LevelRenderer*> liveRendererHeld{nullptr};
 // zoom command once per frame; the timestamp preserves the same HUD lease on every subsequent read.
 std::atomic<uint64_t> zoomCommandAt{0};
 std::atomic<uint32_t> zoomCommandFields{0};
+std::atomic<uint64_t> zoomedViewAt{0};   // when the own view was last drawn zoomed (MouseFeedHook keeps the wheel from the hotbar)
 // What has to follow a reload while you are in a world (the game re-read the list, but blocks and animations
 // kept their old look until the world was joined again). Counters come from hooks on the game's own reload steps.
 std::atomic<uint32_t> statPacksChanged{0};
@@ -252,6 +258,7 @@ std::atomic<uint32_t> hitboxFilterValue{0};       // bits 17..20 of command.rese
 std::atomic<bool> hitboxRequestedValue{false};     // Hitbox: bit 16 of command.reserved (the low 16 bits are the zoom factor)
 std::atomic<uint32_t> frameGenWide{0};             // Shared.frameGenMultiplier (x2..x10), refreshed once per frame
 std::atomic<uint32_t> hitboxRgbValue[4] = {}, hitboxEyeValue{0}, hitboxLookValue{0}, hitboxPeriodValue{0};   // Shared's fields
+std::atomic<uint32_t> chunkLookValue{0};
 // The actor of each hitbox of the last game tick and its position then (written at the tick, read every frame).
 std::mutex hitboxActorsMutex;
 std::vector<Actor*> hitboxActors;
@@ -264,7 +271,6 @@ std::atomic<uint32_t> fpsLimitWanted{0};
 std::atomic<bool> renderDistanceRestoreWanted{false};
 int renderDistanceOriginal = -1;
 int renderDistanceOriginalValue = -1;   // the setting's own value (blocks) before IntOption::set   // the player's own distance before Optimization changed it (-1 = not changed)
-std::atomic<int> optimizationAuditMaster{-1};
 uint32_t renderDistanceSeen = 0;
 bool renderDistancePrimed = false;
 std::atomic<uint32_t> statTextureReloads{0};
@@ -309,7 +315,7 @@ std::mutex comboMutex;
 MyClientCombo::Counter comboCounter;
 uint64_t comboLocalId = 0;            // the local player's runtime id, from StartGame
 uint32_t comboAttackPackets = 0;      // attacks read from sent packets (with comboMutex)
-int comboHurtLogs = 0, comboHitLogs = 0;
+int comboHitLogs = 0;
 std::atomic<uint32_t> comboAttackCalls{0};   // GameMode::attack calls, to notice when no attack packet is ever read
 // Left Hand: the item in your first-person hand is mirrored to the left (bit 24 of command.autoRq).
 std::atomic<bool> leftHandWanted{false};
@@ -333,18 +339,10 @@ std::atomic<void*> heldFocusLost{nullptr};
 std::atomic<uint32_t> frameGenField{0};
 bool leftHandHooked = false;
 bool objectHooked = false;   // ItemInHandRenderer::renderObject, which Schematic draws with
-std::atomic<uint32_t> statLeftHand{0};
-// Left Hand check (10 s totals, logged with the Perf line): item draws while it is on / of those in the
-// first-person pass / matrix put back afterwards.
-std::atomic<uint32_t> statLeftHandCalls{0}, statLeftHandFirst{0}, statLeftHandRestored{0}, statFirstPersonPasses{0};
-std::atomic<uint32_t> statLeftHandOwn{0};   // item draws for your own player (any view)
 // Your own player and whether the camera is first person, taken once a frame (UpdateLeftHandView): in first
 // person your player is not drawn in the world, so an item drawn for it outside the UI is the one in your hand.
 std::atomic<const void*> leftHandOwnPlayer{nullptr};
 std::atomic<bool> leftHandFirstPersonView{false};
-std::atomic<uint32_t> statFirstPersonMeshes{0};   // meshes drawn inside renderFirstPerson (Left Hand on)
-// InGamePlayScreen::_renderItemInHand passes seen / mirrored (Left Hand on)
-std::atomic<uint32_t> statItemInHandPasses{0}, statItemInHandMirrored{0};
 // Join buffer: from each StartGame the session is written to a ".part" file even while not recording, so
 // recording can be switched on mid-game and still has the world data the server sent at the start. Pressing
 // record writes a mark and the file is kept (renamed to .mcrec); a session that is never recorded is deleted.
@@ -575,6 +573,7 @@ void PublishFps()
     if (!guard.owns_lock() || !active.load()) return;
     if (!channel.Data() || !channel.Lock()) return;
     if (!MyClientFeatures::Valid(*channel.Data(), GetCurrentProcessId())) ResetChannel();
+    if (!MyClientPcPass::Allowed()) channel.Data()->command.at = 0;   // no pass for this PC: as if the HUD were not there
     {
         const auto& command = channel.Data()->command;
         const auto key = command.key > 0 && command.key < 255 ? command.key : 0u;
@@ -614,6 +613,7 @@ void PublishFps()
             blockAnimationField.store(fresh ? channel.Data()->blockAnimation : 0u);
             motionBlurField.store(fresh ? channel.Data()->motionBlur : 0u);
             MyClientTools::Request(channel.Data()->tools, fresh);
+            MyClientGlass::Request((channel.Data()->tools.flags & MyClientTools::GlassJoined) != 0, fresh, now);
             MyClientTools::Publish(channel.Data()->effects, now);
             MyClientSchematicView::Poll(now);
         }
@@ -628,18 +628,6 @@ void PublishFps()
             gameLanguageWatch = MyClientFeatures::Fresh(shared.command.at, now, MyClientFeatures::CommandLeaseMs * 4) && shared.langWatch != 0;
             MyClientGameLanguage::CopyCode(shared.langCurrent, gameLanguageCurrent);
             shared.langAppliedSeq = gameLanguageAppliedSeq;
-            {   // Toggle sound: played here so OBS records it with the game's audio (FeatureData.h toggleSound).
-                static uint32_t lastSound = shared.toggleSound;   // what was there before this DLL started is not replayed
-                const uint32_t sound = shared.toggleSound;
-                if ((sound >> 4) != (lastSound >> 4)) {
-                    lastSound = sound;
-                    const uint32_t id = sound & 0xFu;
-                    const unsigned char* wav = id == MyClientFeatures::ToggleSoundCustom ? kToggleWavCustom
-                                             : id == MyClientFeatures::ToggleSoundOff ? kToggleWavOff
-                                             : id == MyClientFeatures::ToggleSoundOn ? kToggleWavOn : nullptr;
-                    if (wav) PlaySoundW(reinterpret_cast<LPCWSTR>(wav), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-                }
-            }
             shared.langFlags = (kGameOptionsUsable ? MyClientFeatures::LangSwitchable : 0u) | (gameLanguageFailed ? MyClientFeatures::LangFailed : 0u);
         }
         // The HUD's "keep from join" bit. A HUD that misses a few writes (busy while a world loads) does not drop the
@@ -715,6 +703,8 @@ void PublishFps()
     hitboxEyeValue.store(channel.Data()->hitboxEye, std::memory_order_relaxed);
     hitboxLookValue.store(channel.Data()->hitboxLook, std::memory_order_relaxed);
     hitboxPeriodValue.store(channel.Data()->hitboxPeriodMs, std::memory_order_relaxed);
+    chunkLookValue.store(MyClientFeatures::Fresh(channel.Data()->command.at, now, MyClientFeatures::CommandLeaseMs * 4) ? channel.Data()->chunkLook : 0u,
+                         std::memory_order_relaxed);
     {
         // Entity render distance: the local player's position is taken once here for every actor this frame.
         const bool fresh = MyClientFeatures::Fresh(channel.Data()->command.at, now, MyClientFeatures::CommandLeaseMs * 4);
@@ -723,7 +713,6 @@ void PublishFps()
         // The current HUD writes its Optimization master into the existing legacy bit; no new command/ABI.
         static int lastOptimizationFlag = -1;
         const int optimizationFlag = (optimize & MyClientFeatures::UncapFpsBit) ? 1 : 0;
-        optimizationAuditMaster.store(fresh ? optimizationFlag : -1);
         if (lastOptimizationFlag != optimizationFlag) {
             lastOptimizationFlag = optimizationFlag;
             try { if (const auto client = kGameOptionsUsable ? MyClientGame::Client() : nullptr)
@@ -1026,13 +1015,15 @@ MYCLIENT_TYPE_INSTANCE_HOOK(MouseFeedHook, MyClientHook::Priority::Normal, Mouse
                       MyClientGame::Symbol{MouseFeedSymbol}, void,
                       char actionButtonId, signed char buttonData, short x, short y, short dx, short dy,
                       uintptr_t arg7, uintptr_t arg8)
-{ MYCLIENT_HOOK_TIME;
+{
     // 26.70 added a 4-byte value before the trailing bool (26.71: int at stack +0xC8, bool at +0xD0). The last two
     // stack slots are passed on untouched as whole 8-byte slots, so both the old 7-argument and the new 8-argument
     // form reach the game exactly as the caller made them.
     if (MyClientTools::KeepsClick(actionButtonId, buttonData)) return;
     static MyClientMouse::ButtonGate gate;
-    if (!gate.Pass(actionButtonId, buttonData, hudMenuWanted.load(std::memory_order_relaxed))) {
+    const bool zooming = actionButtonId == MyClientMouse::ButtonGate::kWheel &&
+                         MyClientMouse::Zooming(GetTickCount64(), zoomedViewAt.load(std::memory_order_relaxed));
+    if (!gate.Pass(actionButtonId, buttonData, hudMenuWanted.load(std::memory_order_relaxed), zooming)) {
         statRawHeld.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1085,7 +1076,7 @@ void EnsureGameWindowHook()
 // onAppFocusLost is an AppPlatformListener function of MinecraftGame; `this` is only passed through.
 MYCLIENT_TYPE_INSTANCE_HOOK(FocusLostHook, MyClientHook::Priority::Normal, MinecraftGameGate,
                       MyClientGame::Symbol{"?onAppFocusLost@MinecraftGame@@UEAAXXZ"}, void)
-{ MYCLIENT_HOOK_TIME;
+{
     if (HudMenuOpenNow()) {
         heldFocusLost.store(this);
         return;
@@ -1138,8 +1129,8 @@ std::string OreUiRoute(ClientInstance const& client)
 // opening (or open) is closed again when the menu closes, so G goes back straight to playing. With FocusLostHook
 // in place that pause screen does not come up at all; this stays for game builds where the hook is missing.
 // Game Language: carries out a request taken by PublishFps and reads the game's language (at most once a second), on the
-// game thread. IOptionRegistry::setLanguage stores the choice in the game's options and sends its language-changed
-// notice, as the game's own settings do. Never on 1.26.45 (kGameOptionsUsable: its options virtuals are unverified).
+// game thread. I18n::chooseLanguage changes the texts, IOptionRegistry::setLanguage keeps the choice, as the game's own
+// settings do. Never on 1.26.45 (kGameOptionsUsable: its options virtuals are unverified).
 void TickGameLanguage(ClientInstance& client)
 {
     static bool unavailableLogged = false;
@@ -1171,7 +1162,14 @@ void TickGameLanguage(ClientInstance& client)
         if (!MyClientGameLanguage::ValidCode(request)) MyClientLog::Get().info("Game language: request refused (unknown code)");
         else {
             bool threw = true, readBack = false;
-            try { MyClientGame::GameOptions::SetLanguage(MyClientGame::getOptions(client), request); threw = false; } catch (...) {}
+            // The texts first, then the option, as the game's own settings screen does it.
+            static const auto getTexts = MyClientGame::ResolveFunction<I18n& (*)()>(MyClientGame::Symbols::Texts);
+            if (!getTexts) MyClientLog::Get().warn("Game language: the game's texts were not found; not switched");
+            else try {
+                MyClientGame::GameOptions::ChooseLanguage(getTexts(), request);
+                MyClientGame::GameOptions::SetLanguage(MyClientGame::getOptions(client), request);
+                threw = false;
+            } catch (...) {}
             if (!threw) try { current = MyClientGame::GameOptions::Language(MyClientGame::getOptions(client)); readBack = true; } catch (...) {}
             // The game's own option decides: a code it does not support is kept out there (2026-11-28 review), so the
             // switch counts only when the option reads back the code asked for. A read-back that throws after a set
@@ -1215,9 +1213,10 @@ void TrackGameScreens()
         // apart. No route read = the old behaviour (shown on the page). test115 log (26.51.1): home is
         // "/__bedrock__/start_screen" (the old title screen hosted by the router), then "/play/all", "/play/servers",
         // "/oreui-settings/...", "/disconnected"; "/main-menu" was a guess from the SDK and is kept in case a build uses it.
+        // 26.71 names the old title screen "/legacy-main-menu" (test309 log, back from a join that did not happen).
         const bool oreUi = !inWorld && name.find("hbui/index.html") != std::string::npos;
         const std::string route = oreUi ? OreUiRoute(*client) : std::string();
-        const bool homeRoute = route.empty() || route == "/__bedrock__/start_screen" || route == "/main-menu" ||
+        const bool homeRoute = route.empty() || route == "/__bedrock__/start_screen" || route == "/legacy-main-menu" || route == "/main-menu" ||
                                route.rfind("/main-menu/", 0) == 0;
         const bool title = !inWorld && (name.find("start_screen") != std::string::npos || (oreUi && homeRoute));
         static std::string lastRoute;
@@ -1230,7 +1229,8 @@ void TrackGameScreens()
                              MyClientFeatures::GameScreenKnown | (menu ? MyClientFeatures::GameMenuOpen : 0u) |
                              (pause ? MyClientFeatures::GamePaused : 0u) | MyClientFeatures::GameWorldKnown |
                              (playing ? MyClientFeatures::GameInWorld : 0u) | MyClientFeatures::GameTitleKnown |
-                             (title ? MyClientFeatures::GameOnTitle : 0u));
+                             (title ? MyClientFeatures::GameOnTitle : 0u) |
+                             MyClientFeatures::GuiScaleBits(MyClientGame::GuiScale100(*client)));
         if (name != lastName) {
             MyClientLog::Get().info("Game screen: {} (menu={})", name, menu);
             lastName = name;
@@ -1331,19 +1331,15 @@ std::string CopyLitePackTo(std::filesystem::path gamePacks)
 // The list of global packs this game reads is in the data folder of the account that is signed in, and only the game
 // knows which one that is. The HUD, which writes the player's choice there, is told once per start and when the folder
 // changes (GameDataFolder.h). A folder without an options.txt is not the game's yet (before the sign-in).
-constexpr const char* GlobalPackListSymbol =
-    "?getGlobalResourcePacksPath@ResourcePackPaths@@YA?AV?$PathBuffer@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Core@@XZ";
 void NoteGameFolder(bool reloading)
 {
-    using List = Calls::GamePath (*)();
-    static const auto listOf = MyClientGame::ResolveFunction<List>(GlobalPackListSymbol);
     static uint64_t checkedAt = 0;
     static std::string told;
     const auto now = GetTickCount64();
-    if (!listOf || (!reloading && checkedAt && now - checkedAt < 1000)) return;
+    if (!reloading && checkedAt && now - checkedAt < 1000) return;
     checkedAt = now;
     namespace fs = std::filesystem;
-    const std::string list = listOf().value;
+    const std::string list = MyClientPackList::Players();   // empty: not known, and RootOf is empty too
     if (!reloading && list == told) return;
     const fs::path root = MyClientGameFolder::RootOf(list);
     std::error_code ec;
@@ -1353,11 +1349,27 @@ void NoteGameFolder(bool reloading)
     told = list;
     if (!changed && !reloading) return;
     const std::string user = WideUtf8(root.parent_path().parent_path().filename().wstring());
-    const fs::path file = root / "minecraftpe" / "global_resource_packs.json";
+    const fs::path file = MyClientPackList::InUse();
     const auto written = fs::last_write_time(file, ec);
     const auto age = ec ? -1 : std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - written).count();
     MyClientLog::Get().info("Texture packs: the game reads its pack list in user folder ...{} ({} entries, written {} s ago).",
         user.substr(user.size() - std::min<size_t>(4, user.size())), TexturePacks::ParseEntries(TexturePacks::ReadFile(file)).size(), age);
+}
+
+// The HUD takes OriginX's packs out of that list when the game closes. Once it is gone before the game (closed by force,
+// crashed, never came up), it is done here, so that the next start without OriginX has none of them (PackLeftovers.h).
+void TakeOutLeftoverPacks()
+{
+    static Leftovers::HudWatch hud(GetTickCount64());
+    static uint64_t checkedAt = 0;
+    const auto now = GetTickCount64();
+    if (now - checkedAt < 1000) return;
+    checkedAt = now;
+    MyClientPackList::Follow();
+    if (MyClientPackList::HasOwn()) return;   // no other start reads what this game's list holds
+    if (!hud.Gone(Leftovers::HudThere(GetCurrentProcessId()), now)) return;
+    if (Leftovers::TakeOut(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA")))
+        MyClientLog::Get().info("Texture packs: the HUD is gone; OriginX's packs were taken out of the game's list.");
 }
 
 // Whether the game's pack repository knows OriginX Lite, and the folders it reads packs from (the HUD writes the
@@ -1439,7 +1451,7 @@ constexpr const char* SourcesInitSymbol = "?initializePackSource@RepositorySourc
 bool sourcesInitAttempted = false;
 MYCLIENT_TYPE_INSTANCE_HOOK(SourcesInitHook, MyClientHook::Priority::Normal, RepositorySourcesGate,
                            MyClientGame::Target(SourcesInitSymbol), void, PackSourceFactory& factory)
-{ MYCLIENT_HOOK_TIME;
+{
     origin(factory);
     if (!MyClientHook::Present(this)) return;
     try { AttachGeneratedPackSource(*reinterpret_cast<RepositorySources*>(this), factory); }
@@ -1513,7 +1525,7 @@ LoadsCompleteFn liveLoadsComplete = nullptr;
 
 MYCLIENT_TYPE_INSTANCE_HOOK(LiveInGameHook, MyClientHook::Priority::Normal, MinecraftGameGate,
                           MyClientGame::Target(LiveInGameSymbol), bool)
-{ MYCLIENT_HOOK_TIME;
+{
     // During the whole of the game's reload call that the live apply makes (and inside its invalidation
     // callback), on this thread and this game object only. r44 answered only inside the callback, and the block
     // textures never came: the reload path asks "in a world?" in more than one place (the older Flarial pack
@@ -1529,13 +1541,13 @@ constexpr const char* LivePreGameSymbol = "?isPreGame@ClientInstance@@UEBA_NXZ";
 bool livePreGameHooked = false;
 MYCLIENT_INSTANCE_HOOK(LivePreGameHook, MyClientHook::Priority::Normal,
                       MyClientGame::Target(LivePreGameSymbol), bool)
-{ MYCLIENT_HOOK_TIME;
+{
     if (liveComposeGame) return true;
     return origin();
 }
 MYCLIENT_TYPE_INSTANCE_HOOK(LiveInvalidHook, MyClientHook::Priority::Normal, PackListenerGate,
                           MyClientGame::Target(LiveInvalidSymbol), bool)
-{ MYCLIENT_HOOK_TIME;
+{
     if (!MyClientHook::Present(this)) return false;
     if (!liveTextureBusy.load() || !liveTexture.game || liveComposeGame != liveTexture.game ||
         reinterpret_cast<ResourcePackListener*>(this) != liveTexture.listener) return origin();
@@ -1548,26 +1560,27 @@ MYCLIENT_TYPE_INSTANCE_HOOK(LiveInvalidHook, MyClientHook::Priority::Normal, Pac
 }
 MYCLIENT_TYPE_INSTANCE_HOOK(LiveWorldRenderHook, MyClientHook::Priority::Normal, LevelRendererGate,
                           MyClientGame::Target(LiveRenderSymbol), void, ScreenContext& screen, FrameRenderObject const& frame)
-{ MYCLIENT_HOOK_TIME;
+{
     if (liveTextureBusy.load() && reinterpret_cast<LevelRenderer*>(this) == liveRendererHeld.load()) return;
     origin(screen, frame);
     if (MyClientGame::HitboxRequested()) MyClientHitboxWorld::Draw(screen);
+    if (MyClientGame::ChunkLook() && MyClientGame::LinesInWorldWanted()) MyClientChunkWorld::Draw(screen);
 }
 MYCLIENT_TYPE_INSTANCE_HOOK(LiveWorldPrepHook, MyClientHook::Priority::Normal, LevelRendererGate,
                           MyClientGame::Target(LivePrepSymbol), void, ScreenContext& screen, LevelRenderPreRenderUpdateParameters& parameters)
-{ MYCLIENT_HOOK_TIME;
+{
     if (liveTextureBusy.load() && reinterpret_cast<LevelRenderer*>(this) == liveRendererHeld.load()) return;
     origin(screen, parameters);
 }
 MYCLIENT_TYPE_INSTANCE_HOOK(LiveVisibilityHook, MyClientHook::Priority::Normal, ChunkCoordinatorGate,
                           MyClientGame::Target(LiveVisibilitySymbol), void)
-{ MYCLIENT_HOOK_TIME;
+{
     if (liveTextureBusy.load()) return;
     origin();
 }
 MYCLIENT_INSTANCE_HOOK(LiveSceneRenderHook, MyClientHook::Priority::Normal,
                       MyClientGame::Target(LiveSceneRenderSymbol), void, ScreenContext& screen, FrameRenderObject const& frame)
-{ MYCLIENT_HOOK_TIME;
+{
     if (liveTextureBusy.load()) return;
     MyClientSchematicView::Frame(screen);
     origin(screen, frame);
@@ -1581,7 +1594,7 @@ bool EnsureSceneRenderHook()
 }
 MYCLIENT_INSTANCE_HOOK(LiveScenePrepHook, MyClientHook::Priority::Normal,
                       MyClientGame::Target(LiveScenePrepSymbol), void, ScreenContext& screen, LevelRenderer& renderer, Actor& camera)
-{ MYCLIENT_HOOK_TIME;
+{
     if (liveTextureBusy.load()) return;
     origin(screen, renderer, camera);
 }
@@ -1818,11 +1831,11 @@ MyClientResources::Completion titleReloadCompletion;
 std::atomic<bool> titleResourcesHeld{false}, titleAvatarRefreshWanted{false}, titleReloadRetry{false};
 std::atomic<bool> titleDollReady{false};
 IMinecraftGame* titleCompletionGame = nullptr; // identity only, never dereferenced after a client change
-std::optional<bool> NativeJsonChatOnStack(ClientInstance& client)
+std::optional<bool> PackOnStack(ClientInstance& client, const char* uuid)
 {
     if constexpr (!kRepositoryVirtualsChecked || !kPackLayoutKnown) return std::nullopt;
     uint64_t high = 0, low = 0; int digits = 0;
-    for (const char* p = JavaChatPack::Uuid; *p; ++p) {
+    for (const char* p = uuid; *p; ++p) {
         int value = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 : -1;
         if (value < 0) continue;
         auto& half = digits++ < 16 ? high : low; half = (half << 4) | uint64_t(value);
@@ -1842,6 +1855,30 @@ std::optional<bool> NativeJsonChatOnStack(ClientInstance& client)
     // mFullStack exists only before 26.60; there the global stack alone is checked.
     if constexpr (!MyClientGame::PackRead::kHasFullStack) return contains(MyClientGame::PackRead::GlobalStack(manager));
     return contains(MyClientGame::PackRead::GlobalStack(manager)) && contains(MyClientGame::PackRead::FullStack(manager));
+}
+std::optional<bool> NativeJsonChatOnStack(ClientInstance& client) { return PackOnStack(client, JavaChatPack::Uuid); }
+
+// What Standalone.cpp put in the game's folders before it read its packs (EarlyPack.h).
+EarlyPack::Held packsPlacedEarly;
+std::string placedPackMissing;   // for the log: the first of them the game does not have (Q-7, the pink home screen)
+MyClientTexturePolicy::PlacedPacks LookAtPlacedPacks(ClientInstance& client)
+{
+    placedPackMissing = "the list or the pack was changed";
+    MyClientTexturePolicy::PlacedPacks packs;
+    if (packsPlacedEarly.uuids.empty() || !packsPlacedEarly.Still(TexturePacks::EnvPath("LOCALAPPDATA", L"LOCALAPPDATA"))) return packs;
+    if (!liveLoadsComplete) liveLoadsComplete = MyClientGame::ResolveFunction<LoadsCompleteFn>(LoadsCompleteSymbol);
+    if (!liveLoadsComplete) return packs;   // a game build without the function: when it is done is never known
+    packs.placed = true;
+    auto& game = Calls::GameOf(client);
+    packs.loading = !LiveLoadsIdle(game) || MyClientGame::PackRead::PendingRestack(Calls::PackManager(game));
+    packs.has = !packs.loading;
+    placedPackMissing = packs.loading ? "not known yet" : "none";
+    for (const auto& uuid : packsPlacedEarly.uuids) {
+        const bool there = PackOnStack(client, uuid.c_str()).value_or(false);
+        if (packs.has && !there) placedPackMissing = uuid.substr(0, 8);
+        packs.has = packs.has && there;
+    }
+    return packs;
 }
 void ObserveLiveChatProfile(ClientInstance& client)
 {
@@ -2019,10 +2056,23 @@ void RunPendingTextureReload()
             const bool onTitle = client && MyClientTexturePolicy::IsTitleForReload(Calls::LocalPlayerOf(*client) != nullptr,
                 bool(MyClientGame::WorldLevel()), MyClientGame::getTopScreenName(*client));
             const uint64_t now = GetTickCount64();
+            static uint64_t lookedAt = 0;
+            static MyClientTexturePolicy::PlacedPacks packs;
+            if (client && now - lookedAt >= 250) { lookedAt = now; packs = LookAtPlacedPacks(*client); }
             const bool ready = titleDollReady.load(std::memory_order_relaxed);
-            if (firstReload.Wait(now, onTitle, ready)) return;   // the request stays queued
+            const auto next = firstReload.Next(now, onTitle, ready, packs);
+            if (next == MyClientTexturePolicy::FirstTitleReload::Do::Wait) return;   // the request stays queued
+            if (next == MyClientTexturePolicy::FirstTitleReload::Do::Nothing) {
+                MyClientLog::Get().info("Resources: the game started with OriginX's packs already in place; nothing is read again (known {} ms after it was asked).", now - firstReload.asked);
+                textureReloadPending.store(false);
+                startupDone = true;
+                firstReload.Began();
+                try { NoteLitePack(*client); } catch (...) {}
+                return;
+            }
             if (onTitle) {
-                MyClientLog::Get().info("Resources: first title reload waited {} ms for the title doll (ready={})", now - firstReload.since, ready);
+                MyClientLog::Get().info("Resources: first title reload waited {} ms for the title doll (ready={}, packs placed before the start={} still loading={} the game has them={} missing={})",
+                                        now - firstReload.since, ready, packs.placed, packs.loading, packs.has, placedPackMissing);
                 firstReload.Began();
             }
         } catch (...) { firstReload.Began(); }
@@ -2228,7 +2278,7 @@ constexpr const char* SetStackSymbol =
 std::atomic<unsigned> levelStackKept{0};
 MYCLIENT_TYPE_INSTANCE_HOOK(SetStackHook, MyClientHook::Priority::Normal, PackManagerGate,
                       MyClientGame::Target(SetStackSymbol), bool, GameUnique<ResourcePackStack> stack, ResourcePackStackType type)
-{ MYCLIENT_HOOK_TIME;
+{
     if (liveComposeGame && type == ResourcePackStackType{0}) {   // ResourcePackStackType::Level
         const auto* current = MyClientGame::PackRead::LevelStack(*reinterpret_cast<ResourcePackManager*>(this));
         const size_t have = current ? MyClientGame::PackRead::Entries(*current).size() : 0;
@@ -2245,7 +2295,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(SetStackHook, MyClientHook::Priority::Normal, PackMa
 MYCLIENT_TYPE_INSTANCE_HOOK(PacksChangedHook, MyClientHook::Priority::Normal, PackListenerGate,
                       MyClientGame::Target("?onActiveResourcePacksChanged@MinecraftGame@@UEAAXAEAVResourcePackManager@@@Z"),
                       void, ResourcePackManager& manager)
-{ MYCLIENT_HOOK_TIME;
+{
     const bool tracing = liveTextureBusy.load();
     if (tracing) { MyClientCrash::Stage("onActiveResourcePacksChanged"); MyClientLog::Get().info("Texture trace: packs changed enter (thread={})", GetCurrentThreadId()); }
     statPacksChanged.fetch_add(1);
@@ -2263,7 +2313,7 @@ inline uintptr_t PacksChangedInnerSymbol()
 
 MYCLIENT_TYPE_INSTANCE_HOOK(PacksChangedInnerHook, MyClientHook::Priority::Normal, MinecraftGameGate, PacksChangedInnerSymbol(),
                       void, ResourcePackManager& manager, bool fullVanillaPackOnStack)
-{ MYCLIENT_HOOK_TIME;
+{
     const bool tracing = liveTextureBusy.load();
     if (tracing) { MyClientCrash::Stage("inner packs changed"); MyClientLog::Get().info("Texture trace: inner packs changed enter (fullVanilla={} thread={})", fullVanillaPackOnStack, GetCurrentThreadId()); }
     statPacksChanged.fetch_add(1);
@@ -2281,7 +2331,7 @@ inline uintptr_t AtlasReloadedSymbol()
 }
 
 MYCLIENT_TYPE_INSTANCE_HOOK(AtlasReloadedHook, MyClientHook::Priority::Normal, MinecraftGameGate, AtlasReloadedSymbol(), void)
-{ MYCLIENT_HOOK_TIME;
+{
     const bool tracing = liveTextureBusy.load();
     if (tracing) { MyClientCrash::Stage("terrain atlas reloaded"); MyClientLog::Get().info("Texture trace: terrain atlas reloaded enter (thread={})", GetCurrentThreadId()); }
     origin();
@@ -2303,7 +2353,7 @@ inline uintptr_t AtlasUpdatedSymbol()
 }
 MYCLIENT_TYPE_INSTANCE_HOOK(AtlasUpdatedHook, MyClientHook::Priority::Normal, MinecraftGameGate, AtlasUpdatedSymbol(),
                           void, TextureAtlas const* atlas, bool terrain)
-{ MYCLIENT_HOOK_TIME;
+{
     if (!MyClientHook::Present(this) || !atlas) return;
     const bool tracing = liveTextureBusy.load();
     if (tracing) { MyClientCrash::Stage("update texture atlas PBR"); MyClientLog::Get().info("Texture trace: atlas update enter (terrain={} thread={})", terrain, GetCurrentThreadId()); }
@@ -2324,7 +2374,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(AtlasUpdatedHook, MyClientHook::Priority::Normal, Mi
 MYCLIENT_TYPE_INSTANCE_HOOK(NameTagsHook, MyClientHook::Priority::Normal, LevelRendererPlayerGate,
                       MyClientGame::Target("?extractNameTags@LevelRendererPlayer@@UEBA?AUNameTagRenderObjectCollection@@AEAVScreenContext@@@Z"),
                       NameTagRenderObjectCollection*, NameTagRenderObjectCollection* out, ScreenContext& screenContext)
-{ MYCLIENT_HOOK_TIME;
+{
     // Returned by value: under the MSVC ABI that is a hidden pointer to the caller's buffer (after `this`),
     // which is also returned. Taking it as such means this code never owns or destroys a collection
     // (NameTagRenderObject's destructor is not exported).
@@ -2402,10 +2452,8 @@ MYCLIENT_TYPE_INSTANCE_HOOK(NameTagsHook, MyClientHook::Priority::Normal, LevelR
                 width = std::get_if<int>(&NameTags::MeshOrBackgroundSize(tag));
             }
             const int before = width ? *width : 0;
-            const auto capacity = text.capacity();
             // The tier uses only the colour bytes. The logo is still drawn as an image.
             const int spaces = MyClientCompositor::StyleNameMark(text, std::string_view(prefix + 3, 3), lineHeight, width);
-            if (text.capacity() != capacity) OriginMarks::statMarkAlloc.fetch_add(1, std::memory_order_relaxed);
             if (!width || spaces < 0) continue;
             if (spaces && !nameLogoWidenedLogged.exchange(true, std::memory_order_relaxed))
                 MyClientLog::Get().info("Name tag logo: widened by {} spaces, width {} -> {}", spaces, before, *width);
@@ -2618,7 +2666,7 @@ void UpdateCloudOption()
     }
 }
 
-// Fast Inventory (test334): the game's own Screen Animations setting off while the module is on (ScreenAnimations.h),
+// Fast Inventory (test334): the game's own Screen Animations setting off in a world while the module is on (ScreenAnimations.h),
 // through the setting's own load(), which tells the game at once and does not save options.txt. The player's value is
 // noted in %LOCALAPPDATA%\MyClient\screen-animations.txt until a start shows that options.txt has it.
 std::filesystem::path ScreenAnimationsNote()
@@ -2648,7 +2696,8 @@ void UpdateScreenAnimations()
     const auto client = kGameOptionsUsable ? MyClientGame::Client() : nullptr;
     if (!client) { held = nullptr; option = nullptr; return; }
     auto& options = MyClientGame::getOptions(*client);
-    const bool wanted = active.load(std::memory_order_relaxed) && fastScreensWanted.load(std::memory_order_relaxed);
+    const bool wanted = MyClientScreens::HeldOff(active.load(std::memory_order_relaxed) && fastScreensWanted.load(std::memory_order_relaxed),
+                                                 Calls::LocalPlayerOf(*client) != nullptr);
     if (held != &options) {   // a new set of settings: looked at from the start, with what is noted
         held = &options;
         option = nullptr;
@@ -2933,8 +2982,10 @@ void UpdateHitboxShifts(float alpha)
     looks.eye = hitboxEyeValue.load(std::memory_order_relaxed);
     looks.look = hitboxLookValue.load(std::memory_order_relaxed);
     MyClientHitboxWorld::BeginFrame(looks);
-    if (!MyClientGame::HitboxRequested()) return;
-    EnsureDrawHook();
+    MyClientWorldLines::BeginFrame();
+    const bool boxes = MyClientGame::HitboxRequested();
+    if (boxes || MyClientGame::ChunkLook()) EnsureDrawHook();
+    if (!boxes) return;
     std::lock_guard g(hitboxActorsMutex);
     if (hitboxActors.empty() || hitboxActors.size() != hitboxActorPositions.size()) return;
     // Actor::getInterpolatedPosition(float) as a plain function (the returned Vec3 goes through a buffer).
@@ -2969,11 +3020,43 @@ void UpdateHitboxShifts(float alpha)
     } catch (...) {}
 }
 
+// Connected Glass was switched: the chunks already built keep their old pictures until they are built again.
+void RebuildGlass()
+{
+    const auto client = MyClientGame::Client();
+    if (!client || !Calls::LocalPlayerOf(*client)) return;   // no world: its chunks are built when one is entered
+    bool done = false;
+    try { done = RebuildChunks(*client); } catch (...) {}
+    static int tries = 0;
+    if (done) tries = 0;
+    else if (++tries < 300) MyClientGlass::KeepRebuild();
+    else { tries = 0; MyClientLog::Get().warn("Connected Glass: the chunks could not be built again; it shows in new ones."); }
+}
+
+// The title screen's background lets go of pictures the game has emptied (game/TitleSky.h: the pink screen, test376).
+void KeepTitleSky()
+{
+    const auto client = MyClientGame::Client();
+    if (!client) return;
+    const auto sky = Calls::TitleBackground(Calls::GameOf(*client));
+    if (!sky.get()) return;
+    auto* const held = reinterpret_cast<std::byte*>(sky.get());
+    constexpr auto shape = MyClientGame::TitleSky::ShapeOf(MyClientGame::ClientLayout::VersionIndex);
+    const int lost = MyClientGame::TitleSky::LetGo(held, shape);
+    static int told = 0;
+    if (lost && told++ < 20) MyClientLog::Get().info("Home Screen (test376): the game had emptied {} of the background's pictures; they are loaded again.", lost);
+    static unsigned seen = 0;
+    if (const unsigned now = MyClientGame::TitleSky::StandIns(held, shape) & ~seen) {
+        seen |= now;
+        MyClientLog::Get().warn("Home Screen (test377): the game could not read the background's picture(s) {:#x} (bit 6 = overlay) and shows its stand-in.", now);
+    }
+}
+
 std::string RenderSkipSummary();   // below, with the Optimization render hooks
 void TickReplayJoin(void* gameArgs);   // below, with the replay recorder
 MYCLIENT_TYPE_INSTANCE_HOOK(FrameHook, MyClientHook::Priority::Normal, GameRendererGate,
                       MyClientGame::Symbol{"?renderCurrentFrame@GameRenderer@@QEAAXM@Z"}, void, float alpha)
-{ MYCLIENT_HOOK_TIME;
+{
     // The game's client for MyClientGame::Client() (GameState.h), instead of LeviLamina's getClientInstance().
     // mPrimaryClient is a NotNullNonOwnerPtr<IClientInstance> (gsl::not_null around a NonOwnerPointer).
     MyClientGame::NoteClient(Draw::PrimaryClient(*reinterpret_cast<const GameRenderer*>(this)));
@@ -2986,37 +3069,18 @@ MYCLIENT_TYPE_INSTANCE_HOOK(FrameHook, MyClientHook::Priority::Normal, GameRende
     catch (...) { fastScreensUsable.store(false); }
     try { MyClientTools::BeforeFrame(active.load(), hudMenuWanted.load(std::memory_order_relaxed)); }
     catch (...) { /* as above */ }
+    try { KeepTitleSky(); } catch (...) {}
+    if (MyClientGlass::TakeRebuild()) RebuildGlass();
     if (active.load()) UpdateHitboxShifts(alpha);
     if (active.load()) ApplyReplayCamera();   // before the frame is drawn: this frame already shows the path
     MyClientCompositor::PollPresentationHooks();
     { MyClientProfile::GameScope prof(MyClientProfile::GameFrame); origin(alpha); }
-    if (MyClientFpsBenchmark::Stage1::capture.load(std::memory_order_relaxed) ==
-        MyClientFpsBenchmark::Stage1::Capture::Ready)
-        MyClientFpsBenchmark::Stage1::Frame(gameScreenBits.load(), {
-            MyClientGame::FrameGenMultiplier(frameGenField.load()) >= 2 ? MyClientFpsBenchmark::State::No : MyClientFpsBenchmark::State::Yes,
-            fpsLimitWanted.load() ? MyClientFpsBenchmark::State::No : MyClientFpsBenchmark::State::Unknown,
-            MyClientFpsBenchmark::State::Unknown});
     if (!active.load()) return;
     {
         MyClientProfile::Scope prof(MyClientProfile::Frame);
         PublishFps();
-        static int observedDistance = -1;
-        static uint64_t distanceChecked = 0, distanceSampleAt = 0;
-        const auto distanceNow = GetTickCount64();
-        if (distanceNow - distanceChecked >= 500) {
-            distanceChecked = distanceNow;
-            try { if (const auto client = kGameOptionsUsable ? MyClientGame::Client() : nullptr) {
-                const int distance = MyClientGame::GameOptions::ViewDistance(MyClientGame::getOptions(*client));
-                if (distance != observedDistance || distanceNow - distanceSampleAt >= 5000) {
-                    float fps = 0; uint64_t at = 0; frames.Read(distanceNow, fps, at);
-                    MyClientLog::Get().info("Render Distance audit: option {} -> {} chunks; HUD Optimization flag={} FPS={} fpsAt={} (input source not inferred)",
-                        observedDistance, distance, optimizationAuditMaster.load(), fps, at);
-                    observedDistance = distance; distanceSampleAt = distanceNow;
-                }
-            }} catch (...) {}
-        }
         TrackGameScreens();
-        try { NoteGameFolder(false); } catch (...) {}
+        try { NoteGameFolder(false); TakeOutLeftoverPacks(); } catch (...) {}
         RunPendingTextureReload();
         if (const auto client = MyClientGame::Client()) {
             try { PollTitleResourceCompletion(*client); ObserveInitialChatProfile(*client); MyClientJavaChat::Tick(*client); }
@@ -3035,83 +3099,27 @@ MYCLIENT_TYPE_INSTANCE_HOOK(FrameHook, MyClientHook::Priority::Normal, GameRende
         log.info("{}", perf);
         const std::string skips = RenderSkipSummary();
         if (!skips.empty()) log.info("{}", skips);
-        // Left Hand is still being checked in the game (VERIFY.md 5): its counters, only while it is on.
-        const uint32_t calls = statLeftHandCalls.exchange(0), passes = statFirstPersonPasses.exchange(0),
-                       first = statLeftHandFirst.exchange(0), restored = statLeftHandRestored.exchange(0);
-        if (leftHandWanted.load())
-            log.info("Left Hand check: wanted={} hooked={} itemDraws={} ownDraws={} firstPersonView={} firstPersonPasses={} "
-                     "firstPersonMeshes={} firstPerson={} mirroredMeshes={} restored={} itemInHandPasses={} mirroredPasses={}",
-                     true, leftHandHooked, calls, statLeftHandOwn.exchange(0), leftHandFirstPersonView.load(), passes,
-                     statFirstPersonMeshes.exchange(0), first, statLeftHand.exchange(0), restored,
-                     statItemInHandPasses.exchange(0), statItemInHandMirrored.exchange(0));
     }
 }
 
-// ---- HUD cost (measurement only: each hook calls the game's function unchanged and times it) ----
-// For the Perf line: how much of a frame the game's own HUD takes, split into its per-frame update
-// (UIScene::frameUpdate, with HudScreenController::tick and the item slots' update inside it) and its
-// drawing (UIScene::render, with the item icons' InventoryItemRenderer::render inside it).
-// Mangled from the SDK declarations (virtual public members, MSVC x64); a name this game build lacks is skipped.
-inline uintptr_t UiUpdateSymbol()
-{
-    return MyClientGame::ResolveFirst({"?frameUpdate@UIScene@@UEAAXAEAVMinecraftUIFrameUpdateContext@@@Z"});
-}
+// How much of a frame the game's own menus and HUD take to draw (Bottleneck.h; test327, temporary): UIScene::render,
+// called unchanged and timed. A game build without the name is skipped.
 inline uintptr_t UiRenderSymbol()
 {
     return MyClientGame::ResolveFirst({"?render@UIScene@@UEAAXAEAVScreenContext@@AEBUFrameRenderObject@@@Z"});
 }
-inline uintptr_t HudTickSymbol()
-{
-    return MyClientGame::ResolveFirst({"?tick@HudScreenController@@UEAA?AW4DirtyFlag@ui@@XZ",
-                                       "?tick@HudScreenController@@MEAA?AW4DirtyFlag@ui@@XZ"});
-}
-inline uintptr_t ItemUpdateSymbol()
-{
-    return MyClientGame::ResolveFirst({"?update@InventoryItemRenderer@@UEAA_NAEAVIClientInstance@@AEAVUIControl@@AEBVUIScene@@@Z"});
-}
-inline uintptr_t ItemRenderSymbol()
-{
-    return MyClientGame::ResolveFirst(
-        {"?render@InventoryItemRenderer@@UEAAXAEAVMinecraftUIRenderContext@@AEAVIClientInstance@@AEAVUIControl@@H@Z"});
-}
-
-MYCLIENT_INSTANCE_HOOK(UiUpdateHook, MyClientHook::Priority::Normal, UiUpdateSymbol(), void, MinecraftUIFrameUpdateContext& context)
-{ MYCLIENT_HOOK_TIME;
-    MyClientProfile::GameScope prof(MyClientProfile::UiUpdate);
-    origin(context);
-}
-
 MYCLIENT_INSTANCE_HOOK(UiRenderHook, MyClientHook::Priority::Normal, UiRenderSymbol(), void,
                  ScreenContext& screenContext, FrameRenderObject const& renderObj)
-{ MYCLIENT_HOOK_TIME;
+{
     MyClientProfile::GameScope prof(MyClientProfile::UiRender);
     origin(screenContext, renderObj);
 }
 
-MYCLIENT_INSTANCE_HOOK(HudTickHook, MyClientHook::Priority::Normal, HudTickSymbol(), ui::DirtyFlag)
-{ MYCLIENT_HOOK_TIME;
-    MyClientProfile::GameScope prof(MyClientProfile::HudTick);
-    return origin();
-}
-
-MYCLIENT_INSTANCE_HOOK(ItemUpdateHook, MyClientHook::Priority::Normal, ItemUpdateSymbol(), bool,
-                 IClientInstance& client, UIControl& owner, UIScene const& scene)
-{ MYCLIENT_HOOK_TIME;
-    MyClientProfile::GameScope prof(MyClientProfile::ItemUpdate);
-    return origin(client, owner, scene);
-}
-
-MYCLIENT_INSTANCE_HOOK(ItemRenderHook, MyClientHook::Priority::Normal, ItemRenderSymbol(), void,
-                 MinecraftUIRenderContext& renderContext, IClientInstance& client, UIControl& owner, int pass)
-{ MYCLIENT_HOOK_TIME;
-    MyClientProfile::GameScope prof(MyClientProfile::ItemRender);
-    origin(renderContext, client, owner, pass);
-}
-bool hudCostHooked = false;
+bool uiCostHooked = false;
 
 MYCLIENT_TYPE_INSTANCE_HOOK(FovHook, MyClientHook::Priority::Normal, LevelRendererPlayerGate,
                       MyClientGame::Symbol{"?getFov@LevelRendererPlayer@@QEBAMM_N@Z"}, float, float alpha, bool variable)
-{ MYCLIENT_HOOK_TIME;
+{
     float original = origin(alpha, variable);
     if (!active.load()) return original;
     MyClientProfile::Scope prof(MyClientProfile::Fov);
@@ -3143,6 +3151,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(FovHook, MyClientHook::Priority::Normal, LevelRender
         keyDown = command.key > 0 && command.key < 255 && (GetAsyncKeyState(static_cast<int>(command.key)) & 0x8000);
     }
     const bool zoom = MyClientFeatures::WantsZoom(command, now, foregroundPid == GetCurrentProcessId(), playable, keyDown);
+    if (zoom) zoomedViewAt.store(now, std::memory_order_relaxed);
     const float result = MyClientFeatures::ZoomFov(original, zoom, MyClientFeatures::ZoomFactor(command.reserved & 0xFFFFu));
     MyClientFeatures::Telemetry camera{};
     if (variable && playable)
@@ -3284,19 +3293,19 @@ constexpr const char* OutlineSymbolProtected = MYCLIENT_OUTLINE_SYMBOL("I");
 MYCLIENT_TYPE_INSTANCE_HOOK(OutlineHookPublic, MyClientHook::Priority::Normal, LevelRendererPlayerGate,
                       MyClientGame::Symbol{OutlineSymbolPublic}, void,
                       BaseActorRenderContext& renderContext, Block const& block, BlockSource& region, BlockPos const& pos)
-{ MYCLIENT_HOOK_TIME;
+{
     RunOutline(renderContext, [&] { origin(renderContext, block, region, pos); });
 }
 MYCLIENT_TYPE_INSTANCE_HOOK(OutlineHookPrivate, MyClientHook::Priority::Normal, LevelRendererPlayerGate,
                       MyClientGame::Symbol{OutlineSymbolPrivate}, void,
                       BaseActorRenderContext& renderContext, Block const& block, BlockSource& region, BlockPos const& pos)
-{ MYCLIENT_HOOK_TIME;
+{
     RunOutline(renderContext, [&] { origin(renderContext, block, region, pos); });
 }
 MYCLIENT_TYPE_INSTANCE_HOOK(OutlineHookProtected, MyClientHook::Priority::Normal, LevelRendererPlayerGate,
                       MyClientGame::Symbol{OutlineSymbolProtected}, void,
                       BaseActorRenderContext& renderContext, Block const& block, BlockSource& region, BlockPos const& pos)
-{ MYCLIENT_HOOK_TIME;
+{
     RunOutline(renderContext, [&] { origin(renderContext, block, region, pos); });
 }
 
@@ -3319,7 +3328,7 @@ bool outlineDrawHooked = false;
 std::atomic<uint32_t> statOutlineDraw{0};
 MYCLIENT_STATIC_HOOK(OutlineDrawHook, MyClientHook::Priority::Normal, MyClientGame::Target(OutlineDrawSymbol), void,
                      ScreenContext& screen, void* tessellator, void const* material, void* params)
-{ MYCLIENT_HOOK_TIME;
+{
     if (insideOutline && outlineWanted.load(std::memory_order_relaxed)) {
         try {
             float r = 0, g = 0, b = 0;
@@ -3340,7 +3349,7 @@ void CaptureWorldCamera(BaseActorRenderContext& context);   // below, with the c
 MYCLIENT_TYPE_INSTANCE_HOOK(HitSelectHook, MyClientHook::Priority::Normal, LevelRendererPlayerGate,
                       MyClientGame::Symbol{HitSelectSymbol}, void,
                       BaseActorRenderContext& renderContext, BlockSource& region, BlockPos const& pos, bool fancyGraphics)
-{ MYCLIENT_HOOK_TIME;
+{
     CaptureWorldCamera(renderContext);
     // Keep Minecraft's own geometry, occlusion and line width. Only change its colour.
     RunOutline(renderContext, [&] { origin(renderContext, region, pos, fancyGraphics); });
@@ -3386,9 +3395,9 @@ void CaptureWorldCamera(BaseActorRenderContext& context)
 MYCLIENT_TYPE_INSTANCE_HOOK(CameraHook, MyClientHook::Priority::Normal, LevelRendererPlayerGate,
                       MyClientGame::Symbol{"?setupCamera@LevelRendererPlayer@@QEAAXAEAVCamera@mce@@M@Z"}, void,
                       mce::Camera& camera, float a)
-{ MYCLIENT_HOOK_TIME;
+{
     origin(camera, a);
-    MyClientHitboxWorld::Camera(*reinterpret_cast<const LevelRendererPlayer*>(this));
+    MyClientWorldLines::Camera(*reinterpret_cast<const LevelRendererPlayer*>(this));
     try {
         MyClientProfile::Scope prof(MyClientProfile::Fov);
         statSetupCamera.fetch_add(1, std::memory_order_relaxed);
@@ -3413,7 +3422,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(HighlightHook, MyClientHook::Priority::Normal, Level
                       MyClientGame::Symbol{HighlightSymbol}, void,
                       BaseActorRenderContext& renderContext, BlockSource& region, Block const& block, BlockPos const& pos,
                       bool renderSecondPart, bool fancyGraphics)
-{ MYCLIENT_HOOK_TIME;
+{
     RunOutline(renderContext, [&] { origin(renderContext, region, block, pos, renderSecondPart, fancyGraphics); });
 }
 
@@ -3422,13 +3431,13 @@ constexpr const char* TessColorObjectSymbol = "?color@Tessellator@@QEAAXAEBVColo
 
 MYCLIENT_TYPE_INSTANCE_HOOK(TessColorFloatHook, MyClientHook::Priority::Normal, TessellatorGate,
                       MyClientGame::Symbol{TessColorFloatSymbol}, void, float r, float g, float b, float a)
-{ MYCLIENT_HOOK_TIME;
+{
     { MyClientProfile::Scope prof(MyClientProfile::TessColor); OverrideOutlineColor(r, g, b); }
     origin(r, g, b, a);
 }
 MYCLIENT_TYPE_INSTANCE_HOOK(TessColorObjectHook, MyClientHook::Priority::Normal, TessellatorGate,
                       MyClientGame::Symbol{TessColorObjectSymbol}, void, MyClientGame::RenderFields::Rgba const& color)
-{ MYCLIENT_HOOK_TIME;
+{
     float r = color.r, g = color.g, b = color.b;
     bool changed;
     { MyClientProfile::Scope prof(MyClientProfile::TessColor); changed = OverrideOutlineColor(r, g, b); }
@@ -3450,7 +3459,7 @@ constexpr const char* NameTagSymbol = "?canShowNameTag@Actor@@UEBA_NXZ";
 
 MYCLIENT_TYPE_INSTANCE_HOOK(NameTagHook, MyClientHook::Priority::Normal, ActorGate,
                       MyClientGame::Symbol{NameTagSymbol}, bool)
-{ MYCLIENT_HOOK_TIME;
+{
     const bool original = origin();
     MyClientProfile::Scope prof(MyClientProfile::NameTag);
     statNameTag.fetch_add(1, std::memory_order_relaxed);
@@ -3578,7 +3587,7 @@ constexpr const char* ActorRenderAtSymbol =
 MYCLIENT_TYPE_INSTANCE_HOOK(ActorRenderHook, MyClientHook::Priority::Normal, ActorRenderDispatcherGate,
                       MyClientGame::Target(ActorRenderSymbol), void,
                       BaseActorRenderContext& renderContext, Actor& entity, bool ignoreLighting)
-{ MYCLIENT_HOOK_TIME;
+{
     bool skip = false;
     { MyClientProfile::Scope prof(MyClientProfile::ActorRender); CaptureWorldCamera(renderContext); try { skip = CullActor(entity); } catch (...) {} }
     if (!skip) { const MyClientTools::KeepFace face(&entity); origin(renderContext, entity, ignoreLighting); }
@@ -3588,7 +3597,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(ActorRenderAtHook, MyClientHook::Priority::Normal, A
                       MyClientGame::Symbol{ActorRenderAtSymbol}, void,
                       BaseActorRenderContext& renderContext, Actor& entity, GameWorld::Vec3 const& cameraTargetPos,
                       GameWorld::Vec3 const& pos, GameWorld::Vec2 const& rot, bool ignoreLighting)
-{ MYCLIENT_HOOK_TIME;
+{
     bool skip = false;
     { MyClientProfile::Scope prof(MyClientProfile::ActorRender); CaptureWorldCamera(renderContext); try { skip = CullActor(entity); } catch (...) {} }
     if (!skip) origin(renderContext, entity, cameraTargetPos, pos, rot, ignoreLighting);
@@ -3606,7 +3615,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(QueueChunkHook, MyClientHook::Priority::Normal, Leve
                       ChunkRenderObjectCollection& collection, RenderChunkInstanced const& renderChunkInstanced,
                       float farDistance2, float currentTime, TerrainMaterialVariationManager const& terrainVariationMgr,
                       Draw::OptionalRef fadeVariationMgr)
-{ MYCLIENT_HOOK_TIME;
+{
     const uint32_t rows = verticalRowsWanted.load(std::memory_order_relaxed);
     if (rows) {
         bool skip = false;
@@ -3643,7 +3652,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(BlockActorRenderHook, MyClientHook::Priority::Normal
                       IVanillaRenderBlockActorComponent& renderComponent, Block const& block, GameWorld::Vec3 const& renderPos,
                       BlockPos const& worldPos, bool renderAlphaLayer, mce::MaterialPtr const& forcedMat,
                       mce::ClientTexture const* forceTex, int breakingAmount, void* renderMetadata)
-{ MYCLIENT_HOOK_TIME;
+{
     const float range2 = blockEntityRange2.load(std::memory_order_relaxed);
     if (range2 > 0.f) {
         const GameWorld::BlockPos& at = GameWorld::PosOf(worldPos);
@@ -3667,7 +3676,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(RenderSkyHook, MyClientHook::Priority::Normal, Level
                       MyClientGame::Symbol{RenderSkySymbol}, void,
                       ScreenContext& screenContext, ViewRenderObject const& renderObj,
                       BaseSceneDirectionalLightRenderData const& sceneDirectionalLightRenderData)
-{ MYCLIENT_HOOK_TIME;
+{
     if (noSkyWanted.load(std::memory_order_relaxed)) {
         statSkySkipped.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -3923,7 +3932,7 @@ constexpr const char* AttackInnerSymbol = "MyClient::AttackInner(GameMode::attac
 std::atomic<uint32_t> statHitEffect{0};
 MYCLIENT_STATIC_HOOK(HitEffectHook, MyClientHook::Priority::Normal, MyClientGame::Target(AttackInnerSymbol), bool,
                      GameMode* gameMode, Actor& entity, bool byPlayer, GameWorld::Vec3 const& hitPosition)
-{ MYCLIENT_HOOK_TIME;
+{
     const bool result = origin(gameMode, entity, byPlayer, hitPosition);
     if (!byPlayer || !gameMode) return result;
     MyClientProfile::Scope prof(MyClientProfile::Hit);
@@ -3957,7 +3966,7 @@ MYCLIENT_STATIC_HOOK(HitEffectHook, MyClientHook::Priority::Normal, MyClientGame
 MYCLIENT_TYPE_INSTANCE_HOOK(BlockAnimationHook, MyClientHook::Priority::Normal, GameModeGate,
                       MyClientGame::Symbol{"?buildBlock@GameMode@@UEAA_NAEBVBlockPos@@EW4HandSlot@@_N@Z"}, bool,
                       BlockPos const& pos, unsigned char face, std::uint8_t handSlot, bool const isSimTick)   // HandSlot: a uchar enum
-{ MYCLIENT_HOOK_TIME;
+{
     const uint32_t field = blockAnimationField.load(std::memory_order_relaxed);
     if (!MyClientFeatures::BlockAnimationWanted(field) || !active.load(std::memory_order_relaxed))
         return origin(pos, face, handSlot, isSimTick);
@@ -4029,9 +4038,7 @@ void RunLeftHand(BaseActorRenderContext& renderContext, const Actor* entity, std
         draw();
         return;
     }
-    statLeftHandCalls.fetch_add(1, std::memory_order_relaxed);
     const bool own = entity && entity == leftHandOwnPlayer.load(std::memory_order_relaxed);
-    if (own) statLeftHandOwn.fetch_add(1, std::memory_order_relaxed);
     bool firstPerson = false;
     try {
         mce::MeshContext& mesh = Draw::MeshOf(Draw::ScreenOf(renderContext));
@@ -4039,7 +4046,6 @@ void RunLeftHand(BaseActorRenderContext& renderContext, const Actor* entity, std
             (own && leftHandFirstPersonView.load(std::memory_order_relaxed)) ||
             (itemFlags & Draw::kFirstPersonPass) != 0);
     } catch (...) { firstPerson = false; }
-    if (firstPerson) statLeftHandFirst.fetch_add(1, std::memory_order_relaxed);
     ++leftHandDepth;
     if (firstPerson) ++leftHandItemDepth;
     draw();
@@ -4060,7 +4066,6 @@ void MirrorMesh(mce::MeshContext& mesh, Fn&& draw)
     if (projectionMirrored) { draw(); return; }   // already on the other side: a second mirror would undo it
     const bool inPass = firstPersonDepth > 0 && leftHandWanted.load(std::memory_order_relaxed) &&
                         active.load(std::memory_order_relaxed);
-    if (inPass) statFirstPersonMeshes.fetch_add(1, std::memory_order_relaxed);
     if ((leftHandItemDepth <= 0 && !inPass) || Draw::DrawingUI(mesh)) { draw(); return; }
     MatrixStack* worldStack = nullptr;
     size_t depth = 0;
@@ -4076,7 +4081,6 @@ void MirrorMesh(mce::MeshContext& mesh, Fn&& draw)
                 depth = Draw::MatricesOf(*worldStack).size();
                 saved = before;
                 Draw::MarkDirty(*worldStack);
-                statLeftHand.fetch_add(1, std::memory_order_relaxed);
             }
         }
     } catch (...) { worldStack = nullptr; }
@@ -4084,7 +4088,6 @@ void MirrorMesh(mce::MeshContext& mesh, Fn&& draw)
     if (worldStack && Draw::MatricesOf(*worldStack).size() == depth) {
         Draw::Top(*worldStack) = saved;
         Draw::MarkDirty(*worldStack);
-        statLeftHandRestored.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -4103,7 +4106,7 @@ inline uintptr_t RenderMeshTarget()
 MYCLIENT_TYPE_INSTANCE_HOOK(LeftHandMeshHook, MyClientHook::Priority::Normal, MeshGate, RenderMeshTarget(), void,
                       mce::MeshContext& meshContext, void const* materialPtr, void* textures, unsigned startOffset, unsigned count,
                       void const* offscreenCaptureDescription, void const* overrideIndexBuffer, void* renderMetadata)
-{ MYCLIENT_HOOK_TIME;
+{
     MirrorMesh(meshContext, [&] {
         origin(meshContext, materialPtr, textures, startOffset, count, offscreenCaptureDescription, overrideIndexBuffer,
                renderMetadata);
@@ -4123,7 +4126,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(LeftHandItemHook, MyClientHook::Priority::Normal, It
                       MyClientGame::Symbol{RenderItemSymbol}, void,
                       BaseActorRenderContext& renderContext, Actor& entity, ItemStack const& item, bool posAndRotSetByJSON,
                       std::uint8_t itemFlags, bool useMatrixAsIs, bool renderingMainHand)   // ItemContextFlags: a uchar enum
-{ MYCLIENT_HOOK_TIME;
+{
     RunLeftHand(renderContext, &entity, itemFlags, [&] {
         origin(renderContext, entity, item, posAndRotSetByJSON, itemFlags, useMatrixAsIs, renderingMainHand);
     });
@@ -4133,15 +4136,14 @@ MYCLIENT_TYPE_INSTANCE_HOOK(LeftHandItemNewHook, MyClientHook::Priority::Normal,
                       MyClientGame::Target(RenderItemNewSymbol), void,
                       BaseActorRenderContext& renderContext, Actor& entity, ItemStack const& item, std::uint8_t itemFlags,
                       Draw::Brightness lightEmission)
-{ MYCLIENT_HOOK_TIME;
+{
     RunLeftHand(renderContext, &entity, itemFlags, [&] { origin(renderContext, entity, item, itemFlags, lightEmission); });
 }
 
 MYCLIENT_TYPE_INSTANCE_HOOK(LeftHandFirstPersonHook, MyClientHook::Priority::Normal, ItemInHandRendererGate,
                       MyClientGame::Symbol{RenderFirstPersonSymbol}, void,
                       BaseActorRenderContext& renderContext, Matrix const& prevProj, std::uint8_t itemFlags)
-{ MYCLIENT_HOOK_TIME;
-    statFirstPersonPasses.fetch_add(1, std::memory_order_relaxed);
+{
     ++firstPersonDepth;
     origin(renderContext, prevProj, itemFlags);
     --firstPersonDepth;
@@ -4161,12 +4163,11 @@ inline uintptr_t ItemInHandPassSymbol()
 struct ItemInHandPass {};
 MYCLIENT_TYPE_INSTANCE_HOOK(ItemInHandPassHook, MyClientHook::Priority::Normal, ItemInHandPass, ItemInHandPassSymbol(), void,
                       ScreenContext& screenContext, Player& player)
-{ MYCLIENT_HOOK_TIME;
+{
     if (!leftHandWanted.load(std::memory_order_relaxed) || !active.load(std::memory_order_relaxed) || projectionMirrored) {
         origin(screenContext, player);
         return;
     }
-    statItemInHandPasses.fetch_add(1, std::memory_order_relaxed);
     // 2026-10-28 log: the projection was mirrored in every pass (mirroredPasses = itemInHandPasses) and nothing
     // moved: the pass makes its own projection. The world matrix is multiplied into instead (MirrorWorldInView).
     MatrixStack* stack = nullptr;
@@ -4183,7 +4184,6 @@ MYCLIENT_TYPE_INSTANCE_HOOK(ItemInHandPassHook, MyClientHook::Priority::Normal, 
                 stack = &Draw::WorldStack(camera);
                 depth = Draw::MatricesOf(*stack).size();
                 Draw::MarkDirty(*stack);
-                statItemInHandMirrored.fetch_add(1, std::memory_order_relaxed);
             }
         }
     } catch (...) { stack = nullptr; }
@@ -4200,7 +4200,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(LeftHandObjectHook, MyClientHook::Priority::Normal, 
                       MyClientGame::Symbol{RenderObjectSymbol}, void,
                       BaseActorRenderContext& renderContext, ItemRenderCall const& renderObject,
                       dragon::RenderMetadata const& renderMetadata, std::uint8_t itemFlags)
-{ MYCLIENT_HOOK_TIME;
+{
     RunLeftHand(renderContext, nullptr, itemFlags, [&] { origin(renderContext, renderObject, renderMetadata, itemFlags); });
 }
 
@@ -4216,14 +4216,15 @@ void DrawHeldObject(ItemInHandRenderer& items, BaseActorRenderContext& context, 
 // first packet of a connection (NetworkSettings), or at StartGame when that was not seen (local worlds).
 // While recording, it runs on through server transfers.
 // Combo Counter: one finished packet from the Replay hooks. Never changes or delays the packet.
+constexpr auto ComboForm = MyClientGame::ClientLayout::Version == "1.26.45" ? MyClientCombo::AttackForm::Optional : MyClientCombo::AttackForm::Current;
 void ComboPacket(const std::string& data, bool sent)
 {
     if (data.empty() || !active.load(std::memory_order_relaxed)) return;
-    const auto p = sent ? MyClientCombo::ParseSent(data.data(), data.size()) : MyClientCombo::ParseReceived(data.data(), data.size());
+    const auto p = sent ? MyClientCombo::ParseSent(data.data(), data.size(), ComboForm) : MyClientCombo::ParseReceived(data.data(), data.size());
     using Kind = MyClientCombo::Packet::Kind;
     if (p.kind == Kind::Other) return;
     const uint64_t now = GetTickCount64();
-    bool logHurt = false, logHit = false;
+    bool logHit = false;
     uint32_t combo = 0;
     {
         std::lock_guard g(comboMutex);
@@ -4234,7 +4235,6 @@ void ComboPacket(const std::string& data, bool sent)
         case Kind::Hurt:
             if (comboLocalId && p.runtimeId == comboLocalId) {
                 comboCounter.Hurt(p.runtimeId, now, true);
-                logHurt = comboHurtLogs < 12 && ++comboHurtLogs;
             } else {
                 const size_t before = comboCounter.Pending();
                 comboCounter.Hurt(p.runtimeId, now, false);
@@ -4245,8 +4245,6 @@ void ComboPacket(const std::string& data, bool sent)
         default: break;
         }
     }
-    // Design §3a / §7: the data value of your own Hurt events tells whether the server marks the cause.
-    if (logHurt) MyClientLog::Get().info("Combo Counter: you were hurt, ActorEvent data={}", p.data);
     if (logHit) MyClientLog::Get().info("Combo Counter: hit confirmed by the server's Hurt event (combo {})", combo);
 }
 
@@ -4292,7 +4290,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(ReplayReceiveHook, MyClientHook::Priority::Normal, B
                       MyClientGame::Symbol{MyClientGame::Symbols::ReceivePacket}, MyClientGame::Peer::DataStatus,
                       std::string& outData,
                       std::shared_ptr<std::chrono::steady_clock::time_point> const& timepointPtr)
-{ MYCLIENT_HOOK_TIME;
+{
     const auto status = origin(outData, timepointPtr);
     if (status == MyClientGame::Peer::DataStatus::HasData) {
         MyClientProfile::Scope prof(MyClientProfile::Replay);
@@ -4305,7 +4303,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(ReplayReceiveHook, MyClientHook::Priority::Normal, B
 MYCLIENT_TYPE_INSTANCE_HOOK(ReplaySendHook, MyClientHook::Priority::Normal, BatchedPeerGate,
                       MyClientGame::Symbol{MyClientGame::Symbols::SendPacket}, void,
                       std::string const& data, MyClientGame::Peer::Reliability reliability, MyClientGame::Peer::Compressibility compressible)
-{ MYCLIENT_HOOK_TIME;
+{
     { MyClientProfile::Scope prof(MyClientProfile::Replay); try { ComboPacket(data, true); } catch (...) {} RecordPacket(this, data, true); }
     origin(data, reliability, compressible);
 }
@@ -4318,7 +4316,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(ReplayLocalReceiveHook, MyClientHook::Priority::Norm
                       MyClientGame::Symbol{MyClientGame::Symbols::LocalReceivePacket}, MyClientGame::Peer::DataStatus,
                       std::string& outData,
                       std::shared_ptr<std::chrono::steady_clock::time_point> const& timepointPtr)
-{ MYCLIENT_HOOK_TIME;
+{
     const auto status = origin(outData, timepointPtr);
     if (status == MyClientGame::Peer::DataStatus::HasData) {
         MyClientProfile::Scope prof(MyClientProfile::Replay);
@@ -4330,7 +4328,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(ReplayLocalReceiveHook, MyClientHook::Priority::Norm
 MYCLIENT_TYPE_INSTANCE_HOOK(ReplayLocalSendHook, MyClientHook::Priority::Normal, LocalPeerGate,
                       MyClientGame::Symbol{MyClientGame::Symbols::LocalSendPacket}, void,
                       std::string const& data, MyClientGame::Peer::Reliability reliability, MyClientGame::Peer::Compressibility compressible)
-{ MYCLIENT_HOOK_TIME;
+{
     { MyClientProfile::Scope prof(MyClientProfile::Replay); RecordPacket(this, data, true); }
     origin(data, reliability, compressible);
 }
@@ -4484,7 +4482,7 @@ void UpdateReplay(bool wanted, MyClientFeatures::Shared& shared, uint64_t now)
 
 MYCLIENT_TYPE_INSTANCE_HOOK(NickHook, MyClientHook::Priority::Normal, ActorGate,
                       MyClientGame::Symbol{NickSymbol}, std::string const&)
-{ MYCLIENT_HOOK_TIME;
+{
     std::string const& original = origin();
     MyClientProfile::Scope prof(MyClientProfile::Nick);
     if (!nickWanted.load(std::memory_order_relaxed) || !active.load(std::memory_order_relaxed)) return original;
@@ -4540,7 +4538,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(LightHook, MyClientHook::Priority::Normal, LightBuil
                       MyClientGame::Symbol{BuildImageSymbol}, bool,
                       BaseLightData const& lightData, mce::Image* image, unsigned length, float a,
                       float ambientBoost, bool clampToMinimum)
-{ MYCLIENT_HOOK_TIME;
+{
     statLightBuild.fetch_add(1, std::memory_order_relaxed);
     auto& light = const_cast<BaseLightData&>(lightData);
     bool savedActive = false; float savedScale = 0.f;
@@ -4554,7 +4552,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(LightSplitHook, MyClientHook::Priority::Normal, Ligh
                       MyClientGame::Symbol{BuildImageSplitSymbol}, bool,
                       BaseLightData const& lightData, mce::Image* image, unsigned length, float a,
                       bool clampToMinimum)
-{ MYCLIENT_HOOK_TIME;
+{
     statLightSplit.fetch_add(1, std::memory_order_relaxed);
     auto& light = const_cast<BaseLightData&>(lightData);
     bool savedActive = false; float savedScale = 0.f;
@@ -4576,7 +4574,7 @@ std::atomic<bool> lightCreateSeen{false}, lightCreateOverrideSeen{false};
 MYCLIENT_TYPE_INSTANCE_HOOK(LightCreateHook, MyClientHook::Priority::Normal, LightBuilderGate,
                       MyClientGame::Symbol{LightCreateSymbol}, MyClientGame::RenderFields::LightDataPtr,
                       IClientInstance* client, BaseLightData const& currentData)
-{ MYCLIENT_HOOK_TIME;
+{
     statLightCreate.fetch_add(1, std::memory_order_relaxed);
     if (!lightCreateSeen.exchange(true)) MyClientLog::Get().info("Full Bright: light data from the base builder");
     auto created = origin(client, currentData);
@@ -4617,7 +4615,7 @@ uintptr_t LightCreateOverrideAddress()
 MYCLIENT_TYPE_INSTANCE_HOOK(LightCreateOverrideHook, MyClientHook::Priority::Normal, LightBuilderGate,
                       LightCreateOverrideAddress(), MyClientGame::RenderFields::LightDataPtr,
                       IClientInstance* client, BaseLightData const& currentData)
-{ MYCLIENT_HOOK_TIME;
+{
     statLightCreate.fetch_add(1, std::memory_order_relaxed);
     if (!lightCreateOverrideSeen.exchange(true)) MyClientLog::Get().info("Full Bright: light data from the second builder");
     auto created = origin(client, currentData);
@@ -4638,7 +4636,7 @@ std::atomic<bool> vibrantLightingSeen{false}, vibrantBoostSeen{false};
 
 MYCLIENT_STATIC_HOOK(FrameLightingHook, MyClientHook::Priority::Normal, MyClientGame::Target(FrameLightingSymbol), void,
                      void* self)
-{ MYCLIENT_HOOK_TIME;
+{
     if (!vibrantLightingSeen.exchange(true)) MyClientLog::Get().info("Full Bright: frame lighting for Vibrant Visuals runs");
     frameLightingWanted = FullbrightWantedNow();
     insideFrameLighting = true;
@@ -4648,7 +4646,7 @@ MYCLIENT_STATIC_HOOK(FrameLightingHook, MyClientHook::Priority::Normal, MyClient
 
 MYCLIENT_STATIC_HOOK(MobEffectHook, MyClientHook::Priority::Normal, MyClientGame::Target(MobEffectLookupSymbol),
                      const void*, const void* actor, uint32_t id)
-{ MYCLIENT_HOOK_TIME;
+{
     if (!MyClientGame::Fullbright::ShouldReplace(insideFrameLighting, frameLightingWanted, id)) return origin(actor, id);
     if (!vibrantBoostSeen.exchange(true)) MyClientLog::Get().info("Full Bright: night vision given to Vibrant Visuals");
     return MyClientGame::Fullbright::EndlessNightVision();
@@ -4712,6 +4710,7 @@ void AllowRakNet()
 
 bool EnableFeatures()
 {
+    MyClientPcPass::Start();
     AllowRakNet();
     // Hooks remain installed until process exit. Disabled detours call origin;
     // the DLL cannot be dynamically unloaded, avoiding in-flight trampolines.
@@ -4744,13 +4743,14 @@ bool EnableFeatures()
     (void)MouseFeedHook::_AutoHookCount;
     (void)OutlineHookPublic::_AutoHookCount; (void)OutlineHookPrivate::_AutoHookCount; (void)OutlineHookProtected::_AutoHookCount;
     (void)TessColorFloatHook::_AutoHookCount; (void)TessColorObjectHook::_AutoHookCount;
-    (void)UiUpdateHook::_AutoHookCount; (void)UiRenderHook::_AutoHookCount; (void)HudTickHook::_AutoHookCount;
-    (void)ItemUpdateHook::_AutoHookCount; (void)ItemRenderHook::_AutoHookCount;
+    (void)UiRenderHook::_AutoHookCount;
     if (!renderHooked) {
+        MyClientBottleneck::frameFunction.store(MyClientGame::Symbol{"?renderCurrentFrame@GameRenderer@@QEAAXM@Z"}.Resolve());
         renderHooked = FrameHook::hook() == 0;
         if (!renderHooked) log.error("Per-frame hook failed. FPS, the Zoom lease and Nametag need it.");
     }
     MyClientTools::Install();
+    MyClientGlass::Install();
     if (!fovHooked) {
         fovHooked = FovHook::hook() == 0;
         if (!fovHooked) log.error("Zoom hook failed (LevelRendererPlayer::getFov).");
@@ -4819,16 +4819,9 @@ bool EnableFeatures()
                  a, b, object, pass, mesh, inHand);
     }
     MyClientSchematicView::Install(objectHooked ? &DrawHeldObject : nullptr, &EnsureSceneRenderHook);
-    if (!hudCostHooked) {
-        // Measurement only (Perf line); each part is optional and the log says which ones are measured.
-        const bool update = UiUpdateSymbol() && UiUpdateHook::hook() == 0;
-        const bool render = UiRenderSymbol() && UiRenderHook::hook() == 0;
-        const bool tick = HudTickSymbol() && HudTickHook::hook() == 0;
-        const bool itemUpdate = ItemUpdateSymbol() && ItemUpdateHook::hook() == 0;
-        const bool itemRender = ItemRenderSymbol() && ItemRenderHook::hook() == 0;
-        hudCostHooked = true;   // install once: a part that is missing now is missing for this game build
-        log.info("HUD cost measurement: uiUpdate={} uiRender={} hudTick={} itemUpdate={} itemRender={}", update, render, tick,
-                 itemUpdate, itemRender);
+    if (!uiCostHooked) {
+        uiCostHooked = true;   // once: missing now is missing for this game build
+        if (!UiRenderSymbol() || UiRenderHook::hook() != 0) log.info("Bottleneck: the game's own menu drawing cannot be timed.");
     }
     if (replayHooked && !replaySendHooked) {
         replaySendHooked = ReplaySendHook::hook() == 0;
@@ -5128,6 +5121,7 @@ bool TakeSkinRefresh()
     return skinRefreshWanted.exchange(false);
 }
 uint32_t FrameGenMultiplier(uint32_t field) { return MyClientFeatures::FrameGenMultiplierOf(field, frameGenWide.load()); }
+void PacksPlacedEarly(const EarlyPack::Held& held) { packsPlacedEarly = held; }
 bool TextureReloadHeld() { return liveTextureBusy.load() || titleResourcesHeld.load(); }
 bool TitleAvatarRefreshPending() { return titleAvatarRefreshWanted.load(); }
 void SetTitleDollReady(bool ready) { titleDollReady.store(ready, std::memory_order_relaxed); }
@@ -5147,11 +5141,12 @@ uint32_t FrameGenField(bool& paused)
     paused = !inWorld || gameMenu || clientMenu || reload;
     return active.load() ? frameGenField.load() : 0u;
 }
-bool HitboxRequested() {
+bool LinesInWorldWanted() {
     const auto screens = gameScreenBits.load();
-    return hitboxRequestedValue.load() && hitboxFilterValue.load() != 0 && !hudMenuWanted.load() &&
-           !liveTextureBusy.load() && (screens & MyClientFeatures::GameInWorld) && !(screens & MyClientFeatures::GameMenuOpen);
+    return !hudMenuWanted.load() && !liveTextureBusy.load() && (screens & MyClientFeatures::GameInWorld) && !(screens & MyClientFeatures::GameMenuOpen);
 }
+bool HitboxRequested() { return hitboxRequestedValue.load() && hitboxFilterValue.load() != 0 && LinesInWorldWanted(); }
+uint32_t ChunkLook() { return active.load() ? chunkLookValue.load(std::memory_order_relaxed) : 0u; }
 void NoteHitboxActors(void* const* actors, const float* positions, uint32_t count, uint32_t boxes)
 {
     std::lock_guard g(hitboxActorsMutex);
@@ -5180,7 +5175,7 @@ void HitboxColors(uint32_t out[4])
 }
 // Day Timer: the world's time of day, every game tick (the HUD counts down to night / morning from it).
 // health: Shared.clockReserved (EncodeHealth, or 0 when unknown).
-void SampleClock(int time, const MyClientFeatures::Debug& debug, const MyClientFeatures::Look& look, uint32_t health)
+void SampleClock(int time, const MyClientFeatures::Debug& debug, const MyClientFeatures::Look& look, const MyClientFeatures::LookMore& more, uint32_t health)
 {
     if (!active.load()) return;
     std::lock_guard guard(featureMutex);
@@ -5189,6 +5184,7 @@ void SampleClock(int time, const MyClientFeatures::Debug& debug, const MyClientF
     channel.Data()->clockTime = time;
     channel.Data()->debug = debug;
     channel.Data()->look = look;
+    channel.Data()->lookMore = more;
     channel.Data()->clockReserved = health;
     const uint64_t now = GetTickCount64();
     channel.Data()->clockAt = now;
@@ -5262,7 +5258,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(
     MyClientGame::Ui::StringHash const&                     bindingName,
     MyClientGame::Ui::MoveOnlyFunction<std::string() const> callback,
     MyClientGame::Ui::MoveOnlyFunction<bool() const>        condition
-) { MYCLIENT_HOOK_TIME;
+) {
     static constexpr MyClientGame::Ui::StringHash versionHash("#version");
     if (bindingName == versionHash) {
         origin(

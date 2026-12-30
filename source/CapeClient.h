@@ -3,6 +3,7 @@
 // (POST /capes/register, POST /capes/lookup, GET /launcher/status) and what is read back. Pure parts are unit-tested
 // in tests/cape_client.cpp; the HTTPS calls are below, Windows only. The login key (account.json) stays in memory.
 #include <algorithm>
+#include "KeyBox.h"
 #include "launcher/vendor/nlohmann/json.hpp"
 #include <cstdint>
 #include <filesystem>
@@ -110,18 +111,24 @@ inline bool ParseOwned(std::string_view statusJson, std::vector<uint32_t>& capes
     return at < statusJson.size();
 }
 
-// The launcher's login key from account.json ("" when there is none). Nothing else of the file is kept.
-inline std::string ReadToken(const std::filesystem::path& accountJson)
+// The launcher's login key from account.json ("" when there is none). Nothing else of the file is kept. Launcher 66 and later
+// write it encrypted ("tokenBox", KeyBox.h), the ones before as it is ("token").
+template <class OpenBox> inline std::string ReadToken(const std::filesystem::path& accountJson, OpenBox&& openBox)
 {
     std::ifstream in(accountJson, std::ios::binary);
     if (!in) return {};
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const size_t at = detail::After(text, "token");
-    if (at == std::string::npos || at >= text.size() || text[at] != '"') return {};
-    const size_t end = text.find('"', at + 1);
-    if (end == std::string::npos || end - at - 1 > 2048) return {};
-    return text.substr(at + 1, end - at - 1);
+    const auto field = [&](const char* key, size_t most) -> std::string {
+        const size_t at = detail::After(text, key);
+        if (at == std::string::npos || at >= text.size() || text[at] != '"') return {};
+        const size_t end = text.find('"', at + 1);
+        if (end == std::string::npos || end - at - 1 > most) return {};
+        return text.substr(at + 1, end - at - 1);
+    };
+    const std::string box = field("tokenBox", 8192);
+    return box.empty() ? field("token", 2048) : openBox(box);
 }
+inline std::string ReadToken(const std::filesystem::path& accountJson) { return ReadToken(accountJson, KeyBox::Open); }
 } // namespace CapeClient
 
 #ifdef _WIN32

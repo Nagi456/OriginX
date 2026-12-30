@@ -271,7 +271,16 @@ int main()
         assert(back.token == account.token && back.name == account.name && back.avatarUrl == account.avatarUrl);
         assert(ParseAccount("").token.empty() && ParseAccount("{").token.empty() && ParseAccount("[1]").token.empty());
         assert(ParseAccount("{\"token\": 5}").token.empty());
-        assert(SerializeAccount(account).find("v1.payload.sig") != std::string::npos);   // (the file, not a log)
+        assert(SerializeAccount(account).find("v1.payload.sig") != std::string::npos);   // Windows could not encrypt it: kept as before
+        // Encrypted by Windows (KeyBox.h): the file no longer holds the key itself, and an older file is still read.
+        const auto seal = [](const std::string& key) { return "box" + std::to_string(key.size()); };
+        const auto open = [](const std::string& box) { return box == "box14" ? std::string("v1.payload.sig") : std::string(); };
+        const std::string sealed = SerializeAccount(account, seal);
+        assert(sealed.find("v1.payload.sig") == std::string::npos && sealed.find("box14") != std::string::npos);
+        assert(ParseAccount(sealed, open).token == account.token && ParseAccount(sealed, open).name == account.name);
+        assert(ParseAccount(SerializeAccount(account), open).token == account.token);
+        assert(ParseAccount("{\"tokenBox\": \"from another PC\"}", open).token.empty());   // logged out, no error
+        assert(SerializeAccount(StoredAccount{}, seal).find("box") == std::string::npos);       // nothing to keep
     }
     std::cout << "launcher channels: ok\n";
     return 0;

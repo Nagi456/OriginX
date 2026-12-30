@@ -1,5 +1,9 @@
 #ifdef MYCLIENT_GAME_MODE_LAYOUT
 MYCLIENT_GAME_MODE_LAYOUT(PlayerOffset, 8, 8, 8, 8, 8)
+// Player::mGameMode; GameMode::mDestroyBlockPos, mDestroyProgress (Block Details; the games' own code, 2026-12-26)
+MYCLIENT_GAME_MODE_LAYOUT(PlayerGameMode, 0xaa0, 0xaa0, 0xac8, 0xac8, 0xae0)
+MYCLIENT_GAME_MODE_LAYOUT(MiningPos, 0x10, 0x10, 0x10, 0x10, 0x10)
+MYCLIENT_GAME_MODE_LAYOUT(MiningProgress, 0x24, 0x24, 0x24, 0x24, 0x24)
 #endif
 
 #ifdef MYCLIENT_DOLL_LAYOUT
@@ -77,6 +81,9 @@ MYCLIENT_MAP_LAYOUT(BlockFullName, 0x50, 0x50, 0x50, 0x50, 0x50)
 MYCLIENT_MAP_LAYOUT(BiomeHash, 0x190, 0x190, 0x190, 0x190, 0x190)
 MYCLIENT_MAP_LAYOUT(HashString, 8, 8, 8, 8, 8)
 MYCLIENT_MAP_LAYOUT(InvisibleSlot, 31, 31, 31, 31, 31)
+// Connected Glass (GlassFaces.cpp): BlockTessellator::mRegion; TextureUVCoordinateSet: _u0, _v0, _u1, _v1
+MYCLIENT_MAP_LAYOUT(TessellatorRegion, 8, 8, 8, 8, 8)
+MYCLIENT_MAP_LAYOUT(FacePictureRect, 4, 4, 4, 4, 4)
 // Unit 4d-2 (FeatureAdapter.cpp's replay camera, FOV, Hit Effect, Block Animation)
 MYCLIENT_MAP_LAYOUT(StatePrevious, 12, 12, 12, 12, 12)       // StateVectorComponent::mPosPrev
 MYCLIENT_MAP_LAYOUT(StateDelta, 24, 24, 24, 24, 24)          // StateVectorComponent::mPosDelta
@@ -255,6 +262,7 @@ MYCLIENT_SKIN_LAYOUT(PacketOldName, 0x70, 0x70, 0x70, 0x70, 0x70)
 MYCLIENT_OPTION_LAYOUT(ViewDistanceSlot, 59, 59, 59, 59, 56)
 MYCLIENT_OPTION_LAYOUT(LanguageSlot, 92, 92, 92, 92, 90)
 MYCLIENT_OPTION_LAYOUT(SetLanguageSlot, 91, 91, 91, 91, 89)
+MYCLIENT_OPTION_LAYOUT(ChooseLanguageSlot, 15, 15, 15, 15, 15)      // I18n::chooseLanguage
 MYCLIENT_OPTION_LAYOUT(PerspectiveSlot, 120, 120, 120, 120, 118)
 MYCLIENT_OPTION_LAYOUT(SetHideGuiSlot, 94, 94, 94, 94, 92)
 MYCLIENT_OPTION_LAYOUT(RenderCloudsSlot, 142, 142, 142, 142, 140)
@@ -330,9 +338,19 @@ MYCLIENT_ACTOR_LAYOUT(ItemFullName, 0x120, 0x120, 0x120, 0x120, 0x128)
 MYCLIENT_ACTOR_LAYOUT(BlockTypeNameInfo, 0x90, 0x90, 0x90, 0x90, 0x90)
 MYCLIENT_ACTOR_LAYOUT(NameInfoFullName, 0x50, 0x50, 0x50, 0x50, 0x50)
 MYCLIENT_ACTOR_LAYOUT(BlockBlockType, 0x68, 0x68, 0x68, 0x68, 0x68)
+MYCLIENT_ACTOR_LAYOUT(AttributeInstanceSize, 0x80, 0x88, 0x88, 0x88, 0x88)
 MYCLIENT_ACTOR_LAYOUT(RendererChunkCoordinators, 0x28, 0x28, 0x28, 0x28, 0x28)
 MYCLIENT_ACTOR_LAYOUT(IdentityClientUuid, 0xB8, 0xB8, 0xB8, 0xB8, 0xB8)
 MYCLIENT_ACTOR_LAYOUT(CompoundTagTags, 0x8, 0x8, 0x8, 0x8, 0x8)
+#endif
+
+#ifdef MYCLIENT_SKY_LAYOUT
+// CubemapBackgroundResources (TitleSky.h): mPanoramaImages, mCubemapTexture's shared pointer (after a vtable up to 26.51),
+// mOverlayTexture; BedrockTextureData::mClientTexture's resource. Columns: 26.45.1, 26.51.1, 26.60.5, 26.62.1, 26.70.3.
+MYCLIENT_SKY_LAYOUT(SkyImages, 0x40, 0x40, 0x40, 0x40, 0x40)
+MYCLIENT_SKY_LAYOUT(SkyJoined, 0x3a8, 0x3a8, 0x3a0, 0x3a0, 0x3a0)
+MYCLIENT_SKY_LAYOUT(SkyOverlay, 0x3f0, 0x3f0, 0x3e8, 0x3e8, 0x3e8)
+MYCLIENT_SKY_LAYOUT(TextureResource, 8, 8, 0, 0, 0)
 #endif
 
 #ifdef MYCLIENT_NBT_LAYOUT
@@ -348,6 +366,7 @@ MYCLIENT_CALL_LAYOUT(GameLoadManager, 11, 11, 11, 11, 11)          // IMinecraft
 MYCLIENT_CALL_LAYOUT(GameClientCount, 47, 47, 47, 47, 47)          // IMinecraftGame::getClientInstanceCount
 MYCLIENT_CALL_LAYOUT(GamePackManager, 76, 76, 76, 76, 76)          // IMinecraftGame::getResourcePackManager
 MYCLIENT_CALL_LAYOUT(GameContentManager, 177, 177, 177, 177, 177)   // IMinecraftGame::getResourceContentManager
+MYCLIENT_CALL_LAYOUT(GameTitleSky, 143, 144, 144, 144, 144)       // IMinecraftGame::getCubemapBackgroundResources (26.45.1: native, 0x9e3368)
 MYCLIENT_CALL_LAYOUT(ContentInitialized, 39, 39, 40, 40, 40)       // IContentManager::isInitialized
 MYCLIENT_CALL_LAYOUT(ContentReloadSources, 20, 20, 21, 21, 21)     // IContentManager::reloadSources
 MYCLIENT_CALL_LAYOUT(RepoPacksByUuid, 5, 5, 5, 5, 5)              // IResourcePackRepository::getResourcePacksByUUID

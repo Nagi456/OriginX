@@ -49,6 +49,18 @@ int main()
         g.Frame(true); g.on = true; g.Frame(true); assert(!g.on);
         g.Frame(false); assert(g.on);
     }
+    {   // the title's picture only turns while the setting is on (author, 2026-12-26): held off in a world, the player's own outside it
+        assert(HeldOff(true, true) && !HeldOff(true, false) && !HeldOff(false, true) && !HeldOff(false, false));
+        Game g{true, true};
+        const auto frame = [&g](bool inWorld) { g.Frame(HeldOff(true, inWorld)); return g.on; };
+        assert(frame(false));                        // title
+        assert(!frame(true) && !frame(true));        // joined
+        assert(frame(false) && frame(false));        // left: it turns again
+        assert(!frame(true)); g.Save(); g.Restart(); // the game ended in a world, with the file written there
+        assert(frame(false) && !frame(true) && frame(false));
+        g.on = false; assert(!frame(false) && !g.note);   // switched off by the player on the title: stays off
+        assert(!frame(true) && !frame(false));
+    }
     {   // SettingHold: a setting held on (Auto Jump) and one held off, both given back
         MyClientScreens::SettingHold on(true), off(false);
         bool jump = false, hidden = true;

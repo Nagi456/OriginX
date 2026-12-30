@@ -11,6 +11,7 @@
 class IOptionRegistry;
 class Option;
 class IntOption;
+class I18n;
 
 namespace MyClientGame::GameOptions {
 #define MYCLIENT_OPTION_LAYOUT(name, ...) inline constexpr unsigned name[] = {__VA_ARGS__};
@@ -30,6 +31,13 @@ inline std::string Language(const IOptionRegistry& options)
 inline void SetLanguage(IOptionRegistry& options, const std::string& value)
 {
     ClientLayout::Call<void, const std::string&>(options, SetLanguageSlot, value);
+}
+
+// The language of the game's texts. The option alone changes only what asks for it (the letters of the item counts): the
+// game's own settings screen chooses the language here first, then writes the option (26.51.1: 0x4259130).
+inline void ChooseLanguage(I18n& texts, const std::string& code)
+{
+    ClientLayout::Call<void, const std::string&>(texts, ChooseLanguageSlot, code);
 }
 
 inline int Perspective(const IOptionRegistry& options)

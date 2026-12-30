@@ -56,8 +56,6 @@ inline constexpr Offset kOffsets[] = {
 #undef MYCLIENT_SIG_OFFSET
 inline constexpr size_t kBuildCount = sizeof(kBuilds) / sizeof(kBuilds[0]);
 inline constexpr size_t kSigCount = sizeof(kSigs) / sizeof(kSigs[0]);
-inline constexpr size_t kAtCount = sizeof(kAts) / sizeof(kAts[0]);
-inline constexpr size_t kOffsetCount = sizeof(kOffsets) / sizeof(kOffsets[0]);
 
 // Index of the build with that timestamp and image size, or -1 (a game version sigs.json does not support).
 inline int FindBuild(uint32_t timestamp, uint32_t imageSize)

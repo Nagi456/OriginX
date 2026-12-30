@@ -2,6 +2,7 @@
 // Release channels (docs/superpowers/specs/2026-11-09-release-channels-design.md): stable (everyone), early
 // (supporters, moderators) and test (moderators). The logic only: no Windows calls, so tests/launcher_channels.cpp
 // runs it anywhere. The Windows side (login, status call, icon download) is AccountWin.h.
+#include "../KeyBox.h"
 #include "../Lang.h"
 #include "Updates.h"
 #include "ManifestSignature.h"
@@ -230,23 +231,30 @@ inline std::vector<Channel> AllowedChannels(const AccountStatus& status)
 // What is kept on this PC (account.json): the login key, and the name and icon link last seen.
 // verifiedAt: when the server last said this account has the member role (Unix seconds, 0 = never).
 struct StoredAccount { std::string token, name, avatarUrl; long long verifiedAt = 0; };
-inline std::string SerializeAccount(const StoredAccount& account)
+// The key goes in encrypted by `seal` ("tokenBox"); when Windows cannot do that, as it is ("token").
+template <class Seal> inline std::string SerializeAccount(const StoredAccount& account, Seal&& seal)
 {
-    return Json{{"token", account.token}, {"name", account.name}, {"avatarUrl", account.avatarUrl},
-                {"verifiedAt", account.verifiedAt}}.dump(2) + "\n";
+    Json doc{{"name", account.name}, {"avatarUrl", account.avatarUrl}, {"verifiedAt", account.verifiedAt}};
+    const std::string box = account.token.empty() ? std::string{} : seal(account.token);
+    if (box.empty()) doc["token"] = account.token;
+    else doc["tokenBox"] = box;
+    return doc.dump(2) + "\n";
 }
-inline StoredAccount ParseAccount(const std::string& text)
+inline std::string SerializeAccount(const StoredAccount& account) { return SerializeAccount(account, KeyBox::Seal); }
+template <class Open> inline StoredAccount ParseAccount(const std::string& text, Open&& open)
 {
     StoredAccount account;
     const Json doc = Json::parse(text, nullptr, false);
     if (!doc.is_object()) return account;
     const auto field = [&](const char* key) { return doc.contains(key) && doc.at(key).is_string() ? doc.at(key).get<std::string>() : std::string{}; };
-    account.token = field("token");
+    const std::string box = field("tokenBox");
+    account.token = box.empty() ? field("token") : open(box);
     account.name = field("name");
     account.avatarUrl = field("avatarUrl");
     if (doc.contains("verifiedAt") && doc.at("verifiedAt").is_number_integer()) account.verifiedAt = doc.at("verifiedAt").get<long long>();
     return account;
 }
+inline StoredAccount ParseAccount(const std::string& text) { return ParseAccount(text, KeyBox::Open); }
 
 // Who may start the game (2026-11-12 policy): someone logged in with Discord who has the member role of the
 // OriginX server, the same role the site's download needs. When the server cannot be asked right now (no network,

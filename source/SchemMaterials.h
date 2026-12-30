@@ -135,5 +135,19 @@ inline int Placed(const Row& row, const std::vector<std::uint32_t>& placed)
         if (static_cast<std::size_t>(palette) < placed.size()) n += static_cast<int>(placed[static_cast<std::size_t>(palette)]) * each;
     return n;
 }
+// How many fit in one slot.
+inline int StackOf(std::string_view item)
+{
+    const auto ends = [&](std::string_view s) { return item.size() >= s.size() && item.substr(item.size() - s.size()) == s; };
+    if (ends("bed") || item == "cake" || ends("_bucket") || ends("shulker_box")) return 1;
+    return ends("_sign") || ends("banner") || item == "bucket" ? 16 : 64;
+}
+// "3 x 64 + 18"; empty when it is less than one stack, or the item does not stack.
+inline std::string Stacks(std::string_view item, int count)
+{
+    const int size = StackOf(item);
+    if (size == 1 || count < size) return {};
+    return std::to_string(count / size) + " x " + std::to_string(size) + (count % size ? " + " + std::to_string(count % size) : std::string());
+}
 inline int Left(int need, int placed, int have) { return std::max(0, need - placed - have); }
 }  // namespace MyClientSchematic::Materials

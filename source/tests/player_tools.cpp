@@ -110,6 +110,16 @@ static void Look()
     assert(rot[1] == 200.f && prev[1] == 190.f);
     look.Frame(false, rot, prev);
     assert(rot[0] == 10.f && rot[1] == 90.f);
+    // The game's newer way of drawing puts its creatures in a list and works them out together at the end, after the hook
+    // around one creature: the player who looks around is kept out of the list, everybody else goes in (author, 2026-12-27:
+    // the head still turned).
+    int me = 0, other = 0;
+    look.Frame(false, rot, prev);
+    assert(!look.DrawnAlone(&me, &me));                           // not looking around: the game's own way
+    look.Frame(true, rot, prev);
+    assert(look.DrawnAlone(&me, &me) && !look.DrawnAlone(&other, &me) && !look.DrawnAlone(nullptr, nullptr));
+    look.Forget();
+    assert(!look.DrawnAlone(&me, &me));
     // Turned by the game during the tick (a teleport): that is the new direction, and the look follows it.
     look.Frame(true, rot, prev);
     rot[1] = 100.f;

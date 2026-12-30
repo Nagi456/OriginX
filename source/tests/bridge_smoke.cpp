@@ -39,22 +39,12 @@ int main()
     MinecraftDataProvider::Tick(window);
     assert(MinecraftDataProvider::GetStatus() == MinecraftDataProvider::Status::Live);
     assert(MinecraftDataProvider::GetArrowCount(count) && count == 96);
-    assert(MinecraftDataProvider::GetTargetBlockData().x == -12);
-    assert(MinecraftDataProvider::GetBlockOutlineScreenData().valid);
-    RECT client{}, outer{};
-    POINT origin{};
-    assert(GetClientRect(window, &client) && GetWindowRect(window, &outer));
-    assert(ClientToScreen(window, &origin));
-    assert(MinecraftDataProvider::GetBlockOutlineScreenData().points[0].x ==
-           (client.right + 1) / 2);
 
     f.flags = MYCLIENT_HAS_ARROWS;
     f.arrowCount = 0;
     assert(MyClientBridgePublish(&f));
     MinecraftDataProvider::Tick(window);
     assert(MinecraftDataProvider::GetArrowCount(count) && count == 0);
-    assert(!MinecraftDataProvider::GetTargetBlockData().valid);
-    assert(!MinecraftDataProvider::GetBlockOutlineScreenData().valid);
     Sleep(2100);
     MinecraftDataProvider::Tick(window);
     assert(MinecraftDataProvider::GetStatus() == MinecraftDataProvider::Status::Stale);

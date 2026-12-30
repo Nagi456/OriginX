@@ -4,7 +4,7 @@
 
 int main() {
     using namespace MyClientFeatures;
-    static_assert(Version == 25 && sizeof(Stats) == 48 && sizeof(Shared) == 1936);
+    static_assert(Version == 26 && sizeof(Stats) == 48 && sizeof(Shared) == 2704);
     static_assert(((GameChatKnown | GameChatOpen) & (GameScreenKnown | GameMenuOpen | GamePaused |
                   GameWorldKnown | GameInWorld | GameTitleKnown | GameOnTitle)) == 0);
     Stats stats{};

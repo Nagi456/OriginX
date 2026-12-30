@@ -3,8 +3,8 @@
 Source code of OriginX, an unofficial client for Minecraft: Bedrock Edition
 (Windows). OriginX is not affiliated with Mojang Studios or Microsoft.
 
-- `source/` — the HUD (`MyClient.cpp`), the launcher (`source/launcher/`) and tests
-- `mods/MyClientData/` — the DLL loaded by LeviLamina
+- `source/` — the HUD (`MyClient.cpp`), the DLL loaded into the game (`source/client/`), the launcher
+  (`source/launcher/`) and tests
 - `THIRD_PARTY_NOTICES.md`, `licenses/` — third-party code and its licenses
 
 ## License

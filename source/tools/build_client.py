@@ -76,6 +76,7 @@ def check_client_vtable(dump, game):
         ("OPTION", "ViewDistanceSlot", "IOptionRegistry", "getViewDistanceChunks"),
         ("OPTION", "LanguageSlot", "IOptionRegistry", "getLanguage"),
         ("OPTION", "SetLanguageSlot", "IOptionRegistry", "setLanguage"),
+        ("OPTION", "ChooseLanguageSlot", "I18n", "chooseLanguage"),
         ("OPTION", "PerspectiveSlot", "IOptionRegistry", "getPlayerViewPerspective"),
         ("OPTION", "SetHideGuiSlot", "IOptionRegistry", "setHideGUI"),
         ("OPTION", "RenderCloudsSlot", "IOptionRegistry", "getRenderClouds"),
@@ -92,6 +93,7 @@ def check_client_vtable(dump, game):
         ("CALL", "GameClientCount", "IMinecraftGame", "getClientInstanceCount"),
         ("CALL", "GamePackManager", "IMinecraftGame", "getResourcePackManager"),
         ("CALL", "GameContentManager", "IMinecraftGame", "getResourceContentManager"),
+        ("CALL", "GameTitleSky", "IMinecraftGame", "getCubemapBackgroundResources"),
         ("CALL", "ContentInitialized", "IContentManager", "isInitialized"),
         ("CALL", "ContentReloadSources", "IContentManager", "reloadSources"),
         ("CALL", "RepoPacksByUuid", "IResourcePackRepository", "getResourcePacksByUUID"),
@@ -115,6 +117,8 @@ def check_client_vtable(dump, game):
         table_column = column
         if group == "DOLL" and column == 0 and row.startswith("Context"):
             table_column = 1  # 26.45 borrows 26.51 headers; its native context drops the readiness slot
+        if row == "GameTitleSky" and column == 0:
+            table_column = 1  # the same: one slot lower in 26.45's own table (Layouts.inc)
         values = re.search(rf"MYCLIENT_{group}_LAYOUT\({row},\s*(\d+|Absent),\s*(\d+|Absent),\s*(\d+|Absent),\s*(\d+|Absent),\s*(\d+|Absent)\)", table)
         signature = rf"^\s*(\d+) \| .*?::{method}\("
         if method in ("getScoreboard", "getLevelData"):
@@ -240,7 +244,7 @@ def build(args):
     # sigs: tools/sigs.json -> client/GameRvaTable.inc + client/GameSigs.inc (stops the build when sigs.json is wrong)
     if make_sigs([]) != 0:
         raise SystemExit("tools/sigs.json has problems (see above); fix it before building")
-    sources = ["client/SignatureDump.cpp", "client/MyClientData.cpp", "client/FeatureAdapter.cpp", "client/PartyAdapter.cpp", "client/PlayerTools.cpp", "client/Schematic.cpp", "client/HitboxWorld.cpp", "client/Compositor.cpp", "client/FrameGen.cpp", "client/MemoryOperators.cpp", "client/GameImageDump.cpp", "client/GameRva.cpp", "client/GameSigs.cpp", "client/HangWatch.cpp", "client/VideoExport.cpp", "client/OwnHook.cpp", "client/Log.cpp", "MyClientBridge.cpp",
+    sources = ["client/SignatureDump.cpp", "client/MyClientData.cpp", "client/FeatureAdapter.cpp", "client/PartyAdapter.cpp", "client/PlayerTools.cpp", "client/PlayPage.cpp", "client/PackFiles.cpp", "client/PackList.cpp", "client/PcPassCheck.cpp", "client/Schematic.cpp", "client/WorldLines.cpp", "client/HitboxWorld.cpp", "client/ChunkWorld.cpp", "client/GlassFaces.cpp", "client/BlockLook.cpp", "client/Compositor.cpp", "client/FrameGen.cpp", "client/FrameSampler.cpp", "client/MemoryOperators.cpp", "client/GameImageDump.cpp", "client/GameRva.cpp", "client/GameSigs.cpp", "client/HangWatch.cpp", "client/VideoExport.cpp", "client/OwnHook.cpp", "client/Log.cpp", "MyClientBridge.cpp",
                # MinHook (client/OwnHook.h), C
                "client/vendor/minhook/src/buffer.c", "client/vendor/minhook/src/hook.c",
                "client/vendor/minhook/src/trampoline.c", "client/vendor/minhook/src/hde/hde64.c"]

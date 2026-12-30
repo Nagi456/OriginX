@@ -10,6 +10,7 @@
 //
 // The material instance (the setter's first argument): +0x30 the uniform list, 16-byte entries
 // [description*, u16 offset of the value, ...], the description's name hash at +0x28; +0x3A the entry count (u16).
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
@@ -73,5 +74,62 @@ inline bool IsMarked(const float* value)
     uint32_t bits = 0;
     std::memcpy(&bits, value, sizeof(bits));
     return bits == kMarkBits;
+}
+
+// ---- The hooked setter, in its two forms ----
+// 26.45.1 .. 26.62.1: set(instance, the uniform's place in the list and a byte 1, {count, values}).
+struct ValueByPlace {
+    std::uint64_t count;
+    const float* values;
+};
+// 26.70.3 on: set(instance, where to write that place, the name's hash, {values, count}); it finds the uniform itself and
+// returns its second argument.
+struct ValueByName {
+    const float* values;
+    std::uint64_t count;
+};
+inline constexpr float kWhite[4]{1.f, 1.f, 1.f, 1.f};
+struct List {
+    const unsigned char* entries = nullptr;
+    std::size_t count = 0;
+};
+inline List ListOf(const unsigned char* instance)
+{
+    List out;
+    std::uint16_t count = 0;
+    std::memcpy(&out.entries, instance + kListAt, sizeof out.entries);
+    std::memcpy(&count, instance + kCountAt, sizeof count);
+    out.count = count;
+    return out;
+}
+
+template <class Set>
+void SetByPlace(Set&& set, unsigned char* instance, const std::uint16_t* index, const ValueByPlace* value)
+{
+    if (!instance || !index || !value || value->count != 1 || !IsMarked(value->values)) { set(instance, index, value); return; }
+    const List list = ListOf(instance);
+    if (HashAt(list.entries, list.count, *index) != kChangeColor) { set(instance, index, value); return; }
+    const float faded[4]{1.f, 1.f, 1.f, value->values[3]};
+    const ValueByPlace white{1, kWhite}, fadedValue{1, faded};
+    set(instance, index, &white);
+    const int mat = FindUniform(list.entries, list.count, kMatColor);
+    if (mat < 0) return;
+    const std::uint32_t matIndex = static_cast<std::uint16_t>(mat) | (1u << 16);   // the place and its byte, as the executor passes them
+    set(instance, reinterpret_cast<const std::uint16_t*>(&matIndex), &fadedValue);
+}
+
+template <class Set>
+void* SetByName(Set&& set, unsigned char* instance, void* placeOut, const std::uint64_t* name, const ValueByName* value)
+{
+    if (!instance || !name || *name != kChangeColor || !value || value->count != 1 || !IsMarked(value->values))
+        return set(instance, placeOut, name, value);
+    const float faded[4]{1.f, 1.f, 1.f, value->values[3]};
+    const ValueByName white{kWhite, 1}, fadedValue{faded, 1};
+    void* result = set(instance, placeOut, name, &white);
+    const List list = ListOf(instance);
+    if (FindUniform(list.entries, list.count, kMatColor) < 0) return result;
+    alignas(4) unsigned char ours[4]{};   // the caller's place stays ChangeColor's
+    set(instance, ours, &kMatColor, &fadedValue);
+    return result;
 }
 } // namespace MyClientGame::SchemGhost

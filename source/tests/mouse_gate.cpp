@@ -22,6 +22,13 @@ int main()
     // Wheel: kept while open, passes when closed.
     assert(!g.Pass(ButtonGate::kWheel, 120, true));
     assert(g.Pass(ButtonGate::kWheel, -120, false));
+    // Zoom held (author 2026-12-26: the wheel sets the zoom, so the hotbar must not scroll with it): only the wheel is kept.
+    assert(!g.Pass(ButtonGate::kWheel, 120, false, true) && !g.Pass(ButtonGate::kWheel, -120, false, true));
+    assert(g.Pass(0, 0, false, true) && g.Pass(ButtonGate::kMoveRelative, 0, false, true));
+    assert(g.Pass(1, 1, false, true) && g.Pass(1, 0, false, true));
+    // It counts as held while the zoomed view was drawn a moment ago; never drawn, or the world left: the wheel is free again.
+    assert(MyClientMouse::Zooming(5000, 5000) && MyClientMouse::Zooming(5100, 5000) && MyClientMouse::Zooming(5000, 5010));
+    assert(!MyClientMouse::Zooming(5200, 5000) && !MyClientMouse::Zooming(5000, 0) && !MyClientMouse::Zooming(50, 0));
     // Movement (absolute and relative) is kept while open, so the camera stays still.
     assert(!g.Pass(0, 0, true) && !g.Pass(ButtonGate::kMoveRelative, 0, true));
     assert(g.Pass(0, 0, false) && g.Pass(ButtonGate::kMoveRelative, 0, false));

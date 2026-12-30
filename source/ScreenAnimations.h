@@ -10,6 +10,10 @@ namespace MyClientScreens {
 
 struct Step { std::optional<bool> set; bool noteChanged = false; };
 
+// Held off only in a world: the game also stops turning the title screen's background while the setting is off
+// (GameRenderer adds to mCubemapRotationSeconds only with getScreenAnimations()).
+inline bool HeldOff(bool moduleOn, bool inWorld) { return moduleOn && inWorld; }
+
 class Keeper {
     std::optional<bool> note_;   // the player's value (only ever `true`: with it off there is nothing to do)
     bool first_ = true, holding_ = false, restored_ = false;

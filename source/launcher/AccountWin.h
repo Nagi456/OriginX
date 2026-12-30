@@ -12,6 +12,7 @@
 #include <winhttp.h>
 #include <wincodec.h>
 #include "Channels.h"
+#include "../PcPassWin.h"
 #include <atomic>
 #include <fstream>
 
@@ -55,7 +56,7 @@ inline void DeleteAccount(const fs::path& dir)
 struct HttpAnswer { DWORD status = 0; std::string body; };
 // One HTTPS GET (certificates checked by Windows, redirects never to HTTP). A failure to talk to the server throws;
 // any HTTP status comes back in the answer. The body is cut off with an error past maxBytes.
-inline HttpAnswer HttpsGet(const std::string& url, const std::string& bearer, size_t maxBytes, DWORD timeoutMs)
+inline HttpAnswer HttpsGet(const std::string& url, const std::string& bearer, size_t maxBytes, DWORD timeoutMs, const std::string& pass = {})
 {
     const std::wstring wide(url.begin(), url.end());
     URL_COMPONENTS parts{}; parts.dwStructSize = sizeof parts;
@@ -79,6 +80,8 @@ inline HttpAnswer HttpsGet(const std::string& url, const std::string& bearer, si
             throw std::runtime_error(Lang::T("ログインの鍵が不正です。もう一度 Discord でログインしてください。", "The login key is invalid. Log in with Discord again."));
         headers += L"Authorization: Bearer " + std::wstring(bearer.begin(), bearer.end()) + L"\r\n";
     }
+    if (!pass.empty() && pass.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._") == std::string::npos)
+        headers += L"X-OriginX-Pass: " + std::wstring(pass.begin(), pass.end()) + L"\r\n";
     if (!request.value || !WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof redirect) ||
         !WinHttpSendRequest(request.value, headers.c_str(), static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.value, nullptr))
@@ -99,12 +102,12 @@ inline HttpAnswer HttpsGet(const std::string& url, const std::string& bearer, si
     return answer;
 }
 
-// GET /launcher/status with the saved login key. The messages are what the user is shown when Launch falls back
+// GET /launcher/status with the saved login key and this PC's pass (early and test lists need it). The messages are what the user is shown when Launch falls back
 // to the stable channel (Channels.h PlanLaunch).
 inline AccountStatus FetchStatus(const std::string& token)
 {
     if (token.empty()) throw std::runtime_error(Lang::T("ログインしていません。Discord でログインしてください。", "Not logged in. Log in with Discord."));
-    const auto answer = HttpsGet(std::string(OriginXHost) + "/launcher/status", token, 512 * 1024, 15000);
+    const auto answer = HttpsGet(std::string(OriginXHost) + "/launcher/status", token, 512 * 1024, 15000, PcPass::LoadSaved().pass);
     if (answer.status == 401) throw std::runtime_error(Lang::T("ログインの期限が切れました。もう一度 Discord でログインしてください。", "Your login has expired. Log in with Discord again."));
     if (answer.status == 503) throw std::runtime_error(Lang::T("Discordに接続できませんでした。しばらくしてからもう一度お試しください。", "Could not connect to Discord. Please try again later."));
     if (answer.status != 200) throw std::runtime_error(Lang::T("サーバーの応答が正しくありません。HTTP ", "The server's response is invalid. HTTP ") + std::to_string(answer.status));

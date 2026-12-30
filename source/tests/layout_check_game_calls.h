@@ -1,9 +1,11 @@
 #pragma once
 // Unit 4d-1 of leaving LeviLamina: client/game/GameCalls.h against the pinned SDK of this version.
 #include "../client/game/GameCalls.h"
+#include "../client/game/TitleSky.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/gui/screens/CubemapBackgroundResources.h"
 #include "mc/client/gui/screens/interfaces/ISceneStack.h"
 #include "mc/client/gui/screens/models/IContentManager.h"
 #include "mc/deps/core/file/Path.h"
@@ -11,6 +13,8 @@
 #include "mc/deps/core/threading/AsyncStatus.h"
 #include "mc/deps/core/threading/IAsyncInfo.h"
 #include "mc/deps/core/threading/IAsyncResult.h"
+#include "mc/deps/minecraft_renderer/renderer/BedrockTextureData.h"
+#include "mc/deps/minecraft_renderer/renderer/TexturePtr.h"
 #include "mc/platform/UUID.h"
 #include "mc/resources/CompositePackSource.h"
 #include "mc/resources/DirectoryPackSource.h"
@@ -50,6 +54,8 @@ static_assert(Same<decltype(std::declval<const IMinecraftGame&>().getResourcePac
 static_assert(Same<decltype(std::declval<IMinecraftGame&>().getResourceContentManager()), IContentManager&>);
 static_assert(Same<decltype(std::declval<IMinecraftGame&>().getResourceLoadManager()), Bedrock::NotNullNonOwnerPtr<ResourceLoadManager>>);
 static_assert(SameShape<MyClientGame::Borrowed<ResourceLoadManager>, Bedrock::NotNullNonOwnerPtr<ResourceLoadManager>>);
+static_assert(Same<decltype(std::declval<IMinecraftGame&>().getCubemapBackgroundResources()), Bedrock::NotNullNonOwnerPtr<CubemapBackgroundResources>>);
+static_assert(SameShape<MyClientGame::Borrowed<CubemapBackgroundResources>, Bedrock::NotNullNonOwnerPtr<CubemapBackgroundResources>>);
 static_assert(Same<decltype(std::declval<const IMinecraftGame&>().getClientInstanceCount()), uint64>);
 static_assert(Same<decltype(std::declval<const IMinecraftGame&>().isInServer()), bool>);
 static_assert(Same<decltype(std::declval<ILevel&>().getLevelData()), LevelData&>);
@@ -101,6 +107,17 @@ static_assert(offsetof(DirectoryPackSource, mDiscovered) == Calls::DirectoryDisc
               sizeof(DirectoryPackSource::mDiscovered) == sizeof(bool));
 static_assert(sizeof(InvalidPack) == Calls::InvalidPackSize[build]);
 static_assert(offsetof(LevelData, mExperiments) == Calls::LevelDataExperiments[build]);
+// The title screen's background (TitleSky.h); mce::ClientTexture ends with its shared pointer
+constexpr auto sky = MyClientGame::TitleSky::ShapeOf(build);
+static_assert(offsetof(CubemapBackgroundResources, mPanoramaImages) == sky.images &&
+              sizeof(CubemapBackgroundResources::mPanoramaImages) == sizeof(std::array<MyClientGame::TitleSky::Held, 6>));
+static_assert(offsetof(CubemapBackgroundResources, mCubemapTexture) + sizeof(CubemapBackgroundResources::mCubemapTexture) ==
+              sky.joined + sizeof(std::shared_ptr<void>));
+static_assert(offsetof(CubemapBackgroundResources, mOverlayTexture) == sky.overlay);
+static_assert(SameShape<MyClientGame::TitleSky::Held, mce::TexturePtr> && offsetof(mce::TexturePtr, mClientTexture) == 0 &&
+              offsetof(mce::TexturePtr, mResourceLocationPtr) == offsetof(MyClientGame::TitleSky::Held, name));
+static_assert(offsetof(BedrockTextureData, mClientTexture) == 0 &&
+              sizeof(BedrockTextureData::mClientTexture) == sky.resource + sizeof(std::shared_ptr<void>));
 // The interfaces are at offset 0 of the objects (each base's first member sits at the same place in the derived class):
 static_assert(offsetof(ResourcePackRepository, mControlBlock) == offsetof(IResourcePackRepository, mControlBlock));
 static_assert(offsetof(DirectoryPackSource, mControlBlock) == offsetof(PackSource, mControlBlock));
@@ -113,6 +130,7 @@ void ProbeGameCalls(IMinecraftGame& game, IContentManager& content, IResourcePac
     (void)game.getClientInstanceCount();
     (void)game.getResourcePackManager();
     (void)game.getResourceContentManager();
+    (void)game.getCubemapBackgroundResources();
     (void)content.isInitialized();
     (void)content.reloadSources(false);
     (void)repository.getResourcePacksByUUID(mce::UUID{});

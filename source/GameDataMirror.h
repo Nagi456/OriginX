@@ -27,7 +27,7 @@ namespace MyClientGameData {
 
 // A complete published stamp, including intentionally usable early/partial copies.
 inline bool ValidStamp(std::string_view stamp) {
-    if (stamp.size() > 4096 || stamp.substr(0, 3) != "v4|") return false;
+    if (stamp.size() > 4096 || stamp.substr(0, 3) != "v6|") return false;
     stamp.remove_prefix(3);
     const auto pathEnd = stamp.find('|');
     if (pathEnd == 0 || pathEnd == stamp.npos) return false;
@@ -110,12 +110,21 @@ inline std::string BrArchiveDir(const std::string& relInPack)
     return dir;
 }
 
-// Potion Effects: the game's effect pictures and their frame, and its letters.
+// Potion Effects: the game's effect pictures and their frame, and its letters. Block Details: the hearts.
 inline bool EffectArt(const std::string& rel)
 {
     constexpr std::string_view ui = "textures/ui/";
     if (rel == "font/default8.png" || rel == "textures/ui/hud_mob_effect_background.png") return true;
+    if (rel == "textures/ui/heart.png" || rel == "textures/ui/heart_half.png" || rel == "textures/ui/heart_background.png") return true;
     return StartsWith(rel, "textures/ui/") && EndsWith(rel, "_effect.png") && rel.find('/', ui.size()) == std::string::npos;
+}
+
+// Home Screen's background: the title screen's six panorama pictures, for the packs that leave some (or all) to the game.
+inline bool PanoramaArt(const std::string& rel)
+{
+    constexpr std::string_view head = "textures/ui/panorama_";
+    return rel.size() == head.size() + 5 && StartsWith(rel, "textures/ui/panorama_") && EndsWith(rel, ".png") &&
+           rel[head.size()] >= '0' && rel[head.size()] <= '5';
 }
 
 // Whether a file of a pack (path inside the pack, '/' separated, lower case) is copied.
@@ -128,14 +137,14 @@ inline bool Wanted(const std::string& rel)
     const bool picture = EndsWith(rel, ".png") || EndsWith(rel, ".tga");
     if (!picture) return false;
     if (StartsWith(rel, "textures/entity/") || StartsWith(rel, "textures/items/") || StartsWith(rel, "textures/blocks/")) return true;
-    return StartsWith(rel, "textures/ui/empty_armor_slot_") || EffectArt(rel);
+    return StartsWith(rel, "textures/ui/empty_armor_slot_") || EffectArt(rel) || PanoramaArt(rel);
 }
 
 inline bool Priority(const std::string& rel)
 {
     return StartsWith(rel, "textures/items/") || StartsWith(rel, "textures/ui/empty_armor_slot") ||
            StartsWith(rel, "textures/blocks/") || rel == "textures/item_texture.json" ||
-           rel == "textures/terrain_texture.json" || rel == "blocks.json" || EffectArt(rel);
+           rel == "textures/terrain_texture.json" || rel == "blocks.json" || EffectArt(rel) || PanoramaArt(rel);
 }
 
 inline std::string MirrorKey(std::wstring gameDir)
@@ -220,17 +229,6 @@ inline bool WriteStamp(const fs::path& root, const std::string& stamp) {
                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
     if (!ok) DeleteFileW(temp.c_str());
     return ok;
-}
-
-// True when this process can open a file under the game's packs (false on a protected GDK install).
-inline bool PacksReadable(const std::wstring& gameDir)
-{
-    const fs::path probe = fs::path(gameDir) / L"data" / L"resource_packs" / L"vanilla" / L"manifest.json";
-    HANDLE h = CreateFileW(probe.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(h);
-    return true;
 }
 
 // True when the vanilla pack's item pictures sit as loose files there. 26.x keeps them inside __brarchive files,

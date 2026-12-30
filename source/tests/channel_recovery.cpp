@@ -51,9 +51,9 @@ int main() {
     assert(!video.hudAt && !video.exportId && video.requestFrame == MyClientReplayVideo::NoFrame);
 
     using MyClientGameData::ValidStamp;
-    assert(ValidStamp("v4|C:\\Game|123|456"));
-    assert(ValidStamp("v4|C:\\Game|123|456|early"));
-    assert(ValidStamp("v4|C:\\Game|123|456|partial"));
-    for (const auto* bad : {"", "v4|C:\\Game|123|", "v4|C:\\Game|123|456|ear", "v4|C:\\Game|x|456", "v4||123|456"})
+    assert(ValidStamp("v6|C:\\Game|123|456"));
+    assert(ValidStamp("v6|C:\\Game|123|456|early"));
+    assert(ValidStamp("v6|C:\\Game|123|456|partial"));
+    for (const auto* bad : {"", "v5|C:\\Game|123|456", "v6|C:\\Game|123|", "v6|C:\\Game|123|456|ear", "v6|C:\\Game|x|456", "v6||123|456"})
         assert(!ValidStamp(bad));
 }

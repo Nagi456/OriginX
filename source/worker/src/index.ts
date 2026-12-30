@@ -3,6 +3,7 @@
 
 import { handleCapeLookup, handleCapeRegister } from "./capes";
 import type { Ctx, Env } from "./env";
+import { registerCommands } from "./discord";
 import { handleFile } from "./files";
 import { handleInteraction } from "./interactions";
 import { expireSupporters, handleKofi } from "./kofi";
@@ -10,6 +11,7 @@ import { handleDownload, handlePublish, handlePublishRead } from "./publish";
 import { handlePromote } from "./promote";
 import { handleCallback, handleLauncherLogin, handleLogin } from "./oauth";
 import { handleStatus } from "./status";
+import { handlePass, handlePassKey } from "./pass";
 
 // The secrets live in the dashboard. Until all three are there (and the
 // signing key is long enough to be a key), the API stays closed instead of
@@ -20,7 +22,16 @@ function secretsReady(env: Env): boolean {
 
 const API_PATHS = /^\/(discord\/|login$|launcher\/|callback$|file\/|capes\/)/;
 
-async function route(request: Request, env: Env, ctx: Ctx): Promise<Response> {
+// What the static pages get from source/site/_headers, for the answers made here.
+function guarded(response: Response): Response {
+  response.headers.set("x-content-type-options", "nosniff");
+  response.headers.set("referrer-policy", "strict-origin-when-cross-origin");
+  response.headers.set("x-frame-options", "DENY");
+  return response;
+}
+
+// Null: not one of ours, the static site answers.
+async function route(request: Request, env: Env, ctx: Ctx): Promise<Response | null> {
   const { pathname } = new URL(request.url);
   const get = request.method === "GET" || request.method === "HEAD";
   // Release files work without the Discord secrets (publishing has its own key).
@@ -46,22 +57,25 @@ async function route(request: Request, env: Env, ctx: Ctx): Promise<Response> {
   if (get && pathname === "/launcher/login") return handleLauncherLogin(request, env, now);
   if (get && pathname === "/callback") return handleCallback(request, env, now);
   if (get && pathname === "/launcher/status") return handleStatus(request, env, now);
+  if (request.method === "POST" && pathname === "/launcher/pass") return handlePass(request, env, now);
+  if (get && pathname === "/launcher/pass-key") return handlePassKey(env);
   if (request.method === "POST" && pathname === "/capes/register") return handleCapeRegister(request, env, now);
   if (request.method === "POST" && pathname === "/capes/lookup") return handleCapeLookup(request, env, now);
   if (get && pathname.startsWith("/file/")) return handleFile(request, env, now);
-  return env.ASSETS.fetch(request);
+  return null;
 }
 
 export default {
   async fetch(request: Request, env: Env, ctx: Ctx): Promise<Response> {
     try {
-      return await route(request, env, ctx);
+      const answer = await route(request, env, ctx);
+      return answer ? guarded(answer) : await env.ASSETS.fetch(request);
     } catch (e) {
       console.error("unhandled error", new URL(request.url).pathname, e);
-      return new Response("Something went wrong. / エラーが起きました。", {
+      return guarded(new Response("Something went wrong. / エラーが起きました。", {
         status: 500,
         headers: { "content-type": "text/plain; charset=utf-8" },
-      });
+      }));
     }
   },
 
@@ -69,5 +83,7 @@ export default {
   async scheduled(_event: unknown, env: Env, ctx: Ctx): Promise<void> {
     if (!env.BOT_TOKEN) return;
     ctx.waitUntil(expireSupporters(env, Date.now()).then(() => undefined));
+    // The slash commands, so a new one appears without saving the bot's address in Discord again.
+    ctx.waitUntil(registerCommands(env).catch((e) => console.error("registering commands failed", e instanceof Error ? e.message : "")));
   },
 };

@@ -85,7 +85,7 @@ inline Catalog ParseCatalog(const Json& doc, const UrlCheck& urlOk = [](const st
         Release release;
         release.target = ParseTarget(item);
         if (!ids.insert(release.target.id).second) throw std::runtime_error(Lang::T("ゲーム版が重複しています。", "Duplicate game version."));
-        release.reason = item.value("reason", Lang::T("対応DLLは未公開です。", "No DLL is published for it yet."));
+        release.reason = item.value("reason", Lang::T("この版のOriginXはまだ公開されていません。", "OriginX is not published for this version yet."));
         if (release.reason.size() > 1024) throw std::runtime_error(Lang::T("更新説明が長すぎます。", "The update description is too long."));
         release.available = item.at("available").get<bool>();
         if (release.available)
@@ -138,7 +138,7 @@ inline void CheckAdvance(const Catalog& old, const Catalog& next)
             if (previous.target.id == current.target.id && previous.available && current.available &&
                 (current.revision < previous.revision || (current.revision == previous.revision &&
                  (current.files != previous.files || current.target.loader != previous.target.loader))))
-                throw std::runtime_error(Lang::T("DLLの更新番号が逆行または再利用されています。", "The DLL update number went backwards or was reused."));
+                throw std::runtime_error(Lang::T("OriginXの更新番号が逆行または再利用されています。", "OriginX's update number went backwards or was reused."));
 }
 inline void VerifyPackage(const fs::path& root, const Release& release, const HashFile& hash)
 {
@@ -158,13 +158,13 @@ inline void VerifyPackage(const fs::path& root, const Release& release, const Ha
         // No loader, so no lock to compare: the DLL itself must not need LeviLamina (it checks the game build when it starts).
         const auto imports = ImportedDlls(root / "mods/MyClientData/MyClientData.dll");
         if (imports.count("levilamina.dll") || imports.count("preloader.dll"))
-            throw std::runtime_error(Lang::T("単独版のはずのDLLがLeviLaminaを必要としています。", "A DLL meant to be standalone requires LeviLamina."));
+            throw std::runtime_error(Lang::T("OriginXのファイルが正しくありません（別の部品が必要な版です）。", "OriginX's file is not right (it needs another part)."));
     }
     else
     {
         const auto lock = ReadJson(root / "runtime.lock.json");
         if (lock.at("schemaVersion") != 1 || lock.at("gameVersion") != release.target.runtimeGame || lock.at("loaderVersion") != release.target.loader)
-            throw std::runtime_error(Lang::T("DLLとローダーの対応版が一致しません。", "The DLL and loader versions do not match."));
+            throw std::runtime_error(Lang::T("OriginXと部品の対応版が一致しません。", "OriginX and its part are for different versions."));
     }
     // Extra code must never hitchhike into the mod installation from a cache.
     for (const auto& entry : fs::recursive_directory_iterator(root))

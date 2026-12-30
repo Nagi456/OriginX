@@ -27,20 +27,20 @@ int main()
     // --- places, colours and settings (test350, author 2026-12-25: 「3 いれて」; never the keys) ---
     const std::string config =
         "VERSION 4\nSHORTCUTS 0 0 0 0 0 0 0 67\nNICK 1 My Name\nTIMER 1 10 20 1.5 0 5 30 1 1 84 82\n"
-        "SCHEMATIC 1 60 1 1 0 76\nHUD 1 2 1 3 4 1 5 6 1 7 8 1 9 10 1.25\nCOMMANDKEY 0 71 2f6875 \nAUTOMOVE 1 0 1 1 0\n"
+        "SCHEMATIC 1 60 0 1 0 76 1 1 121\nHUD 1 2 1 3 4 1 5 6 1 7 8 1 9 10 1.25\nCOMMANDKEY 0 71 2f6875 \nAUTOMOVE 1 0 1 1 0\n"
         "HUD_COLORS 1 0 2 3 4 0 0 0\nHUD_COLORS 12 1 0 0 0 0 0 0\nPARTY_BEGIN\nFriend\nPARTY_END\n";
     p.details = DetailsOf(config);
     // On/off is the states' business, a key is nobody's: neither is in the file. Nor is anything personal.
-    assert((p.details == std::vector<std::string>{"TIMER . 10 20 1.5 0 5 30 1 1 . .", "SCHEMATIC . 60 . . 0 .", "HUD 1 2 1 3 4 1 5 6 1 7 8 1 9 10 1.25",
+    assert((p.details == std::vector<std::string>{"TIMER . 10 20 1.5 0 5 30 1 1 . .", "SCHEMATIC . 60 . . 0 . . 1 .", "HUD 1 2 1 3 4 1 5 6 1 7 8 1 9 10 1.25",
                                                   "AUTOMOVE . . . 1 0", "HUD_COLORS 1 0 2 3 4 0 0 0", "HUD_COLORS 12 1 0 0 0 0 0 0"}));
     const std::string line = Serialize(p);
-    for (const char* never : {"67", "84", "82", "76", "71", "My", "Friend", "2f6875"}) assert((" " + line + " ").find(std::string(" ") + never + " ") == std::string::npos);
+    for (const char* never : {"67", "84", "82", "76", "121", "71", "My", "Friend", "2f6875"}) assert((" " + line + " ").find(std::string(" ") + never + " ") == std::string::npos);
     assert(Parse(line + "\r\n", q) && q.states == p.states && q.details == p.details);
     // Applied over settings changed since: the keys and what is on stay as they are now.
     const std::string changed =
-        "SHORTCUTS 9 9 9 9 9 9 9 9\nTIMER 0 500 600 1 1 1 1 0 0 70 71\nSCHEMATIC 0 100 0 0 1 75\nHUD 0 0 1 0 0 1 0 0 1 0 0 1 0 0 1\nAUTOMOVE 0 1 0 0 1\n"
+        "SHORTCUTS 9 9 9 9 9 9 9 9\nTIMER 0 500 600 1 1 1 1 0 0 70 71\nSCHEMATIC 0 100 0 0 1 75 0 0 119\nHUD 0 0 1 0 0 1 0 0 1 0 0 1 0 0 1\nAUTOMOVE 0 1 0 0 1\n"
         "HUD_COLORS 1 1 1 1 1 1 1 1\nHUD_COLORS 2 9 9 9 9 9 9 9\nHUD_COLORS 12 0 5 5 5 5 5 5\n";
-    assert(Overlay(q, changed) == "TIMER 0 10 20 1.5 0 5 30 1 1 70 71\nSCHEMATIC 0 60 0 0 0 75\nHUD 1 2 1 3 4 1 5 6 1 7 8 1 9 10 1.25\nAUTOMOVE 0 1 0 1 0\n"
+    assert(Overlay(q, changed) == "TIMER 0 10 20 1.5 0 5 30 1 1 70 71\nSCHEMATIC 0 60 0 0 0 75 0 1 119\nHUD 1 2 1 3 4 1 5 6 1 7 8 1 9 10 1.25\nAUTOMOVE 0 1 0 1 0\n"
                                   "HUD_COLORS 1 0 2 3 4 0 0 0\nHUD_COLORS 12 1 0 0 0 0 0 0\n");
     assert(SameDetails(q, config) && !SameDetails(q, changed));
     // Only a key changed, or a module switched: still the same settings.

@@ -13,10 +13,10 @@
 
 namespace MyClientProfile {
 enum Site : int { Frame, Fov, Light, Outline, TessColor, ActorRender, NameTag, Nick, Hit, Replay, Tick, Screen, Chat,
-                  GameFrame, UiUpdate, UiRender, HudTick, ItemUpdate, ItemRender, LevelTick, Count };
+                  GameFrame, UiRender, LevelTick, Count };
 inline constexpr const char* kNames[Count] = {"frame", "fov", "light", "outline", "tessColor", "actorRender",
                                               "nameTag", "nick", "hit", "replay", "tick", "screen", "chat",
-                                              "gameFrame", "uiUpdate", "uiRender", "hudTick", "itemUpdate", "itemRender", "levelTick"};
+                                              "gameFrame", "uiRender", "levelTick"};
 // windowTicks: test327 (temporary): the same time, taken every 10 s by the bottleneck line (Compositor.cpp).
 struct Counter { std::atomic<uint64_t> calls{0}, ticks{0}, peak{0}, frameTicks{0}, frameCalls{0}, windowTicks{0}; };
 inline Counter counters[Count];

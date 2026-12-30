@@ -78,14 +78,14 @@ inline void TintLeather(Image& image)
 
 // Truecolor TGA (types 2 and 10 = RLE), 24 or 32 bpp, either row order. Some leather armor textures are TGA.
 // straight = false keeps the colour under see-through pixels (overlay masks, SlotIcons.h Overlay).
-inline bool DecodeTga(const std::string& data, Image& out, bool premultiply = true)
+inline bool DecodeTga(const std::string& data, Image& out, bool premultiply = true, int maxSide = 1024)
 {
     if (data.size() < 18) return false;
     const auto u8 = [&](size_t i) { return static_cast<uint8_t>(data[i]); };
     const int idLength = u8(0), colorMapType = u8(1), type = u8(2);
     const int w = u8(12) | (u8(13) << 8), h = u8(14) | (u8(15) << 8), bpp = u8(16), descriptor = u8(17);
     if (colorMapType != 0 || (type != 2 && type != 10) || (bpp != 24 && bpp != 32)) return false;
-    if (w <= 0 || h <= 0 || w > 1024 || h > 1024) return false;
+    if (w <= 0 || h <= 0 || w > maxSide || h > maxSide) return false;
     const size_t bytes = static_cast<size_t>(bpp / 8);
     size_t at = 18 + static_cast<size_t>(idLength);
     std::vector<uint32_t> pixels;
@@ -248,30 +248,6 @@ inline bool DecodeWicSquare(const std::wstring& path, int size, Image& out)
 
 // One loaded icon plus the bitmap used to draw it (created on first use).
 struct Icon { Image image; HBITMAP bitmap = nullptr; bool tried = false; fs::path from; };   // from: the pack folder it was read from
-
-// Square size x size copy of a premultiplied image, each pixel the average of the source area it covers.
-inline Image Shrink(const Image& in, int size)
-{
-    Image out;
-    out.w = out.h = size;
-    out.bgra.assign(static_cast<size_t>(size) * size, 0);
-    for (int y = 0; y < size; ++y)
-        for (int x = 0; x < size; ++x) {
-            const int x0 = x * in.w / size, x1 = std::max(x0 + 1, (x + 1) * in.w / size);
-            const int y0 = y * in.h / size, y1 = std::max(y0 + 1, (y + 1) * in.h / size);
-            uint64_t sum[4] = {0, 0, 0, 0};
-            for (int sy = y0; sy < y1; ++sy)
-                for (int sx = x0; sx < x1; ++sx) {
-                    const uint32_t p = in.bgra[static_cast<size_t>(sy) * in.w + sx];
-                    for (int c = 0; c < 4; ++c) sum[c] += (p >> (c * 8)) & 0xFF;
-                }
-            const uint64_t n = static_cast<uint64_t>(x1 - x0) * (y1 - y0);
-            uint32_t p = 0;
-            for (int c = 0; c < 4; ++c) p |= static_cast<uint32_t>(sum[c] / n) << (c * 8);
-            out.bgra[static_cast<size_t>(y) * size + x] = p;
-        }
-    return out;
-}
 
 // Creates the icon's drawing bitmap on first use. False when there is no picture.
 inline bool MakeBitmap(Icon& icon)

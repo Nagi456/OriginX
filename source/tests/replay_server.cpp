@@ -74,15 +74,15 @@ struct Client {
 
 int main()
 {
-    // Free camera: the packets are byte for byte what a 1.26.51 protocol encoder makes (bedrock-protocol 1.26.51,
-    // add_player with the same values), and the recorded player's PlayerList entry is found and renamed.
+    // Free camera: the packets are byte for byte what the game's own reading code takes (tried on the official 26.51.1
+    // server's; bedrock-protocol also makes device 7, "Win10", which the game refuses: BadPacket), and the recorded player's PlayerList entry is found and renamed.
     {
         FreeCam::Player p; p.uuid = std::string(15, '\0') + "\x01"; p.name = "Recorder";
         FreeCam::Start st; st.uniqueId = 1; st.runtimeId = 1; st.x = 1; st.y = 2; st.z = 3;
         std::string add = FreeCam::AddRecordedPlayer(p, st);
         add[1 + 15] = 0x01;   // compare with the UUID as given (AddRecordedPlayer changes its last byte)
         const char* hex = "0c00000000000000000000000000000001085265636f7264657201000000803f00000040000040400000000000000000"
-                          "000000000000000000000000000000000000000000000000000000000100000000000000010000000007000000";
+                          "0000000000000000000000000000000000000000000000000000000001000000000000000100000000ffffffff";
         std::string want;
         for (const char* c = hex; c[0] && c[1]; c += 2) want.push_back(static_cast<char>(std::stoi(std::string(c, 2), nullptr, 16)));
         assert(add == want);
@@ -126,6 +126,26 @@ int main()
         const std::string again = FreeCam::ReplayedPlayerList(found);
         FreeCam::Player renamed;
         assert(FreeCam::FindPlayer(again, -3, renamed) && renamed.uuid != found.uuid && renamed.uuid.substr(0, 15) == found.uuid.substr(0, 15));
+        // 2026-12-30 author report: the recorded player wore a default skin. Its own world had marked the skin as not trusted, and
+        // the game's "Only Allow Trusted Skins" replaces such a skin on everybody but yourself.
+        {
+            Out doubted; doubted.Raw(skin.b.substr(0, skin.b.size() - 6)); doubted.VarU64(5); doubted.Raw("false"); doubted.VarU64(3); doubted.Raw("sum");
+            Out e; e.VarU64(1); e.U8(0); e.Raw(std::string(16, 'b')); e.VarU64(FreeCam::ZigZag(-3)); e.VarU64(2); e.Raw("Me"); e.VarU64(0); e.VarU64(0); e.U32le(7);
+            const std::string head = e.b;
+            e.Raw(doubted.b); e.U8(0); e.U8(0); e.U8(0); e.U32le(5);
+            Out own; own.Raw(Header(FreeCam::PlayerList)); own.VarU64(1); own.Raw(e.b);
+            FreeCam::Player me; assert(FreeCam::FindPlayer(own.b, -3, me));
+            const std::string shown = FreeCam::ReplayedPlayerList(me);
+            assert(shown.find("false") == std::string::npos && shown.find("true") != std::string::npos && shown.find("sum") != std::string::npos);
+            FreeCam::Player back; assert(FreeCam::FindPlayer(shown, -3, back) && back.record.size() == me.record.size() - 1);
+            // a skin changed while recording is put on the recorded player too
+            Out change; change.Raw(Header(FreeCam::PlayerSkin)); change.Raw(std::string(16, 'b')); change.Raw(doubted.b); change.VarU64(3); change.Raw("new"); change.VarU64(0);
+            const std::string worn = FreeCam::ReplayedPlayerSkin(change.b, me);
+            assert(worn.size() == change.b.size() - 1 && worn.find(FreeCam::ReplayedUuid(me.uuid)) == Header(FreeCam::PlayerSkin).size() && worn.find("false") == std::string::npos);
+            assert(worn.substr(worn.size() - 5) == std::string("\3new\0", 5));
+            FreeCam::Player other = me; other.uuid = std::string(16, 'q');
+            assert(FreeCam::ReplayedPlayerSkin(change.b, other).empty() && FreeCam::ReplayedPlayerSkin(change.b.substr(0, 60), me).empty());
+        }
         // StartGame for the viewer: own ids, spectator, the rest untouched
         Out sg; sg.Raw(Header(Id::StartGame)); sg.VarU64(FreeCam::ZigZag(-3)); sg.VarU64(7); sg.VarU64(FreeCam::ZigZag(1)); sg.F32le(1); sg.F32le(2); sg.F32le(3); sg.F32le(0); sg.F32le(90); sg.Raw("REST");
         FreeCam::Start before; assert(FreeCam::ReadStart(sg.b, before) && before.uniqueId == -3 && before.runtimeId == 7 && before.gameMode == 1);
@@ -445,6 +465,8 @@ int main()
         // Disconnect with its reason; then the RakNet goodbye.
         Out blobs; blobs.VarU64(2); blobs.Raw(std::string(16, 'm')); blobs.VarU64(1); blobs.Raw(std::string(8, 'h'));
         d.Send(Batch({Packet(135, blobs.b), Packet(175, "request")}, true));
+        Out refuse; refuse.VarU64(0); refuse.VarU64(4); refuse.VarU64(24); refuse.VarU64(8); refuse.Raw("bad\nname");   // zigzag: severity 2, packet 12
+        d.Send(Batch({Packet(156, refuse.b)}, true));
         Out bye; bye.VarU64(0); bye.U8(0); bye.VarU64(23); bye.Raw("disconnectionScreen.bad"); bye.VarU64(0);
         d.Send(Batch({Packet(Id::Disconnect, bye.b)}, true));
         d.Pump(250);
@@ -452,11 +474,107 @@ int main()
         assert(t.GetState() == State::Closed);
         const std::string text = t.Diagnostics();
         assert(text.find("blob misses 2, hits 1") != std::string::npos);
+        assert(text.find("the game could not read packet 12 (type 0, severity 2: bad name)") != std::string::npos);
         assert(text.find("135x1") != std::string::npos && text.find("175x1") != std::string::npos);
         assert(text.find("disconnectionScreen.bad") != std::string::npos);
         assert(text.find("the game closed the connection 0.3 s after the world data started") != std::string::npos);
         assert(text.find("reached Finished") != std::string::npos);   // the short recording was played to its end
         assert(text.find("last sent to the game: ") != std::string::npos && text.find(" 11 ") != std::string::npos);   // StartGame went out
+    }
+
+    // 2026-12-30 author report: the replay opened, but without any ground. The game asks for a chunk's blocks (SubChunkRequest).
+    {
+        const auto zig = [](Out& o, int v) { o.VarU64((static_cast<uint32_t>(v) << 1) ^ static_cast<uint32_t>(v >> 31)); };
+        const auto chunk = [&](int x, int z) { Out o; o.VarU64(58); zig(o, x); zig(o, z); zig(o, 0); o.VarU64(0); return o.b; };
+        const auto entry = [](Out& o, int dx, int dy, int dz, const std::string& blocks, bool heights) {
+            o.U8(dx); o.U8(dy); o.U8(dz); o.U8(1); o.U8(1); o.VarU64(blocks.size()); o.Raw(blocks);
+            o.U8(heights ? 1 : 0); o.U8(heights ? 1 : 0);
+            if (heights) for (int i = 0; i < 16; ++i) { o.VarU64(16); o.Raw(std::string(16, '\4')); }
+            o.U8(4); o.U8(0); o.U8(0);
+        };
+        const auto sub = [&](int ox, int oy, int oz, std::vector<std::pair<std::string, std::string>> list) {   // offsets, blocks
+            Out o; o.VarU64(174); o.U8(0); zig(o, 0); o.U32le(ox); o.U32le(oy); o.U32le(oz); o.VarU64(list.size());
+            for (auto& [at, blocks] : list) entry(o, at[0], at[1], at[2], blocks, blocks.size() > 3);
+            return o.b;
+        };
+        const auto ask = [&](int ox, int oy, int oz, const std::string& offsets) {
+            Out o; o.VarU64(175); zig(o, 0); o.VarU64(offsets.size() / 3); o.Raw(offsets); o.U32le(ox); o.U32le(oy); o.U32le(oz); return o.b;
+        };
+        const auto update = [&](int x, int y, int z, int block, int layer) { Out o; o.VarU64(21); zig(o, x); zig(o, y); zig(o, z); o.VarU64(block); o.VarU64(3); o.VarU64(layer); return o.b; };
+        const std::string at1("\1\xfc\0", 3), at2("\2\xfc\0", 3), at3("\3\xfc\0", 3);
+        {   // the parts on their own
+            ReplayChunks c;
+            c.Record(58, chunk(1, 0)); c.Record(174, sub(0, 0, 0, {{at1, "stone"}, {at2, "air"}}));
+            assert(c.Pieces() == 2);
+            auto a = c.Answer(ask(-1, 0, 0, std::string("\2\xfc\0\3\xfc\0\4\xfc\0", 9)));   // the same places seen from another origin; the third is not known
+            assert(a.size() == 1 && a[0].find("stone") != std::string::npos && a[0].find("air") != std::string::npos);
+            assert(c.asked == 3 && c.given == 2 && c.unknown == 1);
+            c.Record(21, update(17, -60, 5, 77, 0)); c.Record(21, update(17, -60, 5, 78, 0)); c.Record(21, update(500, -60, 5, 9, 0));
+            a = c.Answer(ask(0, 0, 0, at1));
+            assert(a.size() == 2 && a[1] == update(17, -60, 5, 78, 0));   // the last change only, and only this piece's
+            Out many; many.VarU64(172); zig(many, 16); zig(many, -64); zig(many, 0); many.VarU64(1);
+            zig(many, 18); zig(many, -61); zig(many, 2); many.VarU64(300); many.VarU64(3); many.VarU64(1); many.VarU64(0); many.VarU64(0);
+            c.Record(172, many.b);
+            a = c.Answer(ask(0, 0, 0, at1));
+            assert(a.size() == 3 && a[1] == update(17, -60, 5, 78, 0) && a[2] == update(18, -61, 2, 300, 0));
+            c.Record(174, sub(0, 0, 0, {{at1, "granite"}}));   // recorded again: the changes are in it
+            a = c.Answer(ask(0, 0, 0, at1));
+            assert(a.size() == 1 && a[0].find("granite") != std::string::npos && a[0] == sub(0, 0, 0, {{at1, "granite"}}));
+            std::string cut = sub(0, 0, 0, {{at3, "broken"}}); cut.pop_back();
+            c.Record(174, cut); c.Record(174, sub(0, 0, 0, {{at3, "longer"}}) + "x"); assert(c.Pieces() == 2);   // another layout: left alone
+            assert(c.Answer("").empty() && c.Answer(ask(0, 0, 0, at3)).empty() && c.Answer(std::string("\xaf\x01\0\xff\xff\xff\xff\x0f", 8)).empty());
+            c.Clear(); assert(c.Pieces() == 0 && c.Answer(ask(0, 0, 0, at1)).empty());
+        }
+        const char* p2 = "replay_ground.mcrec";
+        MyClientReplay::Writer w2; assert(w2.Open(p2, 1, 0, "t"));
+        for (const auto& packet : {settings, info, stack, startGame, PlayStatus(3), chunk(1, 0), sub(0, 0, 0, {{at1, "bedrock"}}), update(16, -64, 0, 5, 0)}) assert(w2.Append(packet.data(), packet.size(), 1));
+        assert(w2.Mark(10)); { const auto late = sub(0, 0, 0, {{at2, "lava"}}); assert(w2.Append(late.data(), late.size(), 60000)); } w2.Close();
+        Session t; assert(t.Open(std::fopen(p2, "rb")));
+        Client d{t, 1000, 0, 0, 0, {}, {}, {}, false};
+        { Out o; o.U8(Msg::OpenRequest2); PutMagic(o); PutAddress(o, 0x7f000001, 19151); o.U16be(1200); o.U64be(2); d.Datagram(o.b); }
+        { Out o; o.U8(Msg::ConnectionRequest); o.U64be(2); o.U64be(1234); o.U8(0); d.Send(o.b); }
+        { Out o; o.U8(Msg::NewIncoming); d.Send(o.b); }
+        d.Send(Batch({Packet(Id::RequestNetworkSettings, "settings")}, false)); d.Pump(1);
+        d.Send(Batch({Packet(Id::Login, std::string(130, 'l'))}, false)); d.Pump(1);
+        d.Send(Batch({Packet(Id::PackResponse, std::string("\x03\x00\x00", 3))}, false)); d.Pump(1);
+        d.Send(Batch({Packet(Id::PackResponse, std::string("\x04\x00\x00", 3))}, false)); d.Pump(1);
+        d.Pump(100);
+        d.messages.clear();
+        d.Send(Batch({ask(0, 0, 0, at1 + at2)}, false)); d.Pump(5);   // asked again, long after the recorded answer went by
+        std::vector<std::string> sent;
+        for (const auto& m : d.messages) { std::vector<std::string> packets; if (!m.empty() && static_cast<uint8_t>(m[0]) == Msg::Game && ReadBatch(m, false, packets)) sent.insert(sent.end(), packets.begin(), packets.end()); }
+        assert(std::find(sent.begin(), sent.end(), sub(0, 0, 0, {{at1, "bedrock"}})) != sent.end());
+        assert(std::find(sent.begin(), sent.end(), update(16, -64, 0, 5, 0)) != sent.end());
+        assert(t.Diagnostics().find("ground: asked for 2, given 1, not recorded yet 1") != std::string::npos);
+        std::remove(p2);
+    }
+
+    // 2026-12-30 author report: "Block" (BadPacket) on 26.51. Told that there is no compression (0xFFFF), the game switches
+    // its compression layer off: its batches have no compression byte, and it takes one in ours for a packet's length.
+    {
+        Session t; assert(t.Open(std::fopen(path, "rb")));
+        Client d{t, 1000, 0, 0, 0, {}, {}, {}, false};
+        { Out o; o.U8(Msg::OpenRequest2); PutMagic(o); PutAddress(o, 0x7f000001, 19151); o.U16be(1200); o.U64be(2); d.Datagram(o.b); }
+        { Out o; o.U8(Msg::ConnectionRequest); o.U64be(2); o.U64be(1234); o.U8(0); d.Send(o.b); }
+        { Out o; o.U8(Msg::NewIncoming); d.Send(o.b); }
+        d.Send(Batch({Packet(Id::RequestNetworkSettings, "settings")}, false)); d.Pump(1);
+        d.messages.clear();
+        d.Send(Batch({Packet(Id::Login, std::string(130, 'l'))}, false)); d.Pump(1);
+        const auto got = [&](uint32_t id) {
+            for (const auto& m : d.messages) {
+                std::vector<std::string> packets;
+                if (!m.empty() && static_cast<uint8_t>(m[0]) == Msg::Game && ReadBatch(m, false, packets))
+                    for (const auto& p : packets) if (GameId(p) == id) return true;
+            }
+            return false;
+        };
+        assert(got(Id::PlayStatus) && got(Id::PacksInfo));
+        d.Send(Batch({Packet(Id::PackResponse, std::string("\x03\x00\x00", 3))}, false)); d.Pump(1);
+        assert(got(Id::PackStack));
+        d.Send(Batch({Packet(Id::PackResponse, std::string("\x04\x00\x00", 3))}, false)); d.Pump(1);
+        d.Pump(100);
+        assert(t.GetState() >= State::Playing && t.GetState() != State::Closed && got(Id::StartGame));
+        assert(t.Diagnostics().find("unreadable batches 0") != std::string::npos);
     }
 
     // 2026-12-09 author report (test213): after the game's Terracotta error the bar stayed on "Joining..." and no
@@ -493,6 +611,138 @@ int main()
         assert(text.find("send failed 1 (last error 10054), ignored 1") != std::string::npos);
         Session quiet; assert(quiet.Open(std::fopen(path, "rb")));
         assert(quiet.Diagnostics().find("pings 0, open request 1 x0, open request 2 x0") != std::string::npos);
+    }
+
+    // Where the free camera starts (test360, found with the official server): it started where the recorded player had
+    // joined, for a first join 32769 blocks up, and not where the recording begins.
+    {
+        const auto input = [](float x, float y, float z, float yaw) {
+            Out o; o.F32le(40.f); o.F32le(yaw); o.F32le(x); o.F32le(y); o.F32le(z); o.F32le(0); o.F32le(0); o.F32le(yaw); o.Raw("more");
+            return Packet(Id::PlayerAuthInput, o.b);
+        };
+        const auto portal = [](int dimension, float x, float y, float z) {
+            Out o; o.VarU64(FreeCam::ZigZag(dimension)); o.F32le(x); o.F32le(y); o.F32le(z); o.U8(0); o.U8(0);
+            return Packet(FreeCam::ChangeDimension, o.b);
+        };
+        Out join; join.VarU64(FreeCam::ZigZag(7)); join.VarU64(7); join.VarU64(0);
+        join.F32le(1000.f); join.F32le(32769.62f); join.F32le(1000.f); join.F32le(0); join.F32le(0); join.Raw("rest");
+        const std::string joined = Packet(Id::StartGame, join.b);
+        // The recorded player: walks before the mark (at 10 s), goes through a portal at 13 s, stands far off at 14 s.
+        const auto write = [&](bool portalBefore) {
+            MyClientReplay::Writer w;
+            assert(w.Open(path, 1700000000000ull, 0, "26.51.1"));
+            const auto put = [&](const std::string& packet, uint64_t at, bool sent = false) { assert(w.Append(packet.data(), packet.size(), at, sent)); };
+            put(settings, 0); put(info, 0); put(stack, 0); put(joined, 0); put(PlayStatus(3), 10);
+            put(input(5, 70, 5, 0), 100, true);
+            if (portalBefore) put(portal(1, 50, 60, 70), 5000);
+            put(input(200, 80, 300, 0), 9990, true);
+            assert(w.Mark(10000));
+            put(input(200, 80, 301, 0), 10050, true);
+            if (!portalBefore) { put(portal(1, 25, 40, 37), 13000); put(input(25, 40, 37, 90), 13050, true); }
+            put(input(28, 40, 37, 90), 14000, true);
+            put(text, 16000);
+            w.Close();
+        };
+        // The game joins (again: every connection has its own port) and stands in the world.
+        const auto enter = [&](Client& c) {
+            { Out o; o.U8(Msg::OpenRequest1); PutMagic(o); o.U8(11); o.Raw(std::string(1300, '\0')); c.Datagram(o.b); }
+            { Out o; o.U8(Msg::OpenRequest2); PutMagic(o); PutAddress(o, 0x7f000001, 19150); o.U16be(1200); o.U64be(2); c.Datagram(o.b); }
+            { Out o; o.U8(Msg::ConnectionRequest); o.U64be(2); o.U64be(1234); o.U8(0); c.Send(o.b); }
+            c.Pump(1);
+            { Out o; o.U8(Msg::NewIncoming); c.Send(o.b); }
+            c.Send(Batch({Packet(Id::RequestNetworkSettings, std::string("\x00\x00\x03\x20", 4))}, false)); c.Pump(1);
+            c.Send(Batch({Packet(Id::Login, "login")}, true)); c.Pump(1);
+            c.Send(Batch({Packet(Id::PackResponse, std::string("\x03\x00\x00", 3))}, true)); c.Pump(1);
+            c.Send(Batch({Packet(Id::PackResponse, std::string("\x04\x00\x00", 3))}, true)); c.Pump(1);
+            c.Send(Batch({Packet(113, std::string("\x07", 1))}, true)); c.Pump(1);
+        };
+        struct Placed { bool start = false; FreeCam::Start at; int moved = 0; float portalX = 0, portalY = 0, portalZ = 0; };
+        const auto placed = [&](Client& c) {   // what this connection's viewer was told
+            Placed p;
+            for (const auto& packet : c.Games()) {
+                if (GameId(packet) == Id::StartGame) p.start = FreeCam::ReadStart(packet, p.at);
+                if (GameId(packet) == Id::MovePlayer && Body(packet).VarU64() == FreeCam::ViewerRuntimeId) ++p.moved;
+                if (GameId(packet) == FreeCam::ChangeDimension) { In in = Body(packet); in.VarU64(); p.portalX = in.F32le(); p.portalY = in.F32le(); p.portalZ = in.F32le(); }
+            }
+            return p;
+        };
+        const auto at = [](const FreeCam::Start& s, float x, float y, float z) {
+            return std::fabs(s.x - x) < 0.01f && std::fabs(s.y - y) < 0.01f && std::fabs(s.z - z) < 0.01f;
+        };
+        write(false);
+        {   // the recorded player is not shown (Hive without its entry): from its eyes
+            Session t; assert(t.Open(std::fopen(path, "rb")));
+            Client c{t, 1000, 0, 0, 0, {}, {}, {}, false};
+            enter(c);
+            const Placed p = placed(c);
+            assert(p.start && at(p.at, 200, 80, 300) && p.at.pitch == 40.f && p.at.yaw == 0.f && p.at.gameMode == FreeCam::Spectator);
+        }
+        // shown: a few blocks behind it, looking at it (yaw 0 looks along +z)
+        const Pose stood{40.f, 0.f, 200.f, 80.f, 300.f, 0.f};
+        const Pose behind = FreeCam::Behind(stood);
+        assert(std::fabs(behind.x - 200.f) < 0.01f && behind.y > 80.5f && behind.z < 298.f && behind.z > 295.f && behind.yaw == 0.f && behind.pitch > 0.f);
+        const Pose east = FreeCam::Behind(Pose{0.f, -90.f, 10.f, 64.f, 20.f, -90.f});   // looks along +x
+        assert(east.x < 8.f && std::fabs(east.z - 20.f) < 0.01f);
+        {
+            Session t; assert(t.Open(std::fopen(path, "rb")));
+            Client c{t, 1000, 0, 0, 0, {}, {}, {}, false};
+            enter(c);
+            // The viewer flies off, then jumps back within the same world: its own place again.
+            Out o; o.F32le(5.f); o.F32le(30.f); o.F32le(210.f); o.F32le(90.f); o.F32le(310.f); o.F32le(0); o.F32le(0); o.F32le(30.f); o.Raw("more");
+            c.Pump(2000);
+            c.Send(Batch({Packet(Id::PlayerAuthInput, o.b)}, true)); c.Pump(1);
+            // 2026-12-30 author report: the inventory opened late or not at all. The game asks (Interact 6) and waits for the answer.
+            const auto count = [&](uint32_t id, const std::string& body) { int n = 0; for (const auto& p : c.Games()) n += p == Packet(id, body); return n; };
+            const std::string open("\x01\xff\xa4\x03\xb4\x01\xec\x04\x01", 9), later("\x02\xff\xa4\x03\xb4\x01\xec\x04\x01", 9);   // 210 90 310
+            c.Send(Batch({Packet(FreeCam::Interact, std::string("\4\0\0", 3))}, true)); c.Pump(1);
+            assert(count(FreeCam::ContainerOpen, open) == 0);
+            c.Send(Batch({Packet(FreeCam::Interact, std::string("\6\1\0", 3))}, true)); c.Pump(1);
+            assert(count(FreeCam::ContainerOpen, open) == 1);
+            c.Send(Batch({Packet(FreeCam::ContainerClose, std::string("\1\xff\0", 3))}, true)); c.Pump(1);
+            assert(count(FreeCam::ContainerClose, std::string("\1\xff\0", 3)) == 1);
+            c.Send(Batch({Packet(FreeCam::Interact, std::string("\6\1\0", 3))}, true)); c.Pump(1);
+            assert(count(FreeCam::ContainerOpen, later) == 1);
+            t.SeekTo(500, c.now);
+            Client again{t, c.now + 10, 0, 0, 0, {}, {}, {}, false};
+            enter(again);
+            Placed p = placed(again);
+            assert(p.start && at(p.at, 210, 90, 310) && p.moved == 1);
+            // On to behind the portal, then back in front of it: the viewer's place is in the other world, so it starts
+            // where the recorded player is at that time.
+            t.SeekTo(5000, again.now);
+            again.Pump(5);
+            Out n; n.F32le(5.f); n.F32le(30.f); n.F32le(26.f); n.F32le(45.f); n.F32le(36.f); n.F32le(0); n.F32le(0); n.F32le(30.f); n.Raw("more");
+            again.Send(Batch({Packet(Id::PlayerAuthInput, n.b)}, true)); again.Pump(1);
+            t.SeekTo(1000, again.now);
+            Client front{t, again.now + 10, 0, 0, 0, {}, {}, {}, false};
+            enter(front);
+            p = placed(front);
+            assert(p.start && at(p.at, 200, 80, 301));
+            // From its eyes and back to the free camera behind the portal: near it there, not inside its head or at the
+            // place before.
+            t.SeekTo(5000, front.now); front.Pump(5);
+            front.Send(Batch({Packet(Id::PlayerAuthInput, n.b)}, true)); front.Pump(1);
+            t.SwitchCamera(true, front.now);
+            Client other{t, front.now + 10, 0, 0, 0, {}, {}, {}, false};
+            enter(other);
+            p = placed(other);
+            assert(p.start && at(p.at, 28, 40, 37) && std::fabs(p.portalX - 28.f) < 0.01f && std::fabs(p.portalY - 40.f) < 0.01f);
+        }
+        write(true);
+        {   // a portal before the mark leaves the viewer where the recording begins; its own place in the portal is not used
+            Session t; assert(t.Open(std::fopen(path, "rb")));
+            Client c{t, 1000, 0, 0, 0, {}, {}, {}, false};
+            enter(c);
+            const Placed p = placed(c);
+            assert(at(p.at, 200, 80, 300) && std::fabs(p.portalX - 200.f) < 0.01f && std::fabs(p.portalZ - 300.f) < 0.01f);
+        }
+        {   // the recorded player's eyes: everything as recorded
+            Session t; t.SetFreeCamera(false); assert(t.Open(std::fopen(path, "rb")));
+            Client c{t, 1000, 0, 0, 0, {}, {}, {}, false};
+            enter(c);
+            const Placed p = placed(c);
+            assert(at(p.at, 1000, 32769.62f, 1000) && p.portalX == 50.f);
+        }
     }
 
     // Files the player refuses.

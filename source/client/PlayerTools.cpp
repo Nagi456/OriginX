@@ -6,6 +6,7 @@
 #include "ClientSlots.h"
 #include "GameRva.h"
 #include "GameState.h"
+#include "GlassFaces.h"
 #include "GameSymbols.h"
 #include "Log.h"
 #include "OwnHook.h"
@@ -189,6 +190,7 @@ void HoldKeys(LocalPlayer* player, std::uint32_t flags, bool playing)
 constexpr std::uint32_t ClicksOn = 1u << 31;   // in clickLimits: limiting now (PackExtras stays below it)
 constexpr const char* DollSymbol = "MyClient::HudPlayerRenderer::render(context, client, owner, pass)";
 constexpr const char* EffectIconsSymbol = "MyClient::HudMobEffectsRenderer::render(context, client, owner, pass)";
+constexpr const char* ActorBatchSymbol = "MyClient::DataDrivenRendererV2::tryAddActor(actor, renderer, shadow context)";
 constexpr const char* FogSymbol = "MyClient::LevelRendererCamera::setupFog(screen context, sky intensity)";
 
 // Camera Tilt: how far to lean in the frame about to be drawn. Level while Freelook looks around.
@@ -219,10 +221,19 @@ std::optional<Facing> FacingOf(void* player)
     return Facing{&motion.rotation->x, &motion.previousRotation->x, head ? &head->now : nullptr};
 }
 
+// The list of creatures the game draws together (not in every setting; it falls back to drawing one by one itself, for
+// example for armour). Kept out of it, the player is drawn through ActorRenderHook, where KeepFace holds the face still.
+MYCLIENT_INSTANCE_HOOK(ActorBatchHook, MyClientHook::Priority::Normal, MyClientGame::Target(ActorBatchSymbol), bool,
+                       Actor& actor, const void* renderer, std::uint8_t shadow)
+{
+    if (freelook.DrawnAlone(&actor, freelookPlayer)) return false;
+    return origin(actor, renderer, shadow);
+}
+
 // The game's own doll, drawn in the HUD's box: its control is moved and sized for this one drawing.
 MYCLIENT_INSTANCE_HOOK(HudDollHook, MyClientHook::Priority::Normal, MyClientGame::Target(DollSymbol), void,
                        MinecraftUIRenderContext& context, IClientInstance& client, UIControl& owner, int pass)
-{ MYCLIENT_HOOK_TIME;
+{
     const std::uint32_t flags = wanted.flags;
     const KeepFace face(freelook.On() ? PlayerNow() : nullptr);
     if (!(flags & DollOn)) { origin(context, client, owner, pass); return; }
@@ -250,13 +261,13 @@ MYCLIENT_INSTANCE_HOOK(HudDollHook, MyClientHook::Priority::Normal, MyClientGame
 // The game's own effect icons. Here and not in a resource pack, which the player's own pack would win against.
 MYCLIENT_INSTANCE_HOOK(HudEffectIconsHook, MyClientHook::Priority::Normal, MyClientGame::Target(EffectIconsSymbol), void,
                        MinecraftUIRenderContext& context, IClientInstance& client, UIControl& owner, int pass)
-{ MYCLIENT_HOOK_TIME;
+{
     if (!HidesGameEffects(wanted.flags, effectLookup != nullptr)) origin(context, client, owner, pass);
 }
 
 MYCLIENT_INSTANCE_HOOK(SetupFogHook, MyClientHook::Priority::Normal, MyClientGame::Target(FogSymbol), void,
                        ScreenContext& context, float skyIntensity)
-{ MYCLIENT_HOOK_TIME;
+{
     origin(context, skyIntensity);
     if (!(wanted.flags & FogOn)) return;
     const auto* under = &View::At<std::uint8_t>(this, View::FogUnderwater[MyClientGame::ClientLayout::VersionIndex]);
@@ -318,13 +329,14 @@ void Install()
     static bool done = false;
     if (done) return;
     done = true;
-    (void)HudDollHook::_AutoHookCount; (void)SetupFogHook::_AutoHookCount; (void)HudEffectIconsHook::_AutoHookCount;
+    (void)HudDollHook::_AutoHookCount; (void)SetupFogHook::_AutoHookCount; (void)HudEffectIconsHook::_AutoHookCount; (void)ActorBatchHook::_AutoHookCount;
     dollHooked = MyClientGame::Target(DollSymbol) && HudDollHook::hook() == 0;
     iconsHooked = MyClientGame::Target(EffectIconsSymbol) && HudEffectIconsHook::hook() == 0;
     fogHooked = MyClientGame::Target(FogSymbol) && SetupFogHook::hook() == 0;
+    const bool alone = MyClientGame::Target(ActorBatchSymbol) && ActorBatchHook::hook() == 0;
     effectLookup = MyClientGame::ResolveFunction<EffectLookup>("MyClient::GetMobEffect(actor, effect id)");
     chatLine = MyClientGame::ResolveFunction<ChatLine>(ChatSymbol);
-    MyClientLog::Get().info("Player tools: paper doll={} fog={} effects={} game's effect icons={} own chat={}", dollHooked, fogHooked, effectLookup != nullptr, iconsHooked, chatLine != nullptr);
+    MyClientLog::Get().info("Player tools: paper doll={} fog={} effects={} game's effect icons={} own chat={} own body drawn alone={}", dollHooked, fogHooked, effectLookup != nullptr, iconsHooked, chatLine != nullptr, alone);
 }
 
 void Request(const MyClientFeatures::Tools& tools, bool fresh)
@@ -335,7 +347,7 @@ void Request(const MyClientFeatures::Tools& tools, bool fresh)
 
 void Publish(MyClientFeatures::Effects& out, unsigned long long now)
 {
-    const std::uint32_t ready = AutoSneak | SneakSwitch | (mouseComesBy.load(std::memory_order_relaxed) ? ClicksLimited : 0u) | (cameraReady ? TiltOn : 0u) | SprintHold | SprintRun | FovOn | FovSteady | FreelookOn | (jumpFound ? AutoJump : 0u) |
+    const std::uint32_t ready = AutoSneak | SneakSwitch | (mouseComesBy.load(std::memory_order_relaxed) ? ClicksLimited : 0u) | (cameraReady ? TiltOn : 0u) | (MyClientGlass::Ready() ? GlassJoined : 0u) | SprintHold | SprintRun | FovOn | FovSteady | FreelookOn | (jumpFound ? AutoJump : 0u) |
                                 (fogHooked ? FogOn : 0u) | (dollHooked ? DollOn | DollAlways : 0u) | (effectLookup ? EffectsWanted : 0u) | (chatLine ? DeathChat : 0u);
     if (effects.at && now - effects.at > 1000) effects.at = 0;   // no world any more
     out = effects;

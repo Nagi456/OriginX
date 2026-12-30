@@ -6,6 +6,7 @@ import type { Env } from "./env";
 import { capesFor, hasRole } from "./capes";
 import { getMember } from "./discord";
 import { signedFileUrl } from "./links";
+import { passChannels } from "./pass";
 import { makeToken, needsRenewal, readToken } from "./token";
 
 function answer(body: unknown, status = 200): Response {
@@ -100,14 +101,21 @@ export async function handleStatus(request: Request, env: Env, now: number): Pro
     developer: hasRole(member?.roles, env.DEVELOPER_ROLE_ID),
   };
   const access = channelAccess(roles);
+  const lists = { ...access };
+  if (env.PASS_REQUIRED === "yes" && (access.early || access.test)) {
+    const named = await passChannels(env, request.headers.get("x-originx-pass"), claims.sub, now);
+    lists.early &&= named.includes("early");
+    lists.test &&= named.includes("test");
+  }
   const body: Record<string, unknown> = {
     user: { id: claims.sub, name: member?.name ?? null, avatarUrl: member?.avatarUrl ?? null },
     roles: { ...roles, capes: capesFor(roles) },
   };
-  const early = access.early ? await readChannelCatalog(env, "early", now) : { catalog: null, signed: null };
-  const test = access.test ? await readChannelCatalog(env, "test", now) : { catalog: null, signed: null };
+  const early = lists.early ? await readChannelCatalog(env, "early", now) : { catalog: null, signed: null };
+  const test = lists.test ? await readChannelCatalog(env, "test", now) : { catalog: null, signed: null };
   body.channels = { early: early.catalog, test: test.catalog };
   body.signedChannels = { early: early.signed, test: test.signed };
+  // The launcher itself needs no pass: an older one must be able to update to the one that asks for passes.
   body.testLauncher = access.test ? await readTestLauncher(env, now) : null;
   if (needsRenewal(claims, now)) body.token = await makeToken(env.SIGNING_KEY, claims.sub, now);
   return answer(body);

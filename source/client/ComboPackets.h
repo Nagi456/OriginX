@@ -10,7 +10,8 @@ namespace PacketIds {
 constexpr uint32_t StartGame = 11, ActorEvent = 27, InventoryTransaction = 30, SetActorMotion = 40;
 }
 constexpr uint32_t ActorEventHurt = 2;
-constexpr uint32_t TransactionUseItemOnEntity = 3, UseItemOnEntityAttack = 1;
+constexpr uint32_t TransactionUseItemOnEntity = 3;
+constexpr int32_t UseItemOnEntityAttack = 1;
 
 class Reader {
     const uint8_t* p_; size_t n_, at_ = 0; bool ok_ = true;
@@ -65,25 +66,32 @@ inline Packet ParseReceived(const void* bytes, size_t size)
     return out;
 }
 
+// How a game version writes that packet. Up to 1.26.20 there was a third form; no supported version uses it any more.
+enum class AttackForm : uint8_t {
+    Optional,   // 1.26.30 to 1.26.45: a byte "there is one" before the old slots, the type and the actions
+    Current,    // 1.26.51 and later: that byte only before the old slots
+};
 // Sent packets: InventoryTransaction / UseItemOnEntity / Attack (the attack the server judges).
 // With server-authoritative inventories (vanilla servers and Hive) the action list is empty; a transaction that
 // carries actions is not read (kind stays Other) rather than parsing item stacks.
-inline Packet ParseSent(const void* bytes, size_t size)
+inline Packet ParseSent(const void* bytes, size_t size, AttackForm form)
 {
     Packet out;
     Reader in(bytes, size);
     if (ReadHeader(in) != PacketIds::InventoryTransaction || !in.Ok()) return out;
-    const int32_t legacyRequest = in.VarI32();
-    if (legacyRequest != 0) {
+    in.VarI32();   // the legacy request's number
+    if (in.U8()) {
         const uint32_t slots = in.VarU32();
         if (slots > 64) return out;
         for (uint32_t i = 0; i < slots && in.Ok(); ++i) { in.U8(); in.Skip(in.VarU32()); }
     }
+    const bool flags = form == AttackForm::Optional;
+    if (flags && !in.U8()) return out;
     const uint32_t type = in.VarU32();
-    const uint32_t actions = in.VarU32();
+    const uint32_t actions = !flags || in.U8() ? in.VarU32() : 0;
     if (!in.Ok() || type != TransactionUseItemOnEntity || actions != 0) return out;
     const uint64_t target = in.VarU64();
-    const uint32_t action = in.VarU32();
+    const int32_t action = in.VarI32();
     if (in.Ok() && action == UseItemOnEntityAttack) { out.kind = Packet::Kind::Attack; out.runtimeId = target; }
     return out;
 }

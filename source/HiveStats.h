@@ -261,13 +261,6 @@ template <class F> bool Members(std::string_view json, F&& f)
 constexpr int kGameCount = static_cast<int>(sizeof(kGames) / sizeof(kGames[0]));
 // What the "Game" list offers: Hide, All Games and the listed games.
 inline bool Pickable(int game) { return game == kHidden || game == kAllGames || (game >= 0 && game < kGameCount && kGames[game].listed); }
-// Row of a pickable entry in that list (Hide is row 0).
-inline int PickRow(int game)
-{
-    int row = 0;
-    for (int g = kHidden; g < game; g++) if (Pickable(g)) row++;
-    return row;
-}
 
 // Everything /v0/game/all/all/<name> says about one player, sliced per game of kGames.
 struct Profile { Stats game[kGameCount]; bool played[kGameCount] = {}; };

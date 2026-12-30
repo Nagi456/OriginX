@@ -10,8 +10,7 @@
 // arrow/target data; feature commands and snapshots use a separate v1 mapping.
 namespace MyClientFeatures {
 constexpr uint32_t Magic = 0x4d434631;
-enum : uint32_t { ToggleSoundOn = 1, ToggleSoundOff = 2, ToggleSoundCustom = 3 };
-constexpr uint32_t Version = 25;   // 25: presentedFps = what FG could add (the HUD adds the game's FPS); 24: Hitbox's lines and rainbow; 23: Tools.extras, Effects.heldBack (same size); 22: tools + effects (PlayerTools.h); 21: presentedFps = what FG could reach, frameGen's top half = really shown per second; 20: motionBlur; 10: armorItems (Armor HUD icons); 11: presentedFps / frameGen (Frame Generation); 12: optimize; 13: clock; 14: debug; 15: hitboxRgb; 16: look; 17: combo; 18: blockAnimation; 19: game language
+constexpr uint32_t Version = 26;   // 26: lookMore (Block Details like Java's Jade); 25: presentedFps = what FG could add (the HUD adds the game's FPS); 24: Hitbox's lines and rainbow; 23: Tools.extras, Effects.heldBack (same size); 22: tools + effects (PlayerTools.h); 21: presentedFps = what FG could reach, frameGen's top half = really shown per second; 20: motionBlur; 10: armorItems (Armor HUD icons); 11: presentedFps / frameGen (Frame Generation); 12: optimize; 13: clock; 14: debug; 15: hitboxRgb; 16: look; 17: combo; 18: blockAnimation; 19: game language
 constexpr uint64_t StaleMs = 2000, CommandLeaseMs = 250;
 enum ArmorState : uint32_t { Unknown, Empty, NoDurability, Durable };
 struct Armor { uint32_t state, remaining, maximum; };
@@ -19,7 +18,7 @@ struct Armor { uint32_t state, remaining, maximum; };
 // outline / outlineRgb: Block Outline colour override (outlineRgb = 0xRRGGBB). Added with ABI version 3.
 // texReload: a counter the HUD bumps each time it has rewritten the active texture-pack list; the DLL
 // makes the game re-read the list when it changes (and only while texturesOn == 1). Added with version 5.
-// autoRq: Auto RQ mode (0 = off, 1..10 = AutoRq.h kModes). Added with version 6.
+// autoRq: Auto RQ mode (0 = off, 1..10 = AutoRq.h kModes, 255 = the game being played). Added with version 6.
 struct Command { uint64_t at; uint32_t zoom, key, fullbright, nametag, outline, outlineRgb, texReload, texturesOn, autoRq, reserved; };
 // fullbrightAvailable / fullbrightActive carry one bit per light/name feature so the layout
 // (and the ABI version) stay the same; an older DLL only ever sets bit 0.
@@ -82,6 +81,20 @@ struct Look {
     char tags[384];
     char held[48];
     uint8_t requiresTool, canHarvest, known, reserved[5];
+};
+// The rest of what Java's Jade tells (DLL -> HUD), written with the clock like Look; version 26, BlockLook.h reads it.
+// states: the block's, "growth=4,redstone_signal=12". mining: 0 to 1, how far it is mined. entity: ActorType & 255 of the
+// mob under the crosshair (0 = a block or nothing), mob: the name it carries (a name tag; empty = none), health and maxHealth in
+// points (maxHealth 0 = not known). chest: 1 = this one was opened before: `items` kinds of `item`, and `kindsLeft` more.
+struct LookItem { char name[44]; uint32_t count; };
+constexpr uint32_t LookItemsMax = 9;
+struct LookMore {
+    char states[256];
+    char mob[64];
+    float mining;
+    uint16_t health, maxHealth, entity;
+    uint8_t chest, items, kindsLeft, reserved[3];
+    LookItem item[LookItemsMax];
 };
 // What the player's tools ask of the DLL (HUD -> DLL; PlayerTools.h): flags, the FOV in degrees, the fog's colour
 // (0xRRGGBB) and density (1 = the game's), the Paper Doll's box: its middle and height as parts of the screen, and
@@ -149,10 +162,7 @@ struct Shared {
     char langCurrent[16];
     uint32_t langDoneSeq, langFlags, langAppliedSeq;
     uint32_t langWatch;
-    // Toggle sound (HUD -> DLL): (number << 4) | ToggleSound*; the DLL plays the clip inside the game once per new number,
-    // so OBS records it with the game's audio. It was the unused `langSpare`: same layout and Version; an older DLL
-    // ignores it (the HUD then stays silent while the game runs).
-    uint32_t toggleSound;
+    uint32_t langSpare;   // unused (test275 to test353: the toggle sound); the layout and Version stay
     // Motion Blur (HUD -> DLL): MyClientMotionBlur::Encode (bit 0 on, bits 1-2 strength). Version 20.
     uint32_t motionBlur;
     uint32_t motionBlurSpare;
@@ -160,22 +170,26 @@ struct Shared {
     Effects effects;   // version 22 (DLL -> HUD)
     // Hitbox (HUD -> DLL), version 24: the line at eye height and the line where the body looks (HitboxCustom | 0xRRGGBB,
     // 0 = off), and how long the rainbow takes to go round once (0 = 4000 ms).
-    uint32_t hitboxEye, hitboxLook, hitboxPeriodMs, hitboxSpare;
+    uint32_t hitboxEye, hitboxLook, hitboxPeriodMs;
+    // Chunk Border (HUD -> DLL, under command.at's lease): ChunkGrid | ChunkSlime. Unused before test355 (always 0).
+    uint32_t chunkLook;
+    LookMore lookMore;   // version 26 (DLL -> HUD)
 };
 constexpr uint32_t LangSwitchable = 1u;   // this game build can switch the language
 constexpr uint32_t LangFailed = 2u;       // the last request was refused (unknown code, or the call threw)
 static_assert(sizeof(Armor) == 12 && sizeof(Command) == 48 && sizeof(Telemetry) == 152 &&
-              sizeof(Server) == 80 && sizeof(Stats) == 48 && sizeof(Shared) == 1936 && sizeof(Tools) == 32 && sizeof(Effects) == 208 && sizeof(Debug) == 120 && sizeof(Look) == 504);
+              sizeof(Server) == 80 && sizeof(Stats) == 48 && sizeof(Shared) == 2704 && sizeof(LookMore) == 768 && sizeof(LookItem) == 48 && sizeof(Tools) == 32 && sizeof(Effects) == 208 && sizeof(Debug) == 120 && sizeof(Look) == 504);
 static_assert(offsetof(Shared, combo) == 1592 && offsetof(Shared, comboFlags) == 1596 && offsetof(Shared, comboAt) == 1600);
 static_assert(offsetof(Shared, blockAnimation) == 1608 && offsetof(Shared, blockAnimationFlags) == 1612);
 static_assert(offsetof(Shared, langRequest) == 1616 && offsetof(Shared, langRequestSeq) == 1632 &&
               offsetof(Shared, langCurrent) == 1636 && offsetof(Shared, langDoneSeq) == 1652 &&
               offsetof(Shared, langFlags) == 1656 && offsetof(Shared, langAppliedSeq) == 1660 &&
-              offsetof(Shared, langWatch) == 1664 && offsetof(Shared, toggleSound) == 1668 && offsetof(Shared, motionBlur) == 1672 &&
-              offsetof(Shared, tools) == 1680 && offsetof(Shared, effects) == 1712 && offsetof(Shared, hitboxEye) == 1920);
+              offsetof(Shared, langWatch) == 1664 && offsetof(Shared, langSpare) == 1668 && offsetof(Shared, motionBlur) == 1672 &&
+              offsetof(Shared, tools) == 1680 && offsetof(Shared, effects) == 1712 && offsetof(Shared, hitboxEye) == 1920 && offsetof(Shared, lookMore) == 1936);
 static_assert(std::is_trivially_copyable<Shared>::value);
 // A colour is set in Shared.hitboxRgb / hitboxEye / hitboxLook (what 0 means there: see the fields).
 constexpr uint32_t HitboxCustom = 0x01000000;
+constexpr uint32_t ChunkGrid = 1u, ChunkSlime = 2u;   // Shared.chunkLook: the lines of Chunk Border, the ground of slime chunks
 inline bool Fresh(uint64_t at, uint64_t now, uint64_t timeout = StaleMs) {
     return at != 0 && at <= now && now - at <= timeout;
 }
@@ -335,6 +349,9 @@ inline bool FrameGenPacingOf(uint32_t field) { return (field & (1u << 31)) == 0;
 // (start_screen, the one with Play / Settings) is on top - not the Play / Settings / Marketplace screens.
 constexpr uint32_t GameScreenKnown = 1, GameMenuOpen = 2, GamePaused = 4, GameWorldKnown = 8, GameInWorld = 16,
                    GameTitleKnown = 32, GameOnTitle = 64, GameChatKnown = 128, GameChatOpen = 256;
+// The upper half of the same word: the game's GUI scale (screen pixels per GUI pixel) x100, 100..1000; 0 = not known.
+inline uint32_t GuiScaleBits(uint32_t scale100) { return scale100 >= 100 && scale100 <= 1000 ? scale100 << 16 : 0u; }
+inline uint32_t GuiScale100Of(uint32_t bits) { return GuiScaleBits(bits >> 16) ? bits >> 16 : 0u; }
 // Block Animation (Shared.blockAnimation): BlockAnimationOn | the amount (0 Low, 1 Normal, 2 High) in the low byte.
 constexpr uint32_t BlockAnimationOn = 0x100, BlockAnimationHooked = 1;
 inline uint32_t EncodeBlockAnimation(bool on, int amount) {

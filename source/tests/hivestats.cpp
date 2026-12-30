@@ -115,7 +115,6 @@ int main()
         // Indices stay (the config stores them); ended modes leave the list but keep their place.
         assert(std::string(kGames[2].id) == "wars" && !Pickable(2) && !Pickable(14) && Pickable(1) && Pickable(13));
         assert(Pickable(kAllGames) && Pickable(kHidden) && !Pickable(kGameCount));
-        assert(PickRow(kHidden) == 0 && PickRow(kAllGames) == 1 && PickRow(0) == 2 && PickRow(1) == 3 && PickRow(3) == 4);
         assert(DetectGame("TREASURE WARS") == -1);
         Profile none;
         assert(ParseAll("{}", none) && !none.played[0]);

@@ -6,7 +6,6 @@
 #include "GameHook.h"
 
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -18,6 +17,8 @@ namespace MyClientHook {
 int Install(void* target, void* detour, void** original);
 // Restore a diagnostic target while keeping its trampoline valid for in-flight calls.
 bool DisableDiagnostic(void* target);
+// Takes the jump of an installed hook out, or puts it back (HookRest.h); the trampoline stays valid for calls on their way.
+bool SetActive(void* target, bool on);
 // Whether the address is inside the game's executable image.
 bool InGameImage(const void* address);
 // How many hooks were put in, and the text of the last failure, for the log.
@@ -28,35 +29,8 @@ const char* LastError(); // thread-owned snapshot, valid until this thread calls
 // its cost can be measured by starting the game with and without it. Every hook that is put in counts the calls
 // that reach its origin(); CallReport() lists the busiest since the last report, per second.
 bool Disabled(const char* name);
-void Track(const char* name, std::atomic<std::uint64_t>* calls, std::atomic<std::uint64_t>* ns = nullptr);
+void Track(const char* name, std::atomic<std::uint64_t>* calls);
 std::string CallReport(double seconds, std::size_t top = 15);
-// test305 (diagnostics, remove once the server slowdown is found): each detour's own time, i.e. the time inside the
-// detour minus the time inside the game's function it calls through origin(). TimeReport() lists the hooks that
-// took the most since the last report, as ms per second and calls per second.
-std::string TimeReport(double seconds, std::size_t top = 12);
-inline thread_local std::uint64_t originNs = 0;   // time spent in origin() on this thread, ever
-inline std::uint64_t NowNs() noexcept
-{
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-struct OriginClock
-{
-    std::uint64_t start = NowNs();
-    ~OriginClock() { originNs += NowNs() - start; }
-};
-struct DetourClock
-{
-    std::atomic<std::uint64_t>* total;
-    std::uint64_t start = NowNs();
-    std::uint64_t originAtStart = originNs;
-    explicit DetourClock(std::atomic<std::uint64_t>* t) noexcept : total(t) {}
-    ~DetourClock()
-    {
-        const std::uint64_t all = NowNs() - start, inside = originNs - originAtStart;
-        if (all > inside) total->fetch_add(all - inside, std::memory_order_relaxed);
-    }
-};
 std::string DisabledReport();
 
 template <class Fn>
@@ -86,9 +60,6 @@ struct AutoInstall
 };
 } // namespace MyClientHook
 
-// test305: first statement of a detour body; times the detour (see DetourClock).
-#define MYCLIENT_HOOK_TIME ::MyClientHook::DetourClock _detourClock(&_OwnNs)
-
 // MSVC-style preprocessors pass __VA_ARGS__ on as one argument unless it is expanded again (as LL_VA_EXPAND does)
 #define MYCLIENT_VA_EXPAND(...) __VA_ARGS__
 
@@ -96,7 +67,6 @@ struct AutoInstall
     struct DEF_TYPE : public TYPE {                                                                                    \
         [[maybe_unused]] inline static ::std::atomic_uint _AutoHookCount{};                                                            \
         alignas(64) inline static ::std::atomic<::std::uint64_t> _Calls{};  /* own cache line: hot hooks */            \
-        inline static ::std::atomic<::std::uint64_t> _OwnNs{};  /* test305: own time */                                \
                                                                                                                        \
     private:                                                                                                           \
         using _OriginFuncType = RET_TYPE FUNC_PTR(__VA_ARGS__);                                                        \
@@ -107,7 +77,6 @@ struct AutoInstall
         template <class... Args>                                                                                       \
         STATIC RET_TYPE origin(Args&&... params) {                                                                     \
             _Calls.fetch_add(1, ::std::memory_order_relaxed);                                                          \
-            ::MyClientHook::OriginClock _clock;                                                                        \
             return CALL(::std::forward<Args>(params)...);                                                              \
         }                                                                                                              \
         STATIC RET_TYPE detour(__VA_ARGS__);                                                                           \
@@ -117,9 +86,10 @@ struct AutoInstall
             if (!_HookTarget) return -1;                                                                               \
             const int result = ::MyClientHook::Install(_HookTarget, ::MyClientHook::ToPointer(&DEF_TYPE::detour),     \
                                                        reinterpret_cast<void**>(&_OriginalFunc));                      \
-            if (result == 0) ::MyClientHook::Track(#DEF_TYPE, &_Calls, &_OwnNs);                                                \
+            if (result == 0) ::MyClientHook::Track(#DEF_TYPE, &_Calls);                                                \
             return result;                                                                                             \
         }                                                                                                              \
+        static bool setJump(bool in) { return ::MyClientHook::SetActive(_HookTarget, in); }                            \
     };                                                                                                                 \
     REGISTER;                                                                                                          \
     RET_TYPE DEF_TYPE::detour(__VA_ARGS__)

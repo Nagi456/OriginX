@@ -6,12 +6,12 @@
 #include <limits>
 using namespace MyClientFeatures;
 int main() {
-    static_assert(Version == 25 && sizeof(Shared) == 1936 && offsetof(Shared, hitboxEye) == 1920 && offsetof(Shared, motionBlur) == 1672 &&
+    static_assert(Version == 26 && sizeof(Shared) == 2704 && offsetof(Shared, lookMore) == 1936 && offsetof(LookMore, mining) == 320 && offsetof(LookMore, item) == 336 && offsetof(Shared, hitboxEye) == 1920 && offsetof(Shared, motionBlur) == 1672 &&
                   offsetof(Shared, tools) == 1680 && offsetof(Shared, effects) == 1712);
     // Game Language (version 19): HUD -> DLL request by number, DLL -> HUD current code and flags.
     static_assert(offsetof(Shared,langRequest)==1616 && offsetof(Shared,langRequestSeq)==1632 && offsetof(Shared,langCurrent)==1636);
     static_assert(offsetof(Shared,langDoneSeq)==1652 && offsetof(Shared,langFlags)==1656 && offsetof(Shared,langAppliedSeq)==1660);
-    static_assert(offsetof(Shared,langWatch)==1664 && offsetof(Shared,toggleSound)==1668);
+    static_assert(offsetof(Shared,langWatch)==1664 && offsetof(Shared,langSpare)==1668);
     static_assert(LangSwitchable == 1u && LangFailed == 2u);
     static_assert(offsetof(Shared,combo)==1592 && offsetof(Shared,comboAt)==1600);
     Shared comboTest{}; comboTest.combo=3; comboTest.comboFlags=1; comboTest.comboAt=123;
@@ -56,8 +56,6 @@ int main() {
     {
         using namespace MyClientJavaChat;
         assert(MyClientJavaChat::Fresh(1000, 1499) && !MyClientJavaChat::Fresh(1000, 1500) && !MyClientJavaChat::Fresh(1000, 999));
-        assert(NativeChatName("chat_panel") && NativeChatName("chat_text"));
-        assert(!NativeChatName("chat_button") && !NativeChatName("chat_input"));
         const std::string unicode = std::string(MaxBytes - 2, 'a') + "\xe3\x81\x82";
         assert(BoundedUtf8(unicode).size() == MaxBytes - 2);
 #ifdef _WIN32
@@ -250,6 +248,12 @@ int main() {
     assert((GameScreenKnown & GameMenuOpen) == 0 && (GameMenuOpen & GamePaused) == 0 && (GameScreenKnown & GamePaused) == 0);
     assert(((GameScreenKnown | GameMenuOpen | GamePaused) & (GameWorldKnown | GameInWorld)) == 0 && (GameWorldKnown & GameInWorld) == 0);
     assert(((GameScreenKnown | GameMenuOpen | GamePaused | GameWorldKnown | GameInWorld) & (GameTitleKnown | GameOnTitle)) == 0 && (GameTitleKnown & GameOnTitle) == 0);
+    // The game's GUI scale rides in the upper bits of the same word; an older DLL sends none.
+    for (const uint32_t bits : {uint32_t(GameScreenKnown), uint32_t(GameMenuOpen), uint32_t(GamePaused), uint32_t(GameWorldKnown), uint32_t(GameInWorld),
+                                uint32_t(GameTitleKnown), uint32_t(GameOnTitle), uint32_t(GameChatKnown), uint32_t(GameChatOpen)})
+        assert((GuiScaleBits(1000) & bits) == 0 && GuiScale100Of(bits) == 0 && GuiScale100Of(bits | GuiScaleBits(400)) == 400);
+    assert(GuiScale100Of(GuiScaleBits(100)) == 100 && GuiScale100Of(GuiScaleBits(1000)) == 1000 && GuiScale100Of(GuiScaleBits(250)) == 250);
+    assert(GuiScaleBits(99) == 0 && GuiScaleBits(1001) == 0 && GuiScaleBits(0) == 0 && GuiScaleBits(0xFFFFFFFFu) == 0);
     // Day Timer: night at 13000, morning at 24000 = 0; rounded up to whole seconds, any day number.
     assert(SecondsUntilNight(0) == 650 && SecondsUntilMorning(0) == 1200 && !IsNight(0));
     assert(SecondsUntilNight(12999) == 1 && IsNight(13000) && SecondsUntilMorning(13000) == 550);

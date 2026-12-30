@@ -34,7 +34,7 @@ inline void DownloadHttps(const std::string& url, const fs::path& destination, u
     DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     if (!request.value || !WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof redirect) ||
         !WinHttpSendRequest(request.value, L"Cache-Control: no-cache\r\n", static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request.value, nullptr)) throw std::runtime_error(Lang::T("更新一覧またはDLLを取得できません。接続を確認してください。", "Cannot get the update list or DLL. Check your connection."));
+        !WinHttpReceiveResponse(request.value, nullptr)) throw std::runtime_error(Lang::T("更新一覧またはOriginXのファイルを取得できません。接続を確認してください。", "Cannot get the update list or OriginX's files. Check your connection."));
     DWORD status = 0, size = sizeof status;
     if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) || status != 200)
         throw std::runtime_error(Lang::T("更新配布先から取得できません。HTTP ", "Cannot download from the update source. HTTP ") + std::to_string(status) + Lang::T("（未公開の場合もあります）。", " (it may not be published yet)."));

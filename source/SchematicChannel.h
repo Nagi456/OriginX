@@ -1,10 +1,11 @@
 #pragma once
 // Schematic: the HUD says which file to show and where, the DLL says how far it is (design 2026-11-17 §5; the DLL reads
 // the file itself, so only its path goes over).
-// Own mapping (MyClient.Schematic.v2.<pid>, the DLL creates it), so an older DLL or HUD only loses this feature.
+// Own mapping (MyClient.Schematic.v3.<pid>, the DLL creates it), so an older DLL or HUD only loses this feature.
 //   HUD -> DLL: wantedAt (the module is on; refreshed every HUD tick, stale after WantedMs) and `want`.
 //   DLL -> HUD: `now` and `placed`, a few times a second.
 // v2 (test347): what stands in the world, compared with the schematic; what the player carries (`held`).
+// v3 (test357): the turn, one layer or all under it, hidden; how big it is and which layer shows.
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -18,7 +19,7 @@
 #include <vector>
 
 namespace MyClientSchematic {
-constexpr std::uint32_t Magic = 0x4d435343, Version = 2;   // "MCSC"
+constexpr std::uint32_t Magic = 0x4d435343, Version = 3;   // "MCSC"
 constexpr std::uint64_t WantedMs = 1000, StaleMs = 2000;
 constexpr int MaxPathChars = 520, MaxKinds = 4096, MaxHeld = 256;   // MaxKinds: as many as SchematicFile.h reads (MaxPalette)
 
@@ -26,8 +27,10 @@ struct Request {
     std::uint32_t load;            // goes up for each Load (0 = nothing to show): the file is read again
     std::int32_t x, y, z;          // where its lowest corner stands
     std::uint32_t mirror;          // 0 none, 1 X, 2 Z
-    std::uint32_t rotation;        // not used yet: always 0
-    std::uint32_t layerOnly;       // only the layer at the player's feet
+    std::uint32_t rotation;        // quarters, clockwise seen from above, after the mirror
+    std::int32_t layer;            // 0 all, -1 the one at the player's feet, 1.. counted from the lowest
+    std::uint32_t below;           // with a layer: what is under it too
+    std::uint32_t hidden;          // read and compared, but not drawn
     std::uint32_t opacity;         // percent
     char16_t path[MaxPathChars];   // the file, whole path
 };
@@ -44,6 +47,8 @@ struct Status {
     std::uint32_t inWorld;         // the feet are known
     std::uint32_t compared;        // cells of the schematic whose place in the world was looked at; of those:
     std::uint32_t right, turned, wrong;
+    std::int32_t sizeX, sizeY, sizeZ;   // of the file, as it was saved; 0 = not read yet
+    std::int32_t feetLayer;        // the layer the feet are in, from 1; 0 = above or below the schematic
 };
 struct Held {                      // an item the player carries, shulker boxes included
     char name[44];                 // without "minecraft:"
@@ -59,9 +64,9 @@ struct Shared {
     std::uint32_t heldCount, pad2;
     Held held[MaxHeld];
 };
-static_assert(sizeof(Request) == 1072 && sizeof(Status) == 72 && sizeof(Held) == 48 && sizeof(Shared) == 1184 + 4 * MaxKinds + 48 * MaxHeld);
-static_assert(offsetof(Shared, want) == 24 && offsetof(Shared, now) == 1096 && offsetof(Shared, placedLoad) == 1168 && offsetof(Shared, placed) == 1176 &&
-              offsetof(Shared, heldCount) == 17560 && offsetof(Shared, held) == 17568);
+static_assert(sizeof(Request) == 1080 && sizeof(Status) == 88 && sizeof(Held) == 48 && sizeof(Shared) == 1208 + 4 * MaxKinds + 48 * MaxHeld);
+static_assert(offsetof(Shared, want) == 24 && offsetof(Shared, now) == 1104 && offsetof(Shared, placedLoad) == 1192 && offsetof(Shared, placed) == 1200 &&
+              offsetof(Shared, heldCount) == 17584 && offsetof(Shared, held) == 17592);
 static_assert(std::is_trivially_copyable<Shared>::value);
 
 inline bool Valid(const Shared& data, std::uint32_t pid)
@@ -126,7 +131,8 @@ inline Request Clean(Request r)
     r.z = std::clamp(r.z, -30000000, 30000000);
     r.y = std::clamp(r.y, -4096, 4096);
     if (r.mirror > 2) r.mirror = 0;
-    r.rotation = 0;
+    r.rotation &= 3;
+    if (r.layer < -1) r.layer = 0;
     r.opacity = std::clamp<std::uint32_t>(r.opacity, 10, 100);
     return r;
 }
@@ -159,7 +165,7 @@ public:
     bool Open(DWORD pid, bool producer)
     {
         Close();
-        const auto name = L"Local\\MyClient.Schematic.v2." + std::to_wstring(pid);
+        const auto name = L"Local\\MyClient.Schematic.v3." + std::to_wstring(pid);
         mutex_ = producer ? CreateMutexW(nullptr, FALSE, (name + L".Lock").c_str())
                           : OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, (name + L".Lock").c_str());
         if (!mutex_) return false;

@@ -17,9 +17,9 @@
 |---|---|---|
 | 6 | schema 1 | PartyAutoAccept は共有に含めない（サーバーの動きに関わる自動化。AutoRq と同じ扱い） |
 
-廃止した番号：まだ無い。
+廃止した番号：23（`mod.menu_sounds`、2026-12-25。Menu Sounds の機能を消した。前のコードに入っていても読み飛ばすだけで、知らせない）。
 
-## 項目（162 個）
+## 項目（161 個）
 
 | 番号 | key | カテゴリ | min | max | step |
 |---|---|---|---|---|---|
@@ -44,7 +44,6 @@
 | 20 | `mod.hitbox` | Modules | 0 | 1 | 1 |
 | 21 | `mod.nick` | Modules | 0 | 1 | 1 |
 | 22 | `mod.replay` | Modules | 0 | 1 | 1 |
-| 23 | `mod.menu_sounds` | Modules | 0 | 1 | 1 |
 | 24 | `mod.lite` | Modules | 0 | 1 | 1 |
 | 25 | `mod.fast_inventory` | Modules | 0 | 1 | 1 |
 | 26 | `mod.left_hand` | Modules | 0 | 1 | 1 |
@@ -78,6 +77,8 @@
 | 54 | `mod.camera_tilt` | Modules | 0 | 1 | 1 |
 | 55 | `mod.schematic` | Modules | 0 | 1 | 1 |
 | 56 | `mod.inventory_hud` | Modules | 0 | 1 | 1 |
+| 57 | `mod.connected_glass` | Modules | 0 | 1 | 1 |
+| 58 | `mod.home_screen` | Modules | 0 | 1 | 1 |
 | 104 | `hud.keystrokes.x` | Hud | 0 | 10000 | 1 |
 | 105 | `hud.keystrokes.y` | Hud | 0 | 10000 | 1 |
 | 106 | `hud.keystrokes.scale` | Hud | 50 | 300 | 1 |
@@ -159,6 +160,7 @@
 | 312 | `theme.custom2.h` | Theme | 0 | 359 | 1 |
 | 313 | `theme.custom2.s` | Theme | 0 | 100 | 1 |
 | 314 | `theme.custom2.v` | Theme | 0 | 100 | 1 |
+| 315 | `theme.hud_style` | Theme | 0 | 1 | 1 |
 | 400 | `lite.clouds` | Lite | 0 | 1 | 1 |
 | 401 | `lite.sky` | Lite | 0 | 1 | 1 |
 | 402 | `lite.fog` | Lite | 0 | 1 | 1 |

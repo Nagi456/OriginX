@@ -23,6 +23,10 @@ export interface Env {
   DEVELOPER_ROLE_ID?: string;
   // The public launch day (ISO date, e.g. 2027-01-01): founder within 90 days of it, supporter cape after. Empty: not given automatically.
   PUBLIC_LAUNCH_DATE?: string;
+  // Discord channel (seen only by the author) where new PCs are approved (pass.ts). Empty: nobody can be asked.
+  APPROVAL_CHANNEL_ID?: string;
+  // "yes": early and test lists only for a PC with a pass that names them. Not before every tester has launcher 68.
+  PASS_REQUIRED?: string;
   CLIENT_ID: string;
   PUBLIC_KEY: string;
   SITE_URL: string;

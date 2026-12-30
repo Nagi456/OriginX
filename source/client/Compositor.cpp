@@ -26,12 +26,14 @@
 #include "CursorSpriteChannel.h"
 #include "FrameGen.h"
 #include "FrameGenPacing.h"
+#include "FrameSampler.h"
 #include "FeatureData.h"
 #include "PresentPolicy.h"
 #include "../CapturePresent.h"
+#include "../QueueSteps.h"
+#include "../PictureReturn.h"
 #include "../ScreenWatch.h"
 #include "ResizeWait.h"
-#include "../FrameSteps.h"
 #include "OwnHook.h"
 #include "../MotionBlur.h"
 #include "../Bottleneck.h"
@@ -75,7 +77,7 @@ using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, con
 using ResizeFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 using Resize1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
-using QueueFenceFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);   // test302: Signal / Wait
+using QueueFenceFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);   // Signal / Wait
 using GetBufferFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, REFIID, void**);
 using BufferIndexFn = UINT(STDMETHODCALLTYPE*)(IDXGISwapChain3*);
 using LatencyObjectFn = HANDLE(STDMETHODCALLTYPE*)(IDXGISwapChain2*);
@@ -144,11 +146,10 @@ void NotePresentResult(IDXGISwapChain* swap, const char* method, UINT flags, HRE
     }
 }
 
-// test257: the game's swap chain may present on OriginX's own queue (PresentQueueFor below); its presents are then
-// ordered after the game's queue and the game's queue after them (PresentPolicy.h PresentSignals).
 void BeforeChainPresent(IDXGISwapChain* swap, UINT flags);
 void AfterChainPresent(IDXGISwapChain* swap, UINT flags);
-thread_local int chainPresentDepth = 0;   // DXGI's Present may call Present1: only the outer call is ordered
+void MarkStep(MyClientQueueSteps::Step step);   // test352
+thread_local int chainPresentDepth = 0;   // DXGI's Present may call Present1: only the outer call is marked
 struct ChainPresentScope {
     IDXGISwapChain* swap;
     UINT flags;
@@ -183,8 +184,8 @@ HRESULT CallResize1(Args... args) {
 }
 
 void* executeTarget = nullptr; ExecuteFn executeOrig = nullptr;
-void* signalTarget = nullptr; QueueFenceFn signalOrig = nullptr;   // test302: ID3D12CommandQueue::Signal (diagnostics)
-void* waitTarget = nullptr; QueueFenceFn waitOrig = nullptr;       // test302: ID3D12CommandQueue::Wait (diagnostics)
+void* signalTarget = nullptr; QueueFenceFn signalOrig = nullptr;   // test352: ID3D12CommandQueue::Signal (diagnostics)
+void* waitTarget = nullptr; QueueFenceFn waitOrig = nullptr;       // test352, test361: ID3D12CommandQueue::Wait
 void* getBufferTarget = nullptr; GetBufferFn getBufferOrig = nullptr;
 void* indexTarget = nullptr; BufferIndexFn indexOrig = nullptr;
 bool proxyHooks = false;                    // both GetBuffer and GetCurrentBackBufferIndex are hooked
@@ -195,153 +196,47 @@ void* createHwndTarget = nullptr; CreateHwndFn createHwndOrig = nullptr;
 void* createCoreTarget = nullptr; CreateCoreFn createCoreOrig = nullptr;
 void* createCompTarget = nullptr; CreateCompFn createCompOrig = nullptr;
 bool tearingSupported = false;              // the system can present with tearing (IDXGIFactory5)
-std::atomic<uint32_t> tearingChains{0};     // game swap chains made with ALLOW_TEARING added by us
 
 std::atomic<ID3D12CommandQueue*> gameQueue{nullptr};
 std::atomic<bool> enabled{false};
 std::mutex renderMutex;   // Present / ResizeBuffers may come from different threads
 
-// ---- test257: the game's swap chain presents on OriginX's own queue (PresentPolicy.h PresentSignals) ----
-// A D3D12 Present that waits for the display holds the queue it is on. On the game's queue that held the game's own
-// drawing too, so the mailbox (test256) left the game at the display's rate (139 FPS). The chain is made on this queue
-// instead; OriginX's drawing stays on the game's queue, and the two are put in order around every present.
-struct PresentQueue {
-    std::mutex mutex;
-    ComPtr<ID3D12CommandQueue> queue;        // OriginX's queue the chain presents on
-    ComPtr<ID3D12CommandQueue> game;         // the game's queue it was made for
-    ComPtr<ID3D12Fence> toPresent, toGame;   // game queue -> present queue, present queue -> game queue
-    uint64_t toPresentValue = 0, toGameValue = 0;
-    HANDLE event = nullptr;
-    MyClientPresentation::PresentSignals signals;
-    IDXGISwapChain* chain = nullptr;         // identity only: the game chain made on `queue`
-    bool refused = false;                    // it failed once: chains are made on the game's queue from then on
-};
-PresentQueue presentQueue;
 void Info(const std::string& text);
 void Warn(const std::string& text);
-thread_local bool mailboxPresenterThread = false;   // the mailbox presenter: the game's queue does not wait for its presents
-
-void RefusePresentQueue(const std::string& why) {
-    {
-        std::lock_guard guard(presentQueue.mutex);
-        if (presentQueue.refused) return;
-        presentQueue.refused = true;
+// ---- test361: is the swap chain's next picture back from Windows? (PictureReturn.h) ----
+struct PictureReturns {
+    std::mutex mutex;                     // both below; no DXGI call under it (dxgi.dll puts its Wait in under its own lock)
+    MyClientPictureReturn::Gate gate;
+    ComPtr<ID3D12Fence> fence;            // dxgi.dll's: counts up as Windows gives the pictures back
+} pictureReturns;
+void NotePictureWait(ID3D12Fence* fence, uint64_t value) {
+    ComPtr<ID3D12Fence> other;            // let go after the lock
+    std::lock_guard guard(pictureReturns.mutex);
+    if (pictureReturns.fence.Get() != fence) {   // the first one, or a new swap chain
+        other = fence;
+        other.Swap(pictureReturns.fence);
+        pictureReturns.gate = {};
     }
-    Info("Present queue: " + why + ".");
+    pictureReturns.gate.Waited(value);
 }
-// test262 (2026-12-16): skipping this queue while OBS ran did not help (still ~200 ms waits on the game's queue),
-// so the queue is not the cause; test263 measures each stage instead.
-// test273 (author 2026-12-16): test272 kept the chain on the game's own queue while OBS ran and play was smooth at
-// 270-411 FPS (with OriginX's queue OBS's capture stalled ~500 ms). The queue is chosen when the chain is made, so OBS
-// started later could not be helped; the chain now always stays on the game's own queue, as in vanilla.
-// OriginX's queue for a chain the game makes on `device`, or null (not a D3D12 direct queue, or it cannot be made).
-ID3D12CommandQueue* PresentQueueFor(IUnknown* device) {
-    if (device) {
-        RefusePresentQueue("the game's swap chain stays on the game's own queue (test273; OBS's capture stalled with OriginX's)");
-        return nullptr;
-    }
-    ComPtr<ID3D12CommandQueue> game;
-    if (!device || FAILED(device->QueryInterface(IID_PPV_ARGS(&game))) || !game ||
-        game->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return nullptr;
-    std::string failure;
-    {
-        std::lock_guard guard(presentQueue.mutex);
-        if (presentQueue.refused) return nullptr;
-        if (presentQueue.queue && presentQueue.game.Get() == game.Get()) return presentQueue.queue.Get();
-        ComPtr<ID3D12Device> dev;
-        ComPtr<ID3D12CommandQueue> queue;
-        ComPtr<ID3D12Fence> toPresent, toGame;
-        D3D12_COMMAND_QUEUE_DESC desc{};
-        desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        // Same priority as the game's own queue (test260). test257-259 used HIGH; with OBS game capture the
-        // presents on that queue finished only every ~45 ms (22 FPS shown, author 2026-12-15).
-        desc.Priority = game->GetDesc().Priority;
-        desc.NodeMask = game->GetDesc().NodeMask;
-        if (FAILED(game->GetDevice(IID_PPV_ARGS(&dev))) || !dev) failure = "the game's device could not be read";
-        if (failure.empty() && FAILED(dev->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)))) {
-            desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-            if (FAILED(dev->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue))) || !queue) failure = "its queue could not be made";
-        }
-        if (failure.empty()) MyClientLog::Get().info("Present queue: priority {} (the game's queue: {}).", desc.Priority, game->GetDesc().Priority);
-        if (failure.empty() && (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&toPresent))) ||
-                                FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&toGame)))))
-            failure = "its fences could not be made";
-        if (failure.empty() && !presentQueue.event && !(presentQueue.event = CreateEventW(nullptr, FALSE, FALSE, nullptr)))
-            failure = "its event could not be made";
-        if (failure.empty()) {
-            queue->SetName(L"OriginX present queue");
-            presentQueue.queue = queue;
-            presentQueue.game = game;
-            presentQueue.toPresent = toPresent;
-            presentQueue.toGame = toGame;
-            presentQueue.toPresentValue = presentQueue.toGameValue = 0;
-            presentQueue.signals = {};
-            presentQueue.chain = nullptr;
-            return queue.Get();
-        }
-    }
-    RefusePresentQueue(failure);
-    return nullptr;
+void ForgetPictureReturns() {
+    ComPtr<ID3D12Fence> old;
+    std::lock_guard guard(pictureReturns.mutex);
+    old.Swap(pictureReturns.fence);
+    pictureReturns.gate = {};
 }
-// Before a present on the chain made on OriginX's queue: that queue waits until the game's queue has done everything
-// submitted so far (the game's frame, OriginX's copy and HUD).
+// Around every present of the game's chain: marks for the stops' log line, and one more picture handed to Windows.
 void BeforeChainPresent(IDXGISwapChain* swap, UINT flags) {
     if (!swap || (flags & DXGI_PRESENT_TEST)) return;
-    std::lock_guard guard(presentQueue.mutex);
-    if (swap != presentQueue.chain) return;
-    if (SUCCEEDED(presentQueue.game->Signal(presentQueue.toPresent.Get(), ++presentQueue.toPresentValue)))
-        presentQueue.queue->Wait(presentQueue.toPresent.Get(), presentQueue.toPresentValue);
+    if (swap == gamePresentationChain.load()) MarkStep(MyClientQueueSteps::Step::Ours);
 }
-// After it: the game's queue waits for this present (as on one queue), or behind the mailbox presenter only for the
-// present two back, so the game's drawing never waits for the display.
 void AfterChainPresent(IDXGISwapChain* swap, UINT flags) {
     if (!swap || (flags & DXGI_PRESENT_TEST)) return;
-    std::lock_guard guard(presentQueue.mutex);
-    if (swap != presentQueue.chain) return;
-    if (FAILED(presentQueue.queue->Signal(presentQueue.toGame.Get(), ++presentQueue.toGameValue))) return;
-    presentQueue.signals.Push(presentQueue.toGameValue);
-    if (const uint64_t wait = presentQueue.signals.GameWaits(mailboxPresenterThread))
-        presentQueue.game->Wait(presentQueue.toGame.Get(), wait);
-}
-// Everything on OriginX's queue is done (before a resize releases the back buffers). False after a second.
-bool FlushPresentQueue() {
-    std::lock_guard guard(presentQueue.mutex);
-    if (!presentQueue.queue || !presentQueue.chain) return true;
-    const uint64_t value = ++presentQueue.toGameValue;
-    if (FAILED(presentQueue.queue->Signal(presentQueue.toGame.Get(), value))) return false;
-    presentQueue.signals.Push(value);
-    if (presentQueue.toGame->GetCompletedValue() >= value) return true;
-    if (SUCCEEDED(presentQueue.toGame->SetEventOnCompletion(value, presentQueue.event))) WaitForSingleObject(presentQueue.event, 1000);
-    return presentQueue.toGame->GetCompletedValue() >= value;
-}
-// The queue for OriginX's work on the back buffers of `swap` (copying the game's frame in, the HUD, Frame Generation,
-// the replay capture). test258: test257 kept that work on the game's queue while the chain presented on OriginX's, and
-// the first Present removed the device (0x887A0005): a chain's back buffers are only touched by the queue it presents
-// on, as FSR3 and DLSS-FG do. So for the chain made on OriginX's queue this is that queue, first made to wait for
-// everything the game submitted so far (its frame in the copies of the back buffers); otherwise the game's queue.
-ID3D12CommandQueue* DrawQueue(IDXGISwapChain* swap) {
-    {
-        std::lock_guard guard(presentQueue.mutex);
-        if (swap && swap == presentQueue.chain && presentQueue.queue) {
-            if (SUCCEEDED(presentQueue.game->Signal(presentQueue.toPresent.Get(), ++presentQueue.toPresentValue)))
-                presentQueue.queue->Wait(presentQueue.toPresent.Get(), presentQueue.toPresentValue);
-            return presentQueue.queue.Get();
-        }
+    if (swap == gamePresentationChain.load()) {
+        MarkStep(MyClientQueueSteps::Step::Handover);
+        std::lock_guard guard(pictureReturns.mutex);
+        pictureReturns.gate.Presented();
     }
-    return gameQueue.load();
-}
-// A point on OriginX's queue after the work queued there so far (0 when the chain is on the game's queue): the game's
-// queue can wait for it before it writes a texture that work reads.
-uint64_t MarkPresentQueue(IDXGISwapChain* swap) {
-    std::lock_guard guard(presentQueue.mutex);
-    if (!swap || swap != presentQueue.chain || !presentQueue.queue) return 0;
-    const uint64_t value = ++presentQueue.toGameValue;
-    return SUCCEEDED(presentQueue.queue->Signal(presentQueue.toGame.Get(), value)) ? value : 0;
-}
-void GameQueueWaits(uint64_t value) {
-    if (!value) return;
-    std::lock_guard guard(presentQueue.mutex);
-    if (presentQueue.game && presentQueue.toGame) presentQueue.game->Wait(presentQueue.toGame.Get(), value);
 }
 
 // ---- inputs ----
@@ -508,41 +403,13 @@ Proxy* FindProxy(IDXGISwapChain* swap) {
         if (p.swap == swap) return &p;
     return nullptr;
 }
-namespace scaleprobe { void Invalidate(const char* why) noexcept; }
-void ReportQueueCounts();   // test302
-void ReportQueueEvents(double from, double to);   // test302
 void ForgetProxies(IDXGISwapChain* swap) {
-    scaleprobe::Invalidate("swap chain replaced");
+    ForgetPictureReturns();
     std::lock_guard guard(proxyMutex);
     for (size_t i = 0; i < proxies.size(); i++)
         if (proxies[i].swap == swap) { proxies.erase(proxies.begin() + static_cast<std::ptrdiff_t>(i)); return; }
 }
 
-// ---- Frame steps (test333, log only: docs/superpowers/specs/2026-12-02-resolution-scale-design.md) ----
-// Once per game start, 15 s after entering a world, one game frame is written to the log in the order the GPU runs it
-// (FrameSteps.h says how to read it), to learn where the world ends and the game's own UI begins. The command list
-// hooks are put in for that frame only and taken out again; never while OBS or Discord capture the game.
-// Rules (PR #453 review): a detour always calls the game's function exactly once, whatever the recording does; every
-// recording step runs inside try/catch and a failure only drops an entry. Nothing here changes what is drawn.
-namespace scaleprobe {
-using List = ID3D12GraphicsCommandList;
-using Step = MyClientFrameSteps::Step;
-struct Fn { int slot; void* target = nullptr; void* orig = nullptr; };   // ID3D12GraphicsCommandList's table
-Fn fnReset{10}, fnDraw{12}, fnDrawIndexed{13}, fnDispatch{14}, fnCopyRegion{16}, fnCopy{17}, fnResolve{19}, fnViewports{21},
-    fnBarrier{26}, fnTargets{46}, fnClearDepth{47}, fnIndirect{59};
-Fn* const kFns[] = {&fnReset, &fnDraw, &fnDrawIndexed, &fnDispatch, &fnCopyRegion, &fnCopy, &fnResolve, &fnViewports,
-                    &fnBarrier, &fnTargets, &fnClearDepth, &fnIndirect};
-Fn fnPass{68};   // ID3D12GraphicsCommandList4::BeginRenderPass
-
-// 0 idle, 1 recording command lists (the frames before), 2 also collecting what the game's queue runs (the frame)
-std::atomic<int> phase{0};
-std::atomic<uint32_t> epoch{0};       // bumped by Invalidate: a sample of an older epoch is dropped
-std::atomic<int> submitting{0};       // game-queue ExecuteCommandLists running now (two at once: order not certain)
-std::atomic<uint64_t> worldAt{0};     // last SetMatrices (the game draws a world)
-// GetBuffer on the game's swap chain from outside OriginX (author 2026-12-15: the game stalled ~500 ms every few
-// seconds only while OBS was open; a capture tool that keeps starting over asks for the buffers again each time).
-std::atomic<unsigned> bufferCalls{0};
-std::atomic<void*> bufferCaller{nullptr};
 // Capture and overlay tools loaded into the game, by their hook DLLs.
 std::string CaptureModules() {
     static const wchar_t* const kNames[] = {L"graphics-hook64.dll", L"DiscordHook64.dll", L"GameOverlayRenderer64.dll",
@@ -555,29 +422,6 @@ std::string CaptureModules() {
     }
     return out.empty() ? "none" : out;
 }
-std::string ModuleOf(void* address) {
-    HMODULE module = nullptr;
-    wchar_t path[MAX_PATH] = {};
-    if (!address || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                        reinterpret_cast<LPCWSTR>(address), &module) ||
-        !GetModuleFileNameW(module, path, MAX_PATH))
-        return "unknown";
-    const wchar_t* base = wcsrchr(path, L'\\');
-    std::string out;
-    for (const wchar_t* c = base ? base + 1 : path; *c; ++c) out += static_cast<char>(*c);
-    return out;
-}
-struct ListRec { bool fromReset = false; std::vector<Step> steps; };
-constexpr size_t kListCap = 20000, kFrameCap = 200000;
-std::mutex mutex;                     // everything below
-std::unordered_map<ID3D12CommandList*, ListRec> lists;
-std::vector<Step> frame;
-std::unordered_map<const void*, uint32_t> textures;   // identity only, never dereferenced
-std::unordered_map<SIZE_T, uint32_t> viewIds;         // render target descriptor -> small id
-std::vector<const void*> screens;                     // OriginX's back-buffer proxies
-unsigned partial = 0, untracked = 0, otherQueue = 0, together = 0, dropped = 0;
-uint32_t sampleEpoch = 0;
-
 bool FromOriginX(void* returnAddress) {
     static const auto range = [] {
         HMODULE self = nullptr;
@@ -602,249 +446,6 @@ bool FromGame(void* returnAddress) {
     const auto at = reinterpret_cast<uintptr_t>(returnAddress);
     return at >= range.first && at < range.second;
 }
-bool Recording(void* caller) { return phase.load(std::memory_order_relaxed) && !FromOriginX(caller); }
-// Runs `add(steps)` on the list's record. Never throws.
-template <class Add> void Note(ID3D12CommandList* list, Add&& add) noexcept {
-    try {
-        std::lock_guard guard(mutex);
-        if (!phase.load() || sampleEpoch != epoch.load()) return;
-        ListRec& rec = lists[list];
-        if (rec.steps.size() >= kListCap) { ++dropped; return; }
-        add(rec.steps);
-    } catch (...) {}
-}
-// mutex held
-uint32_t TextureId(const void* res) { return textures.emplace(res, static_cast<uint32_t>(textures.size() + 1)).first->second; }
-bool IsScreen(const void* res) { return std::find(screens.begin(), screens.end(), res) != screens.end(); }
-void AddCopy(std::vector<Step>& steps, ID3D12Resource* from, ID3D12Resource* to) {
-    if (!from || !to) return;
-    Step s = Step::Copy(TextureId(from), TextureId(to));
-    s.screenA = IsScreen(from); s.screenB = IsScreen(to);
-    steps.push_back(s);
-}
-
-// Drops a running sample (resize, new chain, stop). Any thread. The hooks go out at the next Present.
-void Invalidate(const char* why) noexcept {
-    epoch.fetch_add(1);
-    if (phase.exchange(0) == 0) return;
-    try { Info(std::string("Frame steps (test333): sample dropped (") + why + ")."); } catch (...) {}
-}
-
-HRESULT STDMETHODCALLTYPE ResetDetour(List* list, ID3D12CommandAllocator* alloc, ID3D12PipelineState* state) {
-    if (Recording(_ReturnAddress())) {
-        try {
-            std::lock_guard guard(mutex);
-            ListRec& rec = lists[list];   // a fresh record from the start of the list
-            rec.steps.clear();
-            rec.fromReset = true;
-        } catch (...) {}
-    }
-    return reinterpret_cast<decltype(&ResetDetour)>(fnReset.orig)(list, alloc, state);
-}
-void STDMETHODCALLTYPE DrawDetour(List* list, UINT vertices, UINT instances, UINT first, UINT firstInstance) {
-    if (Recording(_ReturnAddress())) Note(list, [&](auto& s) { s.push_back(Step::Draw(uint64_t(vertices) * instances)); });
-    reinterpret_cast<decltype(&DrawDetour)>(fnDraw.orig)(list, vertices, instances, first, firstInstance);
-}
-void STDMETHODCALLTYPE DrawIndexedDetour(List* list, UINT indices, UINT instances, UINT first, INT base, UINT firstInstance) {
-    if (Recording(_ReturnAddress())) Note(list, [&](auto& s) { s.push_back(Step::Draw(uint64_t(indices) * instances)); });
-    reinterpret_cast<decltype(&DrawIndexedDetour)>(fnDrawIndexed.orig)(list, indices, instances, first, base, firstInstance);
-}
-void STDMETHODCALLTYPE DispatchDetour(List* list, UINT x, UINT y, UINT z) {
-    if (Recording(_ReturnAddress())) Note(list, [&](auto& s) { s.push_back(Step::Compute()); });
-    reinterpret_cast<decltype(&DispatchDetour)>(fnDispatch.orig)(list, x, y, z);
-}
-void STDMETHODCALLTYPE CopyRegionDetour(List* list, const D3D12_TEXTURE_COPY_LOCATION* to, UINT x, UINT y, UINT z,
-                                        const D3D12_TEXTURE_COPY_LOCATION* from, const D3D12_BOX* box) {
-    if (to && from && to->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && from->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
-        Recording(_ReturnAddress()))
-        Note(list, [&](auto& s) { AddCopy(s, from->pResource, to->pResource); });
-    reinterpret_cast<decltype(&CopyRegionDetour)>(fnCopyRegion.orig)(list, to, x, y, z, from, box);
-}
-void STDMETHODCALLTYPE CopyDetour(List* list, ID3D12Resource* to, ID3D12Resource* from) {
-    if (Recording(_ReturnAddress())) Note(list, [&](auto& s) { AddCopy(s, from, to); });
-    reinterpret_cast<decltype(&CopyDetour)>(fnCopy.orig)(list, to, from);
-}
-void STDMETHODCALLTYPE ResolveDetour(List* list, ID3D12Resource* to, UINT toSub, ID3D12Resource* from, UINT fromSub, DXGI_FORMAT format) {
-    if (Recording(_ReturnAddress())) Note(list, [&](auto& s) { AddCopy(s, from, to); });
-    reinterpret_cast<decltype(&ResolveDetour)>(fnResolve.orig)(list, to, toSub, from, fromSub, format);
-}
-void STDMETHODCALLTYPE ViewportsDetour(List* list, UINT count, const D3D12_VIEWPORT* v) {
-    if (count && v && Recording(_ReturnAddress()))
-        Note(list, [&](auto& s) { s.push_back(Step::Viewport(static_cast<uint32_t>(v->Width), static_cast<uint32_t>(v->Height))); });
-    reinterpret_cast<decltype(&ViewportsDetour)>(fnViewports.orig)(list, count, v);
-}
-const char* UseName(D3D12_RESOURCE_STATES state) {
-    if (state == D3D12_RESOURCE_STATE_PRESENT) return "present";
-    if (state & D3D12_RESOURCE_STATE_RENDER_TARGET) return "rt";
-    if (state & D3D12_RESOURCE_STATE_DEPTH_WRITE) return "depth";
-    if (state & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) return "read";
-    if (state & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) return "uav";
-    if (state & D3D12_RESOURCE_STATE_COPY_SOURCE) return "copysrc";
-    if (state & D3D12_RESOURCE_STATE_COPY_DEST) return "copydst";
-    return "other";
-}
-void STDMETHODCALLTYPE BarrierDetour(List* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
-    if (barriers && Recording(_ReturnAddress()))
-        Note(list, [&](auto& s) {
-            for (UINT i = 0; i < count; i++) {
-                const auto& t = barriers[i].Transition;
-                if (barriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !t.pResource) continue;
-                const D3D12_RESOURCE_DESC desc = t.pResource->GetDesc();
-                if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width < 256) continue;   // the big pictures only
-                Step u = Step::Use(TextureId(t.pResource), static_cast<uint32_t>(desc.Width), desc.Height, UseName(t.StateAfter));
-                u.screenA = IsScreen(t.pResource);
-                s.push_back(u);
-            }
-        });
-    reinterpret_cast<decltype(&BarrierDetour)>(fnBarrier.orig)(list, count, barriers);
-}
-void AddTarget(std::vector<Step>& steps, SIZE_T view, bool depth) {
-    const uint32_t id = view ? viewIds.emplace(view, static_cast<uint32_t>(viewIds.size() + 1)).first->second : 0;   // 0 = depth only
-    steps.push_back(Step::Target(id, depth));
-}
-void STDMETHODCALLTYPE TargetsDetour(List* list, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* views, BOOL range,
-                                     const D3D12_CPU_DESCRIPTOR_HANDLE* depth) {
-    if (Recording(_ReturnAddress())) Note(list, [&](auto& s) { AddTarget(s, count && views ? views[0].ptr : 0, depth != nullptr); });
-    reinterpret_cast<decltype(&TargetsDetour)>(fnTargets.orig)(list, count, views, range, depth);
-}
-void STDMETHODCALLTYPE ClearDepthDetour(List* list, D3D12_CPU_DESCRIPTOR_HANDLE view, D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil,
-                                        UINT rects, const D3D12_RECT* rect) {
-    if ((flags & D3D12_CLEAR_FLAG_DEPTH) && Recording(_ReturnAddress())) Note(list, [&](auto& s) { s.push_back(Step::ClearDepth()); });
-    reinterpret_cast<decltype(&ClearDepthDetour)>(fnClearDepth.orig)(list, view, flags, depth, stencil, rects, rect);
-}
-void STDMETHODCALLTYPE IndirectDetour(List* list, ID3D12CommandSignature* signature, UINT most, ID3D12Resource* args, UINT64 at,
-                                      ID3D12Resource* counter, UINT64 counterAt) {
-    if (Recording(_ReturnAddress())) Note(list, [&](auto& s) { s.push_back(Step::Indirect(most)); });
-    reinterpret_cast<decltype(&IndirectDetour)>(fnIndirect.orig)(list, signature, most, args, at, counter, counterAt);
-}
-void STDMETHODCALLTYPE PassDetour(ID3D12GraphicsCommandList4* list, UINT count, const D3D12_RENDER_PASS_RENDER_TARGET_DESC* rts,
-                                  const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* depth, D3D12_RENDER_PASS_FLAGS flags) {
-    if (Recording(_ReturnAddress()))
-        Note(list, [&](auto& s) {
-            if (depth && depth->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) s.push_back(Step::ClearDepth());
-            AddTarget(s, count && rts ? rts[0].cpuDescriptor.ptr : 0, depth != nullptr);
-        });
-    reinterpret_cast<decltype(&PassDetour)>(fnPass.orig)(list, count, rts, depth, flags);
-}
-
-// Any queue runs `run` (ExecuteDetour, before the real call). On the game's queue while collecting, the lists' records
-// join the frame in this order; lists run in the frames before are only consumed. OriginX's own lists are left out.
-void Executed(bool gameQueueRun, UINT count, ID3D12CommandList* const* run, void* caller) noexcept {
-    if (!phase.load(std::memory_order_relaxed) || !run || FromOriginX(caller)) return;
-    const bool alone = submitting.fetch_add(1) == 0;
-    try {
-        std::lock_guard guard(mutex);
-        const bool collecting = phase.load() == 2 && sampleEpoch == epoch.load();
-        if (collecting && gameQueueRun && !alone) ++together;
-        for (UINT i = 0; i < count; i++) {
-            const auto it = lists.find(run[i]);
-            if (it == lists.end()) { if (collecting && gameQueueRun) ++untracked; continue; }
-            if (collecting && !gameQueueRun) ++otherQueue;
-            if (collecting && gameQueueRun) {
-                if (!it->second.fromReset) ++partial;
-                frame.push_back(Step::ListStart());
-                if (frame.size() + it->second.steps.size() > kFrameCap) ++dropped;
-                else frame.insert(frame.end(), it->second.steps.begin(), it->second.steps.end());
-            }
-            lists.erase(it);
-        }
-    } catch (...) {}
-    submitting.fetch_sub(1);
-}
-
-// The proxies of the game's swap chain now (identity only).
-std::vector<const void*> ProxySnapshot() {
-    std::vector<const void*> out;
-    std::lock_guard guard(proxyMutex);
-    if (Proxy* p = FindProxy(gamePresentationChain.load()))
-        for (const auto& b : p->buffers) out.push_back(b.Get());
-    return out;
-}
-bool PutIn() {
-    void* const detours[] = {reinterpret_cast<void*>(&ResetDetour), reinterpret_cast<void*>(&DrawDetour), reinterpret_cast<void*>(&DrawIndexedDetour),
-                             reinterpret_cast<void*>(&DispatchDetour), reinterpret_cast<void*>(&CopyRegionDetour), reinterpret_cast<void*>(&CopyDetour),
-                             reinterpret_cast<void*>(&ResolveDetour), reinterpret_cast<void*>(&ViewportsDetour), reinterpret_cast<void*>(&BarrierDetour),
-                             reinterpret_cast<void*>(&TargetsDetour), reinterpret_cast<void*>(&ClearDepthDetour), reinterpret_cast<void*>(&IndirectDetour)};
-    static_assert(std::size(detours) == std::size(kFns));
-    bool all = true;
-    for (size_t i = 0; i < std::size(kFns); i++)
-        if (MyClientHook::Install(kFns[i]->target, detours[i], &kFns[i]->orig) != 0) { kFns[i]->target = nullptr; all = false; }
-    if (MyClientHook::Install(fnPass.target, reinterpret_cast<void*>(&PassDetour), &fnPass.orig) != 0) { fnPass.target = nullptr; all = false; }
-    return all;
-}
-// Disabled, not removed: a thread may still be inside a detour and return through its trampoline.
-void TakeOut() {
-    for (Fn* f : kFns) MyClientHook::DisableDiagnostic(f->target);
-    MyClientHook::DisableDiagnostic(fnPass.target);
-}
-
-void OnPresentBody(uint64_t now) {
-    static uint64_t worldSince = 0, countedAt = 0;
-    static bool done = false, in = false;
-    static int warm = 0;
-    if (now - countedAt >= 10000) {
-        countedAt = now;
-        static unsigned lastBuffers = 0;
-        static std::string lastModules;
-        const unsigned b = bufferCalls.load();
-        const std::string modules = CaptureModules();
-        if (b != lastBuffers || modules != lastModules)
-            Info("Capture check (10 s): GetBuffer from outside OriginX " + std::to_string(b - lastBuffers) + " times (last by " +
-                 ModuleOf(bufferCaller.load()) + "); capture tools loaded: " + modules + ".");
-        lastBuffers = b; lastModules = modules;
-    }
-    if (done) return;
-    if (in) {
-        const int p = phase.load();
-        if (p == 1) {
-            if (++warm >= 4) phase.store(2);   // lists reset before the hooks went in have been run by now
-            return;
-        }
-        std::vector<Step> taken;
-        std::string gaps;
-        phase.store(0);
-        TakeOut();
-        in = false;
-        done = true;
-        {
-            std::lock_guard guard(mutex);
-            taken.swap(frame);
-            gaps = "lists not seen " + std::to_string(untracked) + ", seen from the middle " + std::to_string(partial) + ", on another queue " +
-                   std::to_string(otherQueue) + ", sent at once " + std::to_string(together) + ", dropped " + std::to_string(dropped);
-            lists.clear(); textures.clear(); viewIds.clear();
-        }
-        if (p != 2) return;   // Invalidate already said why
-        const auto lines = MyClientFrameSteps::Describe(taken);
-        Info("Frame steps (test333): one frame, " + std::to_string(taken.size()) + " steps (" + gaps + "); hooks taken out.");
-        for (size_t i = 0; i < lines.size(); i++) Info("Frame steps (test333) " + std::to_string(i + 1) + ": " + lines[i]);
-        return;
-    }
-    if (!MyClientHudFrame::Fresh(worldAt.load(), now, 250)) { worldSince = 0; return; }
-    if (!worldSince) worldSince = now;
-    if (now - worldSince < 15000) return;
-    if (!fnReset.target || !fnTargets.target) { done = true; return; }
-    if (GetModuleHandleW(L"graphics-hook64.dll") || GetModuleHandleW(L"DiscordHook64.dll")) {
-        done = true;
-        Info("Frame steps (test333): not recorded, a capture tool is on the game.");
-        return;
-    }
-    {
-        std::lock_guard guard(mutex);
-        screens = ProxySnapshot();
-        frame.reserve(8192);
-        sampleEpoch = epoch.load();
-    }
-    in = true;
-    const bool all = PutIn();
-    warm = 0;
-    phase.store(1);
-    if (!all) Warn("Frame steps (test333): some command list hooks could not be put in.");
-}
-// Every game Present (game thread), before anything else of the frame. Never throws.
-void OnPresent() noexcept {
-    try { OnPresentBody(GetTickCount64()); } catch (...) { Invalidate("an error while recording"); }
-}
-}  // namespace scaleprobe
 
 double NowMs();
 std::atomic<unsigned> displayHz{0};
@@ -865,17 +466,13 @@ void NoteGpuWait(const char* site, double startMs, UINT64 wanted, UINT64 complet
 }
 std::atomic<uint64_t> gpuTimeouts{0};
 // GPU waits that timed out (frame skipped, nothing reset or freed), added up since the game started
-// (author 2026-11-20). Called every 10 s by the timing summary; a line is written only when the count
-// went up, or once a minute with the running total.
+// (author 2026-11-20). Called once a minute by the timing summary; a line is written only when the count went up.
 void ReportGpuTimeouts() {
     static uint64_t total = 0;
-    static double lastLine = 0;
     const uint64_t added = gpuTimeouts.exchange(0) + MyClientFrameGen::TakeGpuTimeouts();
     total += added;
-    const double now = NowMs();
-    if (!added && now - lastLine < 60000) return;
-    lastLine = now;
-    Info("GPU timeouts: +" + std::to_string(added) + " in the last 10 s, " + std::to_string(total) + " since start");
+    if (!added) return;
+    Info("GPU timeouts: +" + std::to_string(added) + " in the last minute, " + std::to_string(total) + " since start");
 }
 bool WaitFor(UINT64 value) {
     if (!value) return true;
@@ -1156,10 +753,7 @@ bool Bind(IDXGISwapChain* swap) {
                   static_cast<unsigned>(desc1.Flags), hz);
     Info("In-game drawing ready: " + std::to_string(desc.BufferCount) + " back buffers, " + std::to_string(backWidth) + "x" +
          std::to_string(backHeight) + ", format " + std::to_string(static_cast<int>(backFormat)) +
-         ", tearing " + (boundTearing ? "allowed" : "not allowed") + chainFlags +
-         ((desc1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? "" :
-          !tearingSupported ? " - the system does not support tearing" :
-          tearingChains.load() ? "" : " - the swap chain was made before ALLOW_TEARING could be added") + ".");
+         ", tearing " + (boundTearing ? "allowed" : "not allowed") + chainFlags + ".");
     return true;
 }
 
@@ -1287,7 +881,13 @@ bool Prepare(IDXGISwapChain* swap) {
         // A D3D12 game executes command lists before its first Present; after a few hundred frames
         // without one, the game is drawing with D3D11 and there is nothing to draw into here.
         static int presentsWithoutQueue = 0;
-        if (++presentsWithoutQueue > 600) Fail("finding the game's D3D12 command queue (the game may be using D3D11)", E_NOINTERFACE);
+        if (++presentsWithoutQueue == 60) {
+            static const GUID kDevice11{0xdb6f6ddb, 0xac77, 0x4e88, {0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40}};   // ID3D11Device
+            ComPtr<IUnknown> eleven;
+            if (SUCCEEDED(swap->GetDevice(kDevice11, reinterpret_cast<void**>(eleven.GetAddressOf()))))
+                Warn("Graphics: the game runs on DirectX 11 (see the \"DirectX 12:\" lines at the start of this log).");
+        }
+        if (presentsWithoutQueue > 600) Fail("finding the game's D3D12 command queue (the game may be using D3D11)", E_NOINTERFACE);
         return false;
     }
     if (!device) {
@@ -1384,7 +984,7 @@ void CaptureNow(IDXGISwapChain* swap) {
         if (error.empty() && FAILED(swap->QueryInterface(IID_PPV_ARGS(&swap3)))) error = "the swap chain has no IDXGISwapChain3";
         const UINT index = error.empty() ? RealIndex(swap3.Get()) : 0;
         if (error.empty() && index >= frames.size()) error = "unknown back buffer";
-        ID3D12CommandQueue* queue = error.empty() ? DrawQueue(swap) : gameQueue.load();
+        ID3D12CommandQueue* queue = gameQueue.load();
         if (error.empty() && !queue) error = "no game command queue";
         if (error.empty()) {
             ID3D12Resource* back = frames[index].back.Get();
@@ -1465,7 +1065,7 @@ void Render(IDXGISwapChain* swap) {
     if (!enabled.load() || failed) return;
     std::lock_guard guard(renderMutex);
     if (!Prepare(swap)) return;
-    ID3D12CommandQueue* queue = DrawQueue(swap);
+    ID3D12CommandQueue* queue = gameQueue.load();
 
     const uint64_t now = GetTickCount64();
     auto* h = hud.Data();
@@ -1850,9 +1450,9 @@ struct PresentTiming {
             }
         }
         lastExit = exit; sync = s; flags = f;
-        if (++frames >= 30 && exit - start >= 10000) {
+        if (++frames >= 30 && exit - start >= 60000) {   // once a minute
             char text[380];
-            std::snprintf(text, sizeof text, "Present timing (10 s, native path): %u frames (%.0f FPS), per frame game=%.2f ms waitPresenter=%.2f ms copy=%.2f ms hud=%.2f ms present=%.2f ms (game asks sync %u flags 0x%X, Windows gets sync %u flags 0x%X; proxy=%s optimizeUncap=%s)",
+            std::snprintf(text, sizeof text, "Present timing (1 min, native path): %u frames (%.0f FPS), per frame game=%.2f ms waitPresenter=%.2f ms copy=%.2f ms hud=%.2f ms present=%.2f ms (game asks sync %u flags 0x%X, Windows gets sync %u flags 0x%X; proxy=%s optimizeUncap=%s)",
                           frames, frames * 1000.0 / (exit - start), game / frames, presenter / frames, copy / frames,
                           hud / frames, wait / frames, sync, flags, sent.sync, sent.flags, proxy ? "true" : "false", uncap ? "true" : "false");
             Info(text);
@@ -1883,7 +1483,7 @@ void WaitPrecise(double ms) {   // game thread
 }
 
 MyClientFrameGen::Gpu FrameGenGpu() {
-    return {device.Get(), DrawQueue(boundSwap), executeOrig, &Warn};   // renderMutex held: the bound chain's queue
+    return {device.Get(), gameQueue.load(), executeOrig, &Warn};   // renderMutex held: the bound chain's queue
 }
 
 void ReportMemoryUsage() {
@@ -1998,7 +1598,7 @@ thread_local int presentDepth = 0;
 
 // Copies the proxy the game drew into to the current real back buffer (renderMutex held, Prepare done).
 bool CopyDrawn(IDXGISwapChain* swap, ID3D12Resource* drawn) {
-    ID3D12CommandQueue* queue = DrawQueue(swap);
+    ID3D12CommandQueue* queue = gameQueue.load();
     if (!drawn || !queue || !copyList || !fence || !executeOrig) return false;
     const auto d = drawn->GetDesc();
     if (d.Width != backWidth || d.Height != backHeight || d.Format != backFormat) return false;
@@ -2051,7 +1651,7 @@ bool WaitDirectIdle() {
     return false;
 }
 bool CopyDrawnDirect(IDXGISwapChain* swap, ID3D12Resource* drawn) {
-    ID3D12CommandQueue* queue = DrawQueue(swap);
+    ID3D12CommandQueue* queue = gameQueue.load();
     if (!swap || !drawn || !queue || !executeOrig || direct.broken) return false;
     ComPtr<IDXGISwapChain3> swap3;
     if (FAILED(swap->QueryInterface(IID_PPV_ARGS(&swap3))) || !swap3) return false;
@@ -2140,6 +1740,61 @@ void PresenterWait(double until) {   // or until the game's next frame is here
     }
     while (NowMs() < until && !gameFrameWaiting.load()) YieldProcessor();
 }
+// test361: false while Windows still keeps the picture to draw into next; it is then left out, and the game goes on. The game's
+// present thread or the presenter, never both at once. The log says whether the screen itself went on in that time.
+struct PicturesKept { std::atomic<unsigned> times{0}; std::atomic<double> longestMs{0}; } picturesKept;   // for the 10 s line
+bool PictureBack(IDXGISwapChain* swap, double now) {
+    struct Screen {
+        UINT shown = 0, sent = 0, refresh = 0;
+        bool known = false;
+        void Read(IDXGISwapChain* chain) {
+            DXGI_FRAME_STATISTICS at{};
+            known = SUCCEEDED(chain->GetFrameStatistics(&at)) && SUCCEEDED(chain->GetLastPresentCount(&sent));
+            shown = at.PresentCount;
+            refresh = at.SyncRefreshCount;
+        }
+    };
+    static Screen from;
+    static bool noted = false;
+    static double told = -1e9;
+    static int lines = 0;
+    ComPtr<ID3D12Fence> fence;
+    {
+        std::lock_guard guard(pictureReturns.mutex);
+        fence = pictureReturns.fence;
+    }
+    const uint64_t reached = fence ? fence->GetCompletedValue() : UINT64_MAX;
+    bool back = false;
+    double held = 0;
+    MyClientPictureReturn::Hold hold;
+    {
+        std::lock_guard guard(pictureReturns.mutex);
+        back = pictureReturns.gate.Free(reached, now);
+        held = pictureReturns.gate.Held(now);
+        hold = pictureReturns.gate.TakeHold();
+    }
+    if (!back) {
+        if (held >= 10 && !noted) { noted = true; from.Read(swap); }
+        return false;
+    }
+    const bool compare = std::exchange(noted, false);
+    if (!hold.frames) return true;
+    picturesKept.times.fetch_add(1);
+    if (hold.ms > picturesKept.longestMs.load()) picturesKept.longestMs.store(hold.ms);
+    if (hold.ms < 20 || now - told < 3000 || lines >= 60) return true;
+    told = now;
+    ++lines;
+    Screen to;
+    if (compare) to.Read(swap);
+    char text[320], screen[140] = "the screen's numbers are not known";
+    if (compare && from.known && to.known)
+        std::snprintf(screen, sizeof screen, "from 10 ms on the screen showed %u new picture(s) in %u refresh(es), %u had been waiting",
+                      to.shown - from.shown, to.refresh - from.refresh, from.sent - from.shown);
+    std::snprintf(text, sizeof text, "Picture back (test361): Windows kept the next picture %.0f ms; the game went on, %d of its frames left out%s; %s.",
+                  hold.ms, hold.frames, hold.gaveUp ? " (it did not come: sent out as before)" : "", screen);
+    Info(text);
+    return true;
+}
 HRESULT RunJob(const Job& job) {
     IDXGISwapChain* swap = job.swap.Get();
     if (!swap || !presentOrig.load()) return S_OK;
@@ -2148,6 +1803,7 @@ HRESULT RunJob(const Job& job) {
         PresenterWait(screenGate.Due(hz));
         if (gameFrameWaiting.load()) return S_OK;
         const double now = NowMs();
+        if (now >= screenGate.Due(hz) && !PictureBack(swap, now)) { PresenterWait(now + 0.5); continue; }
         if (!screenGate.Take(now, hz)) continue;
         const auto picture = MyClientFrameGen::PictureFor(now, job.startMs, job.intervalMs, job.pair);
         {
@@ -2224,12 +1880,12 @@ bool StartJob(Job&& job) {
     return true;
 }
 
-// ---- test256 mailbox (PresentPolicy.h UseMailbox) ----
+// ---- the game's frame-latency object (test256) ----
 // The game's swap chain is made with a frame-latency object (flags 0x42) that the game waits on before each frame;
 // Windows signals it once per refresh, which held test255 at the display's rate. The game gets OriginX's own
-// semaphore from GetFrameLatencyWaitableObject instead. Outside the mailbox it is released once per game Present,
-// after the chain's own object signalled, so the game is paced exactly as before; in the mailbox, once the GPU has
-// finished the game's previous frame. Handles are never closed: a new chain only adds two.
+// semaphore from GetFrameLatencyWaitableObject instead, released once per game Present: held to the screen, after the
+// chain's own object signalled, so the game is paced exactly as before; with Optimization, at once. Handles are never
+// closed: a new chain only adds two.
 std::mutex latencyMutex;
 IDXGISwapChain* latencyChain = nullptr;   // identity only: the chain the two objects below belong to
 HANDLE realLatency = nullptr;             // the chain's own object (OriginX waits on it)
@@ -2237,113 +1893,78 @@ HANDLE gameLatency = nullptr;             // the semaphore the game waits on
 bool gameTookLatency = false;             // the game asked for its object (and got gameLatency)
 std::atomic<double> lastRelayMs{0};       // when a game Present last let the game through
 
-// test259 stall diagnostics: what the mailbox presenter and the game thread are doing, and how far each queue got,
-// written by the watchdog while one of them has been stuck for 200 ms (the OBS 0.5 s stalls of test258).
-enum Stage : int { StageIdle = 0, StageLatency, StageCopy, StagePresent, StageGameWaitRead, StageGameCopySlot, StageGameAhead };
-std::atomic<int> presenterStage{StageIdle}, gameStage{StageIdle};
-std::atomic<double> presenterStageAt{0}, gameStageAt{0};
-// test263: how long each stage took, per thread, summed over 10 s (written by the watchdog as "Timing (test263)").
-struct StageTime { std::atomic<uint64_t> count{0}, sumUs{0}, maxUs{0}; };
-StageTime stageTimes[2][7];   // [0] presenter, [1] game thread; indexed by Stage
-void SetStage(std::atomic<int>& stage, std::atomic<double>& at, int value) {
-    const double now = NowMs();
-    const int previous = stage.load();
-    if (previous != 0 && previous < 7) {
-        StageTime& t = stageTimes[&stage == &presenterStage ? 0 : 1][previous];
-        const uint64_t us = static_cast<uint64_t>(std::max(0.0, now - at.load()) * 1000);
-        t.count.fetch_add(1);
-        t.sumUs.fetch_add(us);
-        uint64_t seen = t.maxUs.load();
-        while (us > seen && !t.maxUs.compare_exchange_weak(seen, us)) {}
-    }
-    at.store(now);
-    stage.store(value);
-}
-std::string QueueSnapshot();
-void ReportStageTimes() {
-    static double last = 0;
-    static int lines = 0;
-    const double now = NowMs();
-    if (last == 0) { last = now; return; }
-    if (now - last < 10000 || lines >= 60) return;
-    const double span = now - last;
-    last = now;
-    static const char* const names[7] = {"", "latency", "copy+hud", "present", "waitRead", "copySlot", "gpuAhead"};
-    std::string text = "Timing (test263, " + std::to_string(static_cast<int>(span / 1000 + 0.5)) + " s):";
-    for (int who = 0; who < 2; ++who) {
-        text += who == 0 ? " presenter" : "; game";
-        for (int st = 1; st < 7; ++st) {
-            StageTime& t = stageTimes[who][st];
-            const uint64_t n = t.count.exchange(0), sum = t.sumUs.exchange(0), mx = t.maxUs.exchange(0);
-            if (!n) continue;
-            char part[96];
-            std::snprintf(part, sizeof part, " %s %llu x avg %.2f max %.1f ms (%.0f%%)", names[st], static_cast<unsigned long long>(n),
-                          sum / 1000.0 / n, mx / 1000.0, sum / 10.0 / span);
-            text += part;
-        }
-    }
-    lines++;
-    Info(text + "; " + QueueSnapshot());
-}
-const char* StageName(int s) {
-    switch (s) {
-        case StageLatency: return "waiting for the chain's latency object";
-        case StageCopy: return "copying the frame in and drawing the HUD (CPU waits for OriginX's queue)";
-        case StagePresent: return "inside Present (OBS's capture runs in there too)";
-        case StageGameWaitRead: return "queuing the wait for the presenter's read";
-        case StageGameCopySlot: return "waiting for a free mailbox copy slot (the game's queue)";
-        case StageGameAhead: return "waiting for its previous frame on the game's queue";
-        default: return "idle";
-    }
-}
-void WatchStalls() {
-    static double presenterTold = 0, gameTold = 0;
-    static int lines = 0;
-    if (lines >= 30) return;
-    const double now = NowMs();
-    const int p = presenterStage.load(), g = gameStage.load();
-    const double pAt = presenterStageAt.load(), gAt = gameStageAt.load();
-    const bool presenterStuck = p != StageIdle && now - pAt > 200 && pAt != presenterTold;
-    const bool gameStuck = g != StageIdle && now - gAt > 200 && gAt != gameTold;
-    if (!presenterStuck && !gameStuck) return;
-    if (presenterStuck) presenterTold = pAt;
-    if (gameStuck) gameTold = gAt;
-    lines++;
-    char text[400];
-    std::snprintf(text, sizeof text, "Stall (test259): presenter %s for %.0f ms; game thread %s for %.0f ms; ", StageName(p),
-                  p != StageIdle ? now - pAt : 0.0, StageName(g), g != StageIdle ? now - gAt : 0.0);
-    Info(text + QueueSnapshot());
-}
-
 // Safety net: if no game Present reached us for 250 ms (an overlay bypassing our hook, a hitch), let the game through,
 // as the chain's own object would be signalled with nothing queued. The semaphore holds 2 at most, so this never lets
 // the game run more than two frames ahead.
 // test278: how long the game stays away between its Presents, and whether the watchdog had to let it through.
 std::atomic<double> gameExitMs{0}, watchdogFirstMs{0};
 std::atomic<int> watchdogSinceExit{0};
-// test279: a fence signalled on the game's queue after each game Present, to tell whether the GPU kept going while the
-// game stayed away (the watchdog notes when the completed value last moved).
-ComPtr<ID3D12Fence> gpuMark;
-std::atomic<UINT64> gpuMarkSent{0}, gpuMarkDoneAtExit{0}, gpuMarkSeen{0};
-std::atomic<double> gpuMarkMovedMs{0};
-bool gpuMarkBroken = false;
-void MarkGpu() {   // game thread
+// test352 (QueueSteps.h; it takes the place of test279's one mark after the Present): a mark in the game's queue after each step of
+// a frame. The watchdog reads how far the GPU came while the game stays away.
+std::mutex queueStepsMutex;                 // everything below
+MyClientQueueSteps::Marks queueMarks;
+MyClientQueueSteps::Stops queueStops;
+ComPtr<ID3D12Fence> queueStepsFence;
+bool queueStepsBroken = false;
+void MarkStep(MyClientQueueSteps::Step step) {
     ID3D12CommandQueue* queue = gameQueue.load();
-    if (!queue || gpuMarkBroken) return;
-    if (!gpuMark) {
+    if (!queue) return;
+    std::lock_guard guard(queueStepsMutex);   // the values must go into the queue in order (Frame Generation presents from its own thread)
+    if (queueStepsBroken) return;
+    if (!queueStepsFence) {
         ComPtr<ID3D12Device> device;
         if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) ||
-            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gpuMark)))) { gpuMarkBroken = true; return; }
+            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&queueStepsFence)))) { queueStepsBroken = true; return; }
     }
-    gpuMarkDoneAtExit.store(gpuMark->GetCompletedValue());
-    const UINT64 v = gpuMarkSent.load() + 1;
-    if (SUCCEEDED(queue->Signal(gpuMark.Get(), v))) gpuMarkSent.store(v);
+    const UINT64 value = queueMarks.Put(step, NowMs());
+    if (FAILED(signalOrig ? signalOrig(queue, queueStepsFence.Get(), value) : queue->Signal(queueStepsFence.Get(), value))) queueStepsBroken = true;
 }
-void PollGpuMark() {   // watchdog thread, every 100 ms
-    ID3D12Fence* f = gpuMark.Get();
-    if (!f) return;
-    const UINT64 done = f->GetCompletedValue();
-    if (done != gpuMarkSeen.exchange(done)) gpuMarkMovedMs.store(NowMs());
+// Where a module lies, looked up on the watchdog thread so that the queue hooks need no lock.
+struct ModuleSpan {
+    std::atomic<uintptr_t> from{0}, to{0};
+    bool Has(void* address) const {
+        const auto a = reinterpret_cast<uintptr_t>(address);
+        return a >= from.load(std::memory_order_acquire) && a < to.load(std::memory_order_acquire);
+    }
+    void Find(const wchar_t* name) {
+        MODULEINFO info{};
+        const HMODULE module = GetModuleHandleW(name);
+        const bool found = module && GetModuleInformation(GetCurrentProcess(), module, &info, sizeof info);
+        const auto start = found ? reinterpret_cast<uintptr_t>(info.lpBaseOfDll) : 0;
+        if (from.load() == start) return;
+        to.store(0);
+        from.store(start);
+        to.store(start ? start + info.SizeOfImage : 0);
+    }
+};
+ModuleSpan dxgiModule, on12Module;
+void FindMarkModules() {   // d3d11on12.dll comes and goes with the capture
+    static ULONGLONG lookedAt = 0;
+    if (lookedAt && GetTickCount64() - lookedAt < 1000) return;
+    lookedAt = GetTickCount64();
+    dxgiModule.Find(L"dxgi.dll");
+    on12Module.Find(L"d3d11on12.dll");
+}
+void LookAtQueue() {   // watchdog thread, every 20 ms
+    const double exit = gameExitMs.load();
+    if (exit == 0) return;
+    std::lock_guard guard(queueStepsMutex);
+    if (!queueStepsFence || queueStepsBroken) return;
+    queueStops.Look(exit, NowMs(), queueMarks.FirstOpen(queueStepsFence->GetCompletedValue()));
+}
+void ReportQueueTally() {   // watchdog thread: at most a line a minute, only when it changed
+    static double told = 0;
+    static std::string last;
+    const double now = NowMs();
+    if (now - told < 60000) return;
+    told = now;
+    std::string text;
+    {
+        std::lock_guard guard(queueStepsMutex);
+        text = queueStops.Tally();
+    }
+    if (last.empty()) { last = MyClientQueueSteps::Stops().Tally(); }
+    if (text != last) { last = text; Info("Queue (test352): " + text); }
 }
 // test348: the screen's refreshes and the desktop's pictures, for the stops' log line (ScreenWatch.h).
 std::mutex screenWatchMutex;
@@ -2391,18 +2012,6 @@ std::string ScreenText(double from, double to) {
     std::lock_guard guard(screenWatchMutex);
     return screenWatch.Text(from, to);
 }
-std::string GpuMarkText(double exitMs) {
-    ID3D12Fence* f = gpuMark.Get();
-    if (!f) return "GPU: no mark.";
-    const UINT64 sent = gpuMarkSent.load(), done = f->GetCompletedValue(), atExit = gpuMarkDoneAtExit.load();
-    const double moved = gpuMarkMovedMs.load();
-    char text[200];
-    std::snprintf(text, sizeof text, "GPU (test279): frames sent %llu, done %llu (%llu behind; %llu done during the gap), last progress %.0f ms after the Present.",
-                  static_cast<unsigned long long>(sent), static_cast<unsigned long long>(done),
-                  static_cast<unsigned long long>(sent > done ? sent - done : 0),
-                  static_cast<unsigned long long>(done > atExit ? done - atExit : 0), moved ? moved - exitMs : -1.0);
-    return text;
-}
 // test346: the shown windows that lie over the game's, by class (no titles). OriginX's own is taken off the screen while the
 // game draws the HUD (OverlayCloak.h); anything of other programs here is one more reason for Windows to mix the picture.
 std::string WindowsOver() {
@@ -2434,10 +2043,23 @@ std::string WindowsOver() {
     return list.empty() ? "none" : list;
 }
 void NoteGameEntry() {
-    const double exit = gameExitMs.load();
+    const double exit = gameExitMs.load(), now = NowMs(), gap = now - exit;
+    std::string stoodAt;
+    if (exit != 0) {
+        std::lock_guard guard(queueStepsMutex);
+        stoodAt = queueStops.Back(exit, gap);
+    }
+    MarkStep(MyClientQueueSteps::Step::Game);
     if (exit == 0) return;
-    const double now = NowMs(), gap = now - exit;
-    if (gap < 200) return;
+    if (gap < 200) {   // the short hitch (about 60 ms at the minute change): at most a line in 3 s, 40 in all
+        static double toldShort = -1e9;
+        static int lines = 0;
+        if (stoodAt.empty() || now - toldShort < 3000 || lines >= 40) return;
+        toldShort = now;
+        ++lines;
+        Info("Short stop (test352): the game came back " + std::to_string(static_cast<int>(gap)) + " ms after its last Present. " + stoodAt);
+        return;
+    }
     static double told = -1e9;
     static int more = 0;      // stops since the last line: at most a line in 3 s, also in a long run of them
     if (now - told < 3000) { ++more; return; }
@@ -2458,104 +2080,21 @@ void NoteGameEntry() {
         line += text;
     }
     if (more) line += " (" + std::to_string(std::exchange(more, 0)) + " more since the last line)";
-    Info(line + " " + GpuMarkText(exit) + ScreenText(exit, now) + " Over the game (test346): " + WindowsOver() +
+    Info(line + " " + (stoodAt.empty() ? std::string("Queue (test352): not looked at.") : stoodAt) + ScreenText(exit, now) + " Over the game (test346): " + WindowsOver() +
          (GetForegroundWindow() == gameWindow ? ", in front." : ", behind another window."));
 }
-std::atomic<DWORD> gameThreadId{0};
-// test280: where the game thread is while it stays away (watchdog thread). The thread is suspended only to read its
-// registers and walk its stack into a fixed array; names are looked up after it runs again.
-// test303: the same walk for the window's thread (the game's main thread), which makes the frames the present thread waits for.
-std::string StackOf(DWORD id, int most) {
-    HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, id);
-    if (!thread) return " (cannot open the thread)";
-    DWORD64 frames[32] = {};
-    if (most > 32) most = 32;
-    int count = 0;
-    if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
-        CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_FULL;
-        if (GetThreadContext(thread, &ctx)) {
-            const DWORD64 low = ctx.Rsp, high = ctx.Rsp + 0x200000;   // stay on this thread's stack
-            for (; count < most && ctx.Rip && ctx.Rsp >= low && ctx.Rsp < high && (ctx.Rsp & 7) == 0; ++count) {
-                frames[count] = ctx.Rip;
-                DWORD64 base = 0;
-                PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr);
-                if (!fn) {   // leaf function: the return address is on top of the stack
-                    ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
-                    ctx.Rsp += 8;
-                    continue;
-                }
-                PVOID handlerData = nullptr;
-                DWORD64 establisher = 0;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, fn, &ctx, &handlerData, &establisher, nullptr);
-            }
-        }
-        ResumeThread(thread);
-    }
-    CloseHandle(thread);
-    std::string line;
-    for (int i = 0; i < count; ++i) {
-        HMODULE module = nullptr;
-        char name[MAX_PATH] = "?";
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCSTR>(frames[i]), &module) && module) {
-            char path[MAX_PATH];
-            if (GetModuleFileNameA(module, path, MAX_PATH)) {
-                const char* slash = std::strrchr(path, '\\');
-                std::snprintf(name, sizeof name, "%s", slash ? slash + 1 : path);
-            }
-        }
-        char part[MAX_PATH + 40];
-        std::snprintf(part, sizeof part, " %s+0x%llX", name,
-                      static_cast<unsigned long long>(frames[i] - reinterpret_cast<DWORD64>(module)));
-        line += part;
-    }
-    return line;
-}
-void SampleGameThread() {
-    static int samples = 0;
-    static double sampledExit = 0;
-    static int inGap = 0;
-    if (samples >= 16) return;
-    const double exit = gameExitMs.load();
-    const DWORD id = gameThreadId.load();
-    if (!exit || !id) return;
-    const double away = NowMs() - exit;
-    if (away < 200) return;
-    if (exit != sampledExit) { sampledExit = exit; inGap = 0; }
-    if (inGap >= 2 || (inGap == 1 && away < 380)) return;
-    inGap++;
-    samples++;
-    const std::string present = StackOf(id, 16);
-    DWORD mainId = 0;
-    HWND window = gamePresentationWindow.load();
-    if (!window) window = gameWindow;
-    if (window) mainId = GetWindowThreadProcessId(window, nullptr);
-    std::string main = !mainId ? std::string(" (no window)")
-                     : mainId == id ? std::string(" (same thread as the present thread)")
-                                    : StackOf(mainId, 32);
-    Info("Stall where (test307 Discord, present thread, " + std::to_string(static_cast<int>(away)) + " ms away):" + present);
-    Info("Stall where (test307 Discord, main thread, " + std::to_string(static_cast<int>(away)) + " ms away):" + main);
-}
 void NoteGameExit() {
-    gameThreadId.store(GetCurrentThreadId());
     gameExitMs.store(NowMs());
     watchdogSinceExit.store(0);
-    MarkGpu();
 }
 void LatencyWatchdog() {
     for (;;) {
-        Sleep(100);
-        PollGpuMark();
+        for (int i = 0; i < 5; ++i) { Sleep(20); LookAtQueue(); }
+        FindMarkModules();
+        ReportQueueTally();
         PollScreen();
         static int ticks = 0;
         if (gameWindow && ticks < 50 && ++ticks == 50) NoteScreenSetup();   // 5 s after the window is known
-        // test280/303 stack samples removed in test305; test307 brings them back only while Discord's capture
-        // (DiscordHook64.dll) is loaded, for the Discord screen-share stalls.
-        static ULONGLONG discordCheckedAt = 0; static bool discordLoaded = false;
-        if (GetTickCount64() - discordCheckedAt > 2000) { discordCheckedAt = GetTickCount64(); discordLoaded = GetModuleHandleW(L"DiscordHook64.dll") != nullptr; }
-        if (discordLoaded) SampleGameThread();
-        // test269: the test259/263 stall and stage reports are off (diagnostics only).
         HANDLE fake = nullptr;
         {
             std::lock_guard guard(latencyMutex);
@@ -2605,24 +2144,8 @@ HANDLE STDMETHODCALLTYPE LatencyObjectDetour(IDXGISwapChain2* swap) {
     if (!DuplicateHandle(GetCurrentProcess(), gameLatency, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return latencyOrig(swap);
     return copy;
 }
-// Whether the game waits on OriginX's object for `swap` (or on none), and the chain's own object for the presenter.
-bool LatencyOurs(IDXGISwapChain* swap, HANDLE& real) {
-    real = nullptr;
-    ComPtr<IDXGISwapChain2> swap2;
-    DXGI_SWAP_CHAIN_DESC desc{};
-    if (FAILED(swap->GetDesc(&desc))) return false;
-    if (!(desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) return true;   // the game waits on nothing
-    if (FAILED(swap->QueryInterface(IID_PPV_ARGS(&swap2))) || !swap2) return false;
-    std::lock_guard guard(latencyMutex);
-    if (latencyChain == swap2.Get() && gameTookLatency) { real = realLatency; return true; }
-    // The game has not asked through our hook. With the hooks from a probe chain it may hold the real object.
-    if (hooksAfterChain.load()) return false;
-    if (!MakeLatencyObjects(swap2.Get())) return false;
-    real = realLatency;
-    return true;
-}
 // End of every game Present on `swap`: let the game start its next frame (see above).
-void RelayGameLatency(IDXGISwapChain* swap, bool mailboxFrame) {
+void RelayGameLatency(IDXGISwapChain* swap, bool uncapped) {
     HANDLE real = nullptr, fake = nullptr;
     {
         std::lock_guard guard(latencyMutex);
@@ -2630,107 +2153,12 @@ void RelayGameLatency(IDXGISwapChain* swap, bool mailboxFrame) {
         real = realLatency;
         fake = gameLatency;
     }
-    if (!mailboxFrame) WaitForSingleObject(real, 250);   // where the game itself would have waited
+    if (!uncapped) WaitForSingleObject(real, 250);   // where the game itself would have waited
     lastRelayMs.store(NowMs());
     ReleaseSemaphore(fake, 1, nullptr);
 }
 
-struct MailboxCopy {   // the game thread's copies of its frame into a mailbox texture
-    ComPtr<ID3D12CommandAllocator> allocators[4];
-    UINT64 done[4] = {};
-    UINT next = 0;
-    ComPtr<ID3D12GraphicsCommandList> list;
-    ComPtr<ID3D12Fence> fence;
-    HANDLE event = nullptr;
-    UINT64 value = 0;
-    bool broken = false;
-    // Waits (at most `ms`) until the GPU passed `target`; false on timeout.
-    bool WaitFor(UINT64 target, DWORD ms) {
-        if (!target || fence->GetCompletedValue() >= target) return true;
-        if (SUCCEEDED(fence->SetEventOnCompletion(target, event))) WaitForSingleObject(event, ms);
-        return fence->GetCompletedValue() >= target;
-    }
-    // Everything queued so far is done on the GPU (before textures it used are released). The queue runs in order,
-    // so this also covers the presenter's copies.
-    bool Flush(ID3D12CommandQueue* queue) {
-        if (!fence) return true;   // no copy was ever made
-        static std::atomic<unsigned> signalFailures{0};
-        if (FAILED(NoteSignal(queue->Signal(fence.Get(), ++value), "mailbox-flush", signalFailures))) return false;
-        return WaitFor(value, 1000);
-    }
-    bool Copy(ID3D12CommandQueue* queue, ID3D12Resource* from, ID3D12Resource* to) {
-        if (broken) return false;
-        if (!fence) {
-            ComPtr<ID3D12Device> dev;
-            bool ok = SUCCEEDED(from->GetDevice(IID_PPV_ARGS(&dev))) && dev &&
-                      SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
-            for (auto& a : allocators)
-                ok = ok && SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)));
-            ok = ok && SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0].Get(), nullptr, IID_PPV_ARGS(&list)));
-            if (ok) list->Close();
-            if (ok) event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (!ok || !event) { broken = true; fence.Reset(); return false; }
-        }
-        const UINT slot = next;
-        next = (slot + 1) % 4;
-        if (!WaitFor(done[slot], 500)) { gpuTimeouts.fetch_add(1); return false; }
-        if (FAILED(allocators[slot]->Reset()) || FAILED(list->Reset(allocators[slot].Get(), nullptr))) return false;
-        const D3D12_RESOURCE_BARRIER in[2] = {Transition(from, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                                              Transition(to, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)};
-        list->ResourceBarrier(2, in);
-        list->CopyResource(to, from);
-        const D3D12_RESOURCE_BARRIER out[2] = {Transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT),
-                                               Transition(to, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)};
-        list->ResourceBarrier(2, out);
-        if (FAILED(list->Close())) return false;
-        ID3D12CommandList* lists[] = {list.Get()};
-        executeOrig(queue, 1, lists);
-        static std::atomic<unsigned> signalFailures{0};
-        NoteSignal(queue->Signal(fence.Get(), ++value), "mailbox-copy", signalFailures);
-        done[slot] = value;
-        return true;
-    }
-};
-MailboxCopy mailboxCopy;   // game present thread only
-// How far each queue got (watchdog thread; read without the owners' locks except presentQueue's, which is never held
-// across a wait). "done/asked": the fence's completed value / the last value asked for.
-std::string QueueSnapshot() {
-    char text[320];
-    unsigned long long tpDone = 0, tpAsked = 0, tgDone = 0, tgAsked = 0;
-    bool ours = false;
-    if (presentQueue.mutex.try_lock()) {
-        ours = presentQueue.chain != nullptr;
-        if (presentQueue.toPresent) { tpDone = presentQueue.toPresent->GetCompletedValue(); tpAsked = presentQueue.toPresentValue; }
-        if (presentQueue.toGame) { tgDone = presentQueue.toGame->GetCompletedValue(); tgAsked = presentQueue.toGameValue; }
-        presentQueue.mutex.unlock();
-    }
-    ID3D12Fence* copyFence = mailboxCopy.fence.Get();
-    const unsigned long long copyDone = copyFence ? copyFence->GetCompletedValue() : 0, copyAsked = mailboxCopy.value;
-    std::snprintf(text, sizeof text, "queues: ownQueue=%s game->own %llu/%llu, own->game %llu/%llu, mailbox copy (game's queue) %llu/%llu",
-                  ours ? "yes" : "no", tpDone, tpAsked, tgDone, tgAsked, copyDone, copyAsked);
-    return text;
-}
 // test264: OBS's capture hook is loaded (checked once a second).
-// test271: while OBS captures, the game's GPU work is scheduled below normal, so OBS's own GPU work (its capture copy and
-// encoder) is not starved when the game fills the GPU at 300+ FPS (test269/270: ~500 ms stalls inside Present). This is
-// not a frame cap: the game still runs as fast as the GPU allows whenever OBS is not using it.
-void SetGameGpuPriority(bool low) {
-    using SetClass = LONG(APIENTRY*)(HANDLE, int);   // D3DKMTSetProcessSchedulingPriorityClass; 1 = below normal, 2 = normal
-    static SetClass set = [] {
-        HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
-        if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
-        return gdi ? reinterpret_cast<SetClass>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass")) : nullptr;
-    }();
-    if (!set) {
-        Info("GPU priority (test271): D3DKMTSetProcessSchedulingPriorityClass was not found; left as it is.");
-        return;
-    }
-    const LONG status = set(GetCurrentProcess(), low ? 1 : 2);
-    char text[160];
-    std::snprintf(text, sizeof text, "GPU priority (test271): the game's GPU work set to %s (status 0x%08lX%s).",
-                  low ? "below normal while OBS captures" : "normal", static_cast<unsigned long>(status), status == 0 ? ", ok" : ", failed");
-    Info(text);
-}
 bool CaptureHooked() {
     static std::atomic<double> checkedAt{-1e9};
     static std::atomic<bool> hooked{false};
@@ -2739,244 +2167,14 @@ bool CaptureHooked() {
         checkedAt.store(now);
         const bool h = GetModuleHandleW(L"graphics-hook64.dll") != nullptr;
         if (h != hooked.exchange(h)) {
-            Info(h ? "Present (test264): OBS's capture hook is loaded; the game presents on its own thread (sync 0 with Optimization), no mailbox."
-                   : "Present (test264): OBS's capture hook is gone; the mailbox may be used again.");
-            // test272: test271's lower GPU priority did not help (stalls stayed); it is no longer set.
+            Info(h ? "Present (test264): OBS's capture hook is loaded."
+                   : "Present (test264): OBS's capture hook is gone.");
         }
     }
     return hooked.load();
 }
 thread_local bool frameGenUncapped = false;   // test277: Frame Generation with Optimization: the game is not held to the display
 thread_local bool directUncapped = false;     // test264: this Present went out at sync 0 without waiting for a refresh
-thread_local bool mailboxFrameNow = false;   // the game's Present now handed its frame to the mailbox
-
-struct Mailbox {
-    std::mutex mutex;                       // everything below
-    std::condition_variable wake, idle;
-    MyClientPresentation::MailboxSlots slots;
-    ComPtr<ID3D12Resource> textures[3];
-    uint64_t readDone[3] = {};              // test258: OriginX's queue passed the presenter's copy out of each texture
-    ComPtr<IDXGISwapChain> swap;            // the chain being presented while on
-    HANDLE latency = nullptr;               // its own frame-latency object, or none
-    bool on = false;                        // the game hands its frames over
-    bool busy = false;                      // the presenter is between waking and finishing a present
-    bool thread = false;                    // the presenter thread runs
-    HRESULT result = S_OK;                  // a failed present, handed to the game on its next Present
-    UINT savedLatency = 0;                  // the chain's maximum frame latency before the mailbox set 1 (0 = unchanged)
-};
-Mailbox mailbox;
-struct MailboxStats {   // for the 10 s log line
-    std::atomic<uint32_t> shown{0}, replaced{0}, idleRefreshes{0};
-    std::atomic<uint64_t> latencyUs{0}, presentUs{0}, maxPresentUs{0}, hudUs{0};
-} mailboxStats;
-void AddUs(std::atomic<uint64_t>& total, double ms) { if (ms > 0) total.fetch_add(static_cast<uint64_t>(ms * 1000)); }
-
-// The presenter: at each refresh (the chain's latency object), the newest game frame goes to the screen.
-void MailboxLoop() {
-    mailboxPresenterThread = true;   // test257: the game's queue does not wait for these presents
-    presentDepth = 1;   // DXGI may call our Present1 hook from inside Present: it must go straight through
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-    bool haveSlot = false;   // the latency object already let one present through that was not made yet
-    for (;;) {
-        ComPtr<IDXGISwapChain> swap;
-        ComPtr<ID3D12Resource> texture;
-        HANDLE latency = nullptr;
-        {
-            std::unique_lock lock(mailbox.mutex);
-            if (!mailbox.on) {
-                mailbox.busy = false;
-                haveSlot = false;
-                mailbox.idle.notify_all();
-                mailbox.wake.wait(lock, [] { return mailbox.on; });
-            }
-            mailbox.busy = true;
-            swap = mailbox.swap;
-            latency = mailbox.latency;
-        }
-        const double start = NowMs();
-        SetStage(presenterStage, presenterStageAt, StageLatency);
-        if (latency && !haveSlot) WaitForSingleObject(latency, 100);   // a timeout presents anyway (Present then waits)
-        SetStage(presenterStage, presenterStageAt, StageIdle);
-        haveSlot = true;
-        const double ready = NowMs();
-        uint8_t readSlot = 0;
-        {
-            std::unique_lock lock(mailbox.mutex);
-            mailbox.wake.wait_for(lock, std::chrono::milliseconds(50), [] { return !mailbox.on || mailbox.slots.fresh; });
-            if (!mailbox.on) continue;
-            if (!mailbox.slots.Take()) { mailboxStats.idleRefreshes.fetch_add(1); continue; }   // the game is slower than the display
-            readSlot = mailbox.slots.read;
-            texture = mailbox.textures[readSlot];
-        }
-        AddUs(mailboxStats.latencyUs, ready - start);
-        const double copyStart = NowMs();
-        bool copied = false;
-        SetStage(presenterStage, presenterStageAt, StageCopy);
-        {
-            std::lock_guard guard(renderMutex);
-            copied = Prepare(swap.Get()) && CopyDrawn(swap.Get(), texture.Get());
-            if (!copied) copied = CopyDrawnDirect(swap.Get(), texture.Get());
-        }
-        if (const uint64_t mark = copied ? MarkPresentQueue(swap.Get()) : 0) {   // the game may write this texture after it
-            std::lock_guard lock(mailbox.mutex);
-            mailbox.readDone[readSlot] = mark;
-        }
-        if (copied) CaptureIfDue(swap.Get());   // the replay export's frame, before OriginX draws on it
-        Render(swap.Get());
-        const double presentStart = NowMs();
-        AddUs(mailboxStats.hudUs, presentStart - copyStart);
-        HRESULT hr;
-        SetStage(presenterStage, presenterStageAt, StagePresent);
-        {
-            NativePresentScope native;
-            hr = CallPresent(swap.Get(), 1, 0);   // V-Sync: no tearing, so OBS sees an ordinary chain
-        }
-        SetStage(presenterStage, presenterStageAt, StageIdle);
-        haveSlot = false;
-        const double took = NowMs() - presentStart;
-        AddUs(mailboxStats.presentUs, took);
-        const uint64_t us = static_cast<uint64_t>(took * 1000);
-        for (uint64_t seen = mailboxStats.maxPresentUs.load(); us > seen && !mailboxStats.maxPresentUs.compare_exchange_weak(seen, us);) {}
-        mailboxStats.shown.fetch_add(1);
-        CountPresent();
-        if (FAILED(hr)) {
-            std::lock_guard lock(mailbox.mutex);
-            mailbox.result = hr;
-        }
-    }
-}
-// Game thread: the presenter stops and holds nothing of the chain (before the game presents itself, Frame
-// Generation's presenter takes over, or a resize). False if it is still in a present after a second.
-bool StopMailbox() {
-    std::unique_lock lock(mailbox.mutex);
-    if (!mailbox.thread) return true;
-    const bool wasOn = mailbox.on;
-    mailbox.on = false;
-    mailbox.wake.notify_all();
-    if (!mailbox.idle.wait_for(lock, std::chrono::seconds(1), [] { return !mailbox.busy; })) return false;
-    if (wasOn && mailbox.swap && mailbox.savedLatency) {
-        ComPtr<IDXGISwapChain2> swap2;
-        if (SUCCEEDED(mailbox.swap.As(&swap2)) && swap2) swap2->SetMaximumFrameLatency(mailbox.savedLatency);
-    }
-    mailbox.savedLatency = 0;
-    mailbox.swap.Reset();
-    return true;
-}
-
-// Game thread, one game frame drawn into the proxy `drawn`: copy it into the mailbox and let the presenter show it.
-// False when the mailbox cannot take it (the caller presents it the usual way).
-bool MailboxFrame(IDXGISwapChain* swap, ID3D12Resource* drawn, HANDLE latency, HRESULT& failure) {
-    ID3D12CommandQueue* queue = gameQueue.load();
-    if (!queue || !executeOrig || !drawn || mailboxCopy.broken) return false;
-    const auto dd = drawn->GetDesc();
-    ID3D12Resource* target = nullptr;
-    uint64_t readBefore = 0;
-    bool starting = false;
-    {
-        std::unique_lock lock(mailbox.mutex);
-        const auto td = mailbox.textures[0] ? mailbox.textures[0]->GetDesc() : D3D12_RESOURCE_DESC{};
-        const bool fits = mailbox.textures[0] && td.Width == dd.Width && td.Height == dd.Height && td.Format == dd.Format;
-        if (!fits || mailbox.swap.Get() != swap || !mailbox.on) {   // also: start from empty slots
-            lock.unlock();
-            if (!StopMailbox()) return false;
-            lock.lock();
-            if (!fits) {
-                ComPtr<ID3D12Device> dev;
-                if (FAILED(drawn->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return false;
-                if (mailbox.textures[0] && (!mailboxCopy.Flush(queue) || !FlushPresentQueue())) return false;   // the GPU may still read the old ones
-                D3D12_RESOURCE_DESC rd = dd;
-                const auto heap = HeapOf(D3D12_HEAP_TYPE_DEFAULT);
-                for (auto& t : mailbox.textures) {
-                    t.Reset();
-                    if (FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PRESENT, nullptr,
-                                                            IID_PPV_ARGS(&t))) || !t) {
-                        for (auto& u : mailbox.textures) u.Reset();
-                        mailboxCopy.broken = true;   // not again every frame
-                        static bool told = false;
-                        if (!told) { told = true; Warn("Mailbox: its textures could not be made; the game presents as before."); }
-                        return false;
-                    }
-                }
-            }
-            mailbox.slots = {};
-            for (auto& r : mailbox.readDone) r = 0;
-        }
-        target = mailbox.textures[mailbox.slots.write].Get();
-        readBefore = mailbox.readDone[mailbox.slots.write];
-        starting = !mailbox.on;
-    }
-    SetStage(gameStage, gameStageAt, StageGameWaitRead);
-    GameQueueWaits(readBefore);   // the presenter's copy out of it ran on OriginX's queue (test258)
-    SetStage(gameStage, gameStageAt, StageGameCopySlot);
-    const bool copiedIn = mailboxCopy.Copy(queue, drawn, target);
-    SetStage(gameStage, gameStageAt, StageIdle);
-    if (!copiedIn) return false;
-    SetStage(gameStage, gameStageAt, StageGameAhead);
-    mailboxCopy.WaitFor(MyClientPresentation::MailboxWaitValue(mailboxCopy.value), 500);   // one frame ahead of the GPU at most
-    SetStage(gameStage, gameStageAt, StageIdle);
-    {
-        std::lock_guard lock(mailbox.mutex);
-        if (mailbox.slots.Publish()) mailboxStats.replaced.fetch_add(1);
-        failure = mailbox.result;
-        mailbox.result = S_OK;
-        if (starting) {
-            mailbox.swap = swap;
-            mailbox.latency = latency;
-            // One frame queued at most while the mailbox shows: the newest frame reaches the screen at the next refresh.
-            ComPtr<IDXGISwapChain2> swap2;
-            UINT frames = 0;
-            if (latency && SUCCEEDED(swap->QueryInterface(IID_PPV_ARGS(&swap2))) && swap2 &&
-                SUCCEEDED(swap2->GetMaximumFrameLatency(&frames)) && frames > 1 && SUCCEEDED(swap2->SetMaximumFrameLatency(1)))
-                mailbox.savedLatency = frames;
-            static int told = 0;
-            if (told < 3) {
-                told++;
-                Info("Mailbox ON: the game runs uncapped and hands its frames over; the newest is shown at each refresh "
-                     "(sync 1, no tearing; chain latency " + std::to_string(frames) + (latency ? "" : ", no latency object") + ").");
-            }
-        }
-        mailbox.on = true;
-        if (!mailbox.thread) {
-            try {
-                std::thread(MailboxLoop).detach();
-                mailbox.thread = true;
-            } catch (...) {
-                mailbox.on = false;
-                Warn("Mailbox: its present thread could not be started; the game presents as before.");
-                return false;
-            }
-        }
-    }
-    mailbox.wake.notify_all();
-    return true;
-}
-// Game thread, every 10 s while the mailbox runs.
-struct MailboxTiming {
-    double start = 0, lastExit = 0, game = 0, copy = 0;
-    uint32_t frames = 0;
-    void Frame(double entry, double exit) {
-        if (lastExit > 0 && entry - lastExit > 1000) *this = {};
-        if (start <= 0) start = entry;
-        if (lastExit > 0 && entry > lastExit) game += entry - lastExit;
-        copy += exit - entry;
-        lastExit = exit;
-        if (++frames < 30 || exit - start < 10000) return;
-        const uint32_t shown = mailboxStats.shown.exchange(0);
-        const double per = shown ? 1.0 / (1000.0 * shown) : 0;
-        char text[420];
-        std::snprintf(text, sizeof text,
-                      "Mailbox (10 s): %u game frames (%.0f FPS), %u shown (%.0f/s), %u left out, %u refreshes without a new frame; "
-                      "game per frame work=%.2f ms present=%.2f ms; presenter per shown latencyWait=%.2f ms copy+hud=%.2f ms present=%.2f ms (max %.1f)",
-                      frames, frames * 1000.0 / (exit - start), shown, shown * 1000.0 / (exit - start), mailboxStats.replaced.exchange(0),
-                      mailboxStats.idleRefreshes.exchange(0), game / frames, copy / frames, mailboxStats.latencyUs.exchange(0) * per,
-                      mailboxStats.hudUs.exchange(0) * per, mailboxStats.presentUs.exchange(0) * per, mailboxStats.maxPresentUs.exchange(0) / 1000.0);
-        Info(text);
-        ReportGpuTimeouts();
-        *this = {};
-        lastExit = exit;
-    }
-};
-MailboxTiming mailboxTiming;   // game present thread only
 
 // A game frame drawn into the proxy `drawn`. Frame Generation filling up: capture it and let the presenter show it.
 // Else: copy it into the real back buffer and present it here, as the game asked.
@@ -3106,7 +2304,6 @@ HRESULT PresentProxied(IDXGISwapChain* swap, UINT sync, UINT flags, ID3D12Resour
     const uint32_t field = MyClientGame::FrameGenField(paused);
     const uint32_t method = MyClientFeatures::FrameGenMethodOf(field);
     const bool wanted = MyClientGame::FrameGenMultiplier(field) >= 2 && enabled.load() && !failed && !MyClientFrameGen::Failed();
-    // test256 mailbox (PresentPolicy.h UseMailbox): uncapped without tearing; the presenter shows the newest frame.
     const bool uncapNow = MyClientPresentation::UncapWanted(MyClientGame::UncapFpsWanted(), GameInFront());
     // Extra pictures only while the game is really slower than the screen (FrameGenPacing.h Control). Otherwise the frame
     // takes the same path as with Frame Generation off: nothing captured, no presenter, the game not held.
@@ -3116,28 +2313,12 @@ HRESULT PresentProxied(IDXGISwapChain* swap, UINT sync, UINT flags, ID3D12Resour
     NoteFrameGen(fgControl.Frame(entry, playing, displayHz.load(), captured), paused);
     const bool on = fgControl.On();
     fgFilling.store(on);
-    HANDLE latency = nullptr;
     CaptureHooked();   // still logs when OBS's hook comes and goes
-    // test274: the game presents itself (sync 0, a frame shown once a refresh has passed) with or without OBS; the
-    // mailbox is no longer used (test273: on the game's queue its presenter held the game to 140-162 FPS).
+    // test274: the game presents itself (sync 0, a frame shown once a refresh has passed) with or without OBS.
     directUncapped = uncapNow && !on;
     frameGenUncapped = uncapNow && on;
-    if (MyClientPresentation::UseMailbox(uncapNow, true, on, uncapNow && !on && LatencyOurs(swap, latency), true)) {
-        HRESULT mailboxFailure = S_OK;
-        if (MailboxFrame(swap, drawn, latency, mailboxFailure)) {
-            frameGenState.store(MyClientFeatures::FrameGenOff);
-            if (pacer.AverageMs() > 0) { pacer.Reset(); std::lock_guard guard(renderMutex); MyClientFrameGen::Forget(); }
-            TrimDisabledFrameGen();
-            presentTiming = {};   // the native path's averages must not include mailbox frames
-            mailboxTiming.Frame(entry, NowMs());
-            mailboxFrameNow = true;
-            return mailboxFailure;
-        }
-    }
-    if (!StopMailbox()) return S_OK;   // the mailbox presenter is stuck in a present: drop this frame rather than present beside it
-    // test265: with OBS's hook (no mailbox, the game presents on its own thread) a frame goes out only when the display
-    // can take one; otherwise it is left out and the game goes straight on, so Optimization runs it above the display's
-    // rate while every Present stays on the game's thread.
+    // test265: a frame goes out only when the display can take one; otherwise it is left out and the game goes straight
+    // on, so Optimization runs it above the display's rate while every Present stays on the game's thread.
     if (directUncapped) {
         // test271: test270's one-frame GPU wait is gone (it did not help and waited up to 100 ms).
         static std::atomic<unsigned> shown{0}, leftOut{0};
@@ -3146,7 +2327,10 @@ HRESULT PresentProxied(IDXGISwapChain* swap, UINT sync, UINT flags, ID3D12Resour
         // reaches the screen, so once frames were left out it never came back and nothing was shown).
         // test269: back to test266's timing (test268's latency-object gate stalled ~500 ms with OBS): a frame goes out
         // once a refresh period has passed since the last one shown.
-        const bool ready = screenGate.Take(NowMs(), displayHz.load());
+        // test361: and only once Windows has given the picture to draw into back.
+        const double at = NowMs();
+        const unsigned hz = displayHz.load();
+        const bool ready = at >= screenGate.Due(hz) && PictureBack(swap, at) && screenGate.Take(at, hz);
         (ready ? shown : leftOut).fetch_add(1);
         if (hooked && captureVsync.Frame(entry, displayHz.load())) {
             char text[200];
@@ -3158,14 +2342,17 @@ HRESULT PresentProxied(IDXGISwapChain* swap, UINT sync, UINT flags, ID3D12Resour
             const double secs = (NowMs() - since) / 1000.0;
             since = NowMs();
             const unsigned sh = shown.exchange(0), lo = leftOut.exchange(0);
-            char text[240];
-            std::snprintf(text, sizeof text, "Present (test277, %.0f s): game %.0f FPS, shown %.0f/s, left out %.0f/s, waited for the screen %u time(s)%s.",
+            char text[280];
+            std::snprintf(text, sizeof text, "Present (test277, %.0f s): game %.0f FPS, shown %.0f/s, left out %.0f/s, waited for the screen %u time(s)%s, "
+                          "for the next picture %u time(s), longest %.0f ms.",
                           secs, (sh + lo) / secs, sh / secs, lo / secs, screenGate.TakeWaited(),
-                          screenGate.Limited(NowMs()) ? " (it takes fewer than its rate)" : "");
+                          screenGate.Limited(NowMs()) ? " (it takes fewer than its rate)" : "", picturesKept.times.exchange(0), picturesKept.longestMs.exchange(0));
             Info(text);
         }
         if (!ready) return S_OK;
     }
+    // test366: behind another window too (docs/obs-stops.md); HoldToScreen has kept this frame to the screen's rate already.
+    else if (MyClientPictureReturn::LooksFirst(false, !GameInFront(), on) && !PictureBack(swap, NowMs())) return S_OK;
     if (on) {
         {   // the replay export reads the real back buffer; made-up frames in between would be captured instead
             std::lock_guard guard(captureMutex);
@@ -3246,12 +2433,16 @@ HRESULT PresentProxied(IDXGISwapChain* swap, UINT sync, UINT flags, ID3D12Resour
 // One game frame's Present: `present(sync, flags)` presents the current back buffer with exactly these. Frame Generation needs the game to draw into proxies (PresentProxied). Without them the extra frames
 // could only go out by holding the game's thread between them, which left the game slower than with Frame
 // Generation off (138 -> 52 FPS), so it then stays off and the HUD shows it as unavailable.
-// Behind another app: wait so the game keeps to the display's rate (PresentPolicy.h BackgroundWaitMs). Game present
-// thread only.
-void HoldBehind() {
+// Behind another app, or in front with Optimization off while Windows does not hold it: wait so the game keeps to the display's
+// rate (PresentPolicy.h BackgroundWaitMs, FrontHold). Game present thread only.
+void HoldToScreen() {
     static double last = 0;
     static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
-    const double wait = MyClientPresentation::BackgroundWaitMs(GameInFront(), NowMs() - last, displayHz.load());
+    static MyClientPresentation::FrontHold frontHold;
+    const bool front = GameInFront();
+    const double now = NowMs();
+    double wait = MyClientPresentation::BackgroundWaitMs(front, now - last, displayHz.load());
+    wait += frontHold.WaitMs(front && !MyClientGame::UncapFpsWanted(), now, displayHz.load());   // one of the two is always 0
     if (wait > 0) {
         LARGE_INTEGER due{};
         due.QuadPart = -static_cast<LONGLONG>(wait * 10000.0);   // 100 ns units, relative
@@ -3263,7 +2454,7 @@ void HoldBehind() {
 
 template <class PresentCall>
 HRESULT PresentFrame(IDXGISwapChain* swap, UINT sync, UINT flags, PresentCall present) {
-    HoldBehind();
+    HoldToScreen();
     ComPtr<ID3D12Resource> drawn;   // the proxy the game drew this frame into, when it draws into proxies
     {
         std::lock_guard guard(proxyMutex);
@@ -3275,7 +2466,6 @@ HRESULT PresentFrame(IDXGISwapChain* swap, UINT sync, UINT flags, PresentCall pr
         }
     }
     if (drawn) return PresentProxied(swap, sync, flags, drawn.Get(), present);
-    if (!StopMailbox()) return S_OK;
     const double entry = NowMs();
     HRESULT failure = S_OK;
     if (!WaitPresenterIdle(&failure)) return S_OK; // do not retire resources used by a busy presenter
@@ -3378,12 +2568,6 @@ void FpsLimitPace() {
     const double after = NowMs();
     next = (next > 0 && after - next < interval) ? next + interval : after + interval;
 }
-// test256: the game's own Present (not a nested or test one). Whatever path it takes, it lets the game start its next
-// frame afterwards (RelayGameLatency), also once OriginX's drawing has stopped: the game waits on OriginX's object.
-bool MailboxShows(IDXGISwapChain* swap) {
-    std::lock_guard lock(mailbox.mutex);
-    return mailbox.on && mailbox.swap.Get() == swap;
-}
 // test327 (temporary, remove after optimization phase 2): the game's frame times and the time the game's thread spends in
 // OriginX's Present beyond the real Present, read every 10 s by the bottleneck line (StartBottleneckThread).
 MyClientBottleneck::FrameHistogram gameFrames;
@@ -3422,7 +2606,7 @@ void NoteSmoothness() {
         const double seconds = (now - windowStart) / 1e9;
         char line[320];
         snprintf(line, sizeof(line), "Smoothness (test311, 10 s): game %.0f FPS, average frame %.2f ms, longest %.1f ms, %u over 40 ms; capture tools: %s",
-                 frames / seconds, frames ? sumNs / 1e6 / frames : 0.0, longest / 1e6, hitches, scaleprobe::CaptureModules().c_str());
+                 frames / seconds, frames ? sumNs / 1e6 / frames : 0.0, longest / 1e6, hitches, CaptureModules().c_str());
         Info(line);
         windowStart = now; frames = 0; hitches = 0; longest = 0; sumNs = 0;
     }
@@ -3579,13 +2763,21 @@ void StartBottleneckThread() {
                 Info(MyClientBottleneck::FormatBottleneck(MyClientBottleneck::Verdict(gpuPercent, threads), frames, gpuPercent, threads, per));
                 const auto tick = MyClientBottleneck::tickParts.Take();
                 if (tick.calls) Info(MyClientBottleneck::FormatTickParts(tick, seconds));
+                // test366: what the game's thread does in a frame, in a crowded place and once in a light one.
+                static MyClientFrameParts::Plan plan;
+                const double frameMs = frames.averageFps > 0 ? per.gameFrame / frames.averageFps : 0;
+                const auto take = plan.Next(tick.calls && GameInFront(), frameMs, GetTickCount64());
+                if (take != MyClientFrameParts::Take::None)
+                    MyClientFrameParts::Look(take, frameMs, MyClientBottleneck::frameThread.load(std::memory_order_relaxed),
+                                             MyClientBottleneck::frameFunction.load(std::memory_order_relaxed), [](const std::string& line) { Info(line); });
             } catch (...) {}
         }
     }).detach(); } catch (...) {}   // no thread: no bottleneck line, the game goes on
 }
+// test256: the game's own Present (not a nested or test one). Whatever path it takes, it lets the game start its next
+// frame afterwards (RelayGameLatency), also once OriginX's drawing has stopped: the game waits on OriginX's object.
 void GamePresentDone(IDXGISwapChain* swap) {
-    RelayGameLatency(swap, mailboxFrameNow || directUncapped || frameGenUncapped);
-    mailboxFrameNow = false;
+    RelayGameLatency(swap, directUncapped || frameGenUncapped);
     if (GamePresentationChain(swap)) { NoteGameExit(); NoteSmoothness(); }
 }
 HRESULT STDMETHODCALLTYPE PresentDetour(IDXGISwapChain* swap, UINT sync, UINT flags) {
@@ -3593,7 +2785,6 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDXGISwapChain* swap, UINT sync, UINT fl
     const bool outer = presentDepth == 0 && !readingPresentedBuffer && !(flags & DXGI_PRESENT_TEST);
     if (presentDepth++ == 0 && !readingPresentedBuffer && !(flags & DXGI_PRESENT_TEST) && GamePresentationChain(swap)) {
         NoteGameEntry();
-        scaleprobe::OnPresent();
         NoteGpu(swap);
         FpsLimitPace();
         uint64_t realNs = 0;
@@ -3607,7 +2798,6 @@ HRESULT STDMETHODCALLTYPE PresentDetour(IDXGISwapChain* swap, UINT sync, UINT fl
         });
         if (const uint64_t spent = QpcNs() - entered; spent > realNs) originxPresentNs.fetch_add(spent - realNs, std::memory_order_relaxed);
     } else {
-        if (outer && MailboxShows(swap)) StopMailbox();   // drawing stopped: the game presents itself again
         hr = CallPresent(swap, sync, flags);
     }
     if (outer) GamePresentDone(swap);
@@ -3619,7 +2809,6 @@ HRESULT STDMETHODCALLTYPE Present1Detour(IDXGISwapChain1* swap, UINT sync, UINT 
     const bool outer = presentDepth == 0 && !readingPresentedBuffer && !(flags & DXGI_PRESENT_TEST);
     if (presentDepth++ == 0 && !readingPresentedBuffer && !(flags & DXGI_PRESENT_TEST) && GamePresentationChain(swap)) {
         NoteGameEntry();
-        scaleprobe::OnPresent();
         NoteGpu(swap);
         FpsLimitPace();
         uint64_t realNs = 0;
@@ -3633,7 +2822,6 @@ HRESULT STDMETHODCALLTYPE Present1Detour(IDXGISwapChain1* swap, UINT sync, UINT 
         });
         if (const uint64_t spent = QpcNs() - entered; spent > realNs) originxPresentNs.fetch_add(spent - realNs, std::memory_order_relaxed);
     } else {
-        if (outer && MailboxShows(swap)) StopMailbox();
         hr = CallPresent1(swap, sync, flags, params);
     }
     if (outer) GamePresentDone(swap);
@@ -3679,7 +2867,7 @@ ComPtr<ID3D12Resource> MakeProxies(IDXGISwapChain* swap, UINT index) {
          std::to_string(rd.Width) + "x" + std::to_string(rd.Height) + "), so Frame Generation does not hold the game.");
     RECT client{};
     const bool haveClient = desc.OutputWindow && GetClientRect(desc.OutputWindow, &client);
-    Info("Resolution scale probe: swap chain " + std::to_string(rd.Width) + "x" + std::to_string(rd.Height) + " format " +
+    Info("Swap chain: " + std::to_string(rd.Width) + "x" + std::to_string(rd.Height) + " format " +
          std::to_string(static_cast<int>(rd.Format)) + " buffers " + std::to_string(desc.BufferCount) + ", window client " +
          (haveClient ? std::to_string(client.right - client.left) + "x" + std::to_string(client.bottom - client.top) : std::string("unknown")) +
          ", windowed=" + (desc.Windowed ? "yes" : "no") + ".");
@@ -3687,12 +2875,7 @@ ComPtr<ID3D12Resource> MakeProxies(IDXGISwapChain* swap, UINT index) {
 }
 HRESULT STDMETHODCALLTYPE GetBufferDetour(IDXGISwapChain* swap, UINT index, REFIID riid, void** out) {
     void* caller = _ReturnAddress();
-    const bool fromOriginX = scaleprobe::FromOriginX(caller);
-    if (!fromOriginX) {
-        scaleprobe::bufferCalls.fetch_add(1, std::memory_order_relaxed);
-        scaleprobe::bufferCaller.store(caller, std::memory_order_relaxed);
-    }
-    if (!MyClientPresentation::HandOutProxy(scaleprobe::FromGame(caller), fromOriginX)) return getBufferOrig(swap, index, riid, out);
+    if (!MyClientPresentation::HandOutProxy(FromGame(caller), FromOriginX(caller))) return getBufferOrig(swap, index, riid, out);
     if (readingPresentedBuffer || !out || !GamePresentationChain(swap)) return getBufferOrig(swap, index, riid, out);
     ComPtr<ID3D12Resource> proxy, first;
     size_t count = 0;
@@ -3717,15 +2900,14 @@ HRESULT STDMETHODCALLTYPE GetBufferDetour(IDXGISwapChain* swap, UINT index, REFI
         }
     }
     if (!known && proxyHooks) {
-        scaleprobe::Invalidate("new back buffers");
         proxy = MakeProxies(swap, index);
         if (!proxy) {
-            // Resolution scale probe: a chain the game draws into directly (once per chain).
+            // Swap chain line: a chain the game draws into directly (once per chain).
             static IDXGISwapChain* said = nullptr;
             DXGI_SWAP_CHAIN_DESC d{};
             if (said != swap && SUCCEEDED(swap->GetDesc(&d))) {
                 said = swap;
-                Info("Resolution scale probe: swap chain " + std::to_string(d.BufferDesc.Width) + "x" + std::to_string(d.BufferDesc.Height) +
+                Info("Swap chain: " + std::to_string(d.BufferDesc.Width) + "x" + std::to_string(d.BufferDesc.Height) +
                      " format " + std::to_string(static_cast<int>(d.BufferDesc.Format)) + " buffers " + std::to_string(d.BufferCount) +
                      " has no proxies (the game draws into the real back buffers).");
             }
@@ -3761,8 +2943,6 @@ void PrepareResize(IDXGISwapChain* swap, const char* operation) {
     // Never hold renderMutex while waiting for the presenter: it needs that lock
     // to finish its job. Removal can also break a presenter stuck in native Present.
     if (!resize.UntilReady("WaitPresenterIdle", 1000, [] { return WaitPresenterIdle(); })) return;
-    if (!resize.UntilReady("StopMailbox", 1000, [] { return StopMailbox(); })) return;
-    if (!resize.UntilReady("FlushPresentQueue", 1000, [] { return FlushPresentQueue(); })) return;
     std::lock_guard guard(renderMutex);
     if (!ReleaseTargets(&resize)) return; // device removed: retain state, let native resize report it
     ForgetProxies(swap);                 // our back-buffer references would make the resize fail
@@ -3773,14 +2953,14 @@ struct ResizeScope {
     ~ResizeScope() { insideResize = false; }
 };
 std::string Hex(HRESULT hr);
-// Resolution scale probe: what the game asked for and what the swap chain is after it (B1 needs both).
+// Swap chain line: what the game asked for and what the swap chain is after it (B1 needs both).
 void LogResize(IDXGISwapChain* swap, const char* method, UINT w, UINT h, DXGI_FORMAT format, UINT count, HRESULT hr) noexcept {
     try {
         DXGI_SWAP_CHAIN_DESC d{};
         RECT client{};
         const bool desc = SUCCEEDED(swap->GetDesc(&d));
         const bool haveClient = desc && d.OutputWindow && GetClientRect(d.OutputWindow, &client);
-        Info(std::string("Resolution scale probe: ") + method + " asked " + std::to_string(w) + "x" + std::to_string(h) +
+        Info(std::string("Swap chain: ") + method + " asked " + std::to_string(w) + "x" + std::to_string(h) +
              " (0 = the window's size) format " + std::to_string(static_cast<int>(format)) + " buffers " + std::to_string(count) +
              " -> " + Hex(hr) + ", now " + (desc ? std::to_string(d.BufferDesc.Width) + "x" + std::to_string(d.BufferDesc.Height) +
              " buffers " + std::to_string(d.BufferCount) : std::string("unknown")) + ", window client " +
@@ -3792,7 +2972,6 @@ HRESULT STDMETHODCALLTYPE ResizeDetour(IDXGISwapChain* swap, UINT count, UINT w,
     if (insideResize || !GamePresentationChain(swap)) return CallResize(swap, count, w, h, format, flags);
     ResizeScope resize;
     PrepareResize(swap, "ResizeBuffers");
-    scaleprobe::Invalidate("resize");
     const HRESULT hr = CallResize(swap, count, w, h, format, KeepTearing(swap, flags));
     LogResize(swap, "ResizeBuffers", w, h, format, count, hr);
     return hr;
@@ -3802,30 +2981,11 @@ HRESULT STDMETHODCALLTYPE Resize1Detour(IDXGISwapChain3* swap, UINT count, UINT 
     if (insideResize || !GamePresentationChain(swap)) return CallResize1(swap, count, w, h, format, flags, mask, queues);
     ResizeScope resize;
     PrepareResize(swap, "ResizeBuffers1");
-    scaleprobe::Invalidate("resize");
-    // test257: queues the game names for its buffers would move the chain back onto its own queue.
-    std::vector<IUnknown*> ours;
-    {
-        std::lock_guard guard(presentQueue.mutex);
-        DXGI_SWAP_CHAIN_DESC d{};
-        if (queues && static_cast<IDXGISwapChain*>(swap) == presentQueue.chain && SUCCEEDED(swap->GetDesc(&d)))
-            ours.assign(count ? count : d.BufferCount, presentQueue.queue.Get());
-    }
-    if (!ours.empty()) queues = ours.data();
     const HRESULT hr = CallResize1(swap, count, w, h, format, KeepTearing(swap, flags), mask, queues);
     LogResize(swap, "ResizeBuffers1", w, h, format, count, hr);
     return hr;
 }
 
-// The game's swap chain is made with ALLOW_TEARING added, so presents with V-Sync off are not held until the
-// display refreshes (Windows otherwise caps a windowed game at the refresh rate). Only flip-model chains take
-// the flag; if the system refuses it the chain is made exactly as the game asked.
-// test255: switched off (AddTearingToChain in PresentPolicy.h). test250 had also made the chain as the game asks, but
-// with gfx_vsync 0 the game adds the flag itself; with gfx_vsync 1 only OriginX added it (author 2026-12-15).
-bool WantsTearing(DXGI_SWAP_EFFECT effect, UINT flags) {
-    return MyClientPresentation::AddTearingToChain() && tearingSupported && !(flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) &&
-           (effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || effect == DXGI_SWAP_EFFECT_FLIP_DISCARD);
-}
 // A D3D12 swap chain is made on the queue that presents it, the game's direct queue: known before its first
 // ExecuteCommandLists, so its first back buffers can already be proxies.
 void NoteQueue(IUnknown* maybeQueue) {
@@ -3836,187 +2996,55 @@ void NoteQueue(IUnknown* maybeQueue) {
     ID3D12CommandQueue* raw = queue.Detach();
     if (!gameQueue.compare_exchange_strong(expected, raw)) raw->Release();
 }
-template <class Desc, class Make>
-HRESULT MakeChain(const Desc* desc, Make make) {
-    if (!desc || !WantsTearing(desc->SwapEffect, desc->Flags)) return make(desc);
-    Desc changed = *desc;
-    changed.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-    const HRESULT hr = make(&changed);
-    if (SUCCEEDED(hr)) {
-        if (tearingChains.fetch_add(1) == 0) Info("Swap chain made with ALLOW_TEARING added (V-Sync can be switched off in a window).");
-        return hr;
-    }
-    char code[16];
-    std::snprintf(code, sizeof code, "0x%08X", static_cast<uint32_t>(hr));
-    Warn(std::string("Swap chain with ALLOW_TEARING refused (") + code + "); made as the game asked.");
-    return make(desc);
-}
 void HookFromGameChain(IUnknown* chain, IUnknown* device);
 thread_local bool probing = false;   // this thread is making the throw-away swap chain of FindTargets
 
-// test257: the game's chain is made by make(queue) on OriginX's present queue and hooked as before. If that cannot be
-// made, or its Present is not hooked (its presents could then not wait for the game's drawing), it is made on the
-// game's own queue `device`, as the game asked.
-template <class Out, class Make>
-HRESULT MakeGameChain(IUnknown* device, Out** out, Make make) {
-    if (ID3D12CommandQueue* ours = out ? PresentQueueFor(device) : nullptr) {
-        const HRESULT hr = make(static_cast<IUnknown*>(ours));
-        if (SUCCEEDED(hr) && *out) {
-            HookFromGameChain(*out, device);
-            IDXGISwapChain* chain = *out;
-            if (enabled.load() && gamePresentationChain.load() == chain) {
-                {
-                    std::lock_guard guard(presentQueue.mutex);
-                    presentQueue.chain = chain;
-                }
-                static std::atomic<bool> told{false};
-                if (!told.exchange(true))
-                    Info("Present queue: the game's swap chain presents on OriginX's own queue, so a Present waiting for the "
-                         "display never holds the game's drawing (test257).");
-                return hr;
-            }
-            (*out)->Release();
-            *out = nullptr;
-            RefusePresentQueue("the chain's Present could not be hooked");
-        } else if (FAILED(hr)) {
-            char code[16];
-            std::snprintf(code, sizeof code, "0x%08X", static_cast<uint32_t>(hr));
-            RefusePresentQueue(std::string("the chain could not be made on OriginX's queue (") + code + ")");
-        }
-    }
-    const HRESULT hr = make(device);
-    if (SUCCEEDED(hr) && out && *out) {
-        {
-            std::lock_guard guard(presentQueue.mutex);
-            if (presentQueue.chain == static_cast<IDXGISwapChain*>(*out)) presentQueue.chain = nullptr;   // a new chain at an old address
-        }
-        HookFromGameChain(*out, device);
-    }
+// The game's chain is made exactly as the game asks and hooked.
+template <class Out>
+HRESULT HookMade(IUnknown* device, Out** out, HRESULT hr) {
+    if (SUCCEEDED(hr) && out && *out) HookFromGameChain(*out, device);
     return hr;
 }
 
 HRESULT STDMETHODCALLTYPE CreateChainDetour(IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out) {
     if (probing) return createChainOrig(factory, device, desc, out);
     NoteQueue(device);
-    HRESULT hr;
-    if (!desc) {
-        hr = createChainOrig(factory, device, desc, out);
-        if (SUCCEEDED(hr) && out) HookFromGameChain(*out, device);
-    } else {
-        // Legacy desc: its swap effect lives in SwapEffect, flags in Flags, same as DESC1.
-        hr = MakeGameChain(device, out, [&](IUnknown* queue) {
-            return MakeChain(static_cast<const DXGI_SWAP_CHAIN_DESC*>(desc), [&](const DXGI_SWAP_CHAIN_DESC* d) {
-                return createChainOrig(factory, queue, const_cast<DXGI_SWAP_CHAIN_DESC*>(d), out);
-            });
-        });
-    }
-    return hr;
+    return HookMade(device, out, createChainOrig(factory, device, desc, out));
 }
 HRESULT STDMETHODCALLTYPE CreateHwndDetour(IDXGIFactory2* factory, IUnknown* device, HWND window, const DXGI_SWAP_CHAIN_DESC1* desc,
                                            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGIOutput* output, IDXGISwapChain1** out) {
     if (probing) return createHwndOrig(factory, device, window, desc, fullscreen, output, out);
     NoteQueue(device);
-    return MakeGameChain(device, out, [&](IUnknown* queue) {
-        return MakeChain(desc, [&](const DXGI_SWAP_CHAIN_DESC1* d) { return createHwndOrig(factory, queue, window, d, fullscreen, output, out); });
-    });
+    return HookMade(device, out, createHwndOrig(factory, device, window, desc, fullscreen, output, out));
 }
 HRESULT STDMETHODCALLTYPE CreateCoreDetour(IDXGIFactory2* factory, IUnknown* device, IUnknown* window, const DXGI_SWAP_CHAIN_DESC1* desc,
                                            IDXGIOutput* output, IDXGISwapChain1** out) {
     if (probing) return createCoreOrig(factory, device, window, desc, output, out);
     NoteQueue(device);
-    return MakeGameChain(device, out, [&](IUnknown* queue) {
-        return MakeChain(desc, [&](const DXGI_SWAP_CHAIN_DESC1* d) { return createCoreOrig(factory, queue, window, d, output, out); });
-    });
+    return HookMade(device, out, createCoreOrig(factory, device, window, desc, output, out));
 }
 HRESULT STDMETHODCALLTYPE CreateCompDetour(IDXGIFactory2* factory, IUnknown* device, const DXGI_SWAP_CHAIN_DESC1* desc,
                                            IDXGIOutput* output, IDXGISwapChain1** out) {
     if (probing) return createCompOrig(factory, device, desc, output, out);
     NoteQueue(device);
-    return MakeGameChain(device, out, [&](IUnknown* queue) {
-        return MakeChain(desc, [&](const DXGI_SWAP_CHAIN_DESC1* d) { return createCompOrig(factory, queue, d, output, out); });
-    });
+    return HookMade(device, out, createCompOrig(factory, device, desc, output, out));
 }
-// test302 (diagnostics only, nothing is changed): the author's game stalls ~0.48 s every ~0.75 s with OBS while
-// Oderso does not, and the GPU of the game's queue stops during the gap. Signal / Wait / ExecuteCommandLists on any
-// queue from outside the game (OBS, OriginX's own) go into a small ring; each stall line is followed by what happened
-// around it. A Wait for a fence value the GPU had not reached yet holds that queue until it is signalled.
-struct QueueEvent {
-    double at;
-    void* caller;
-    void* queue;
-    void* fence;
-    UINT64 value, completed;
-    char kind;   // 'S' Signal, 'W' Wait, 'E' ExecuteCommandLists
-};
-QueueEvent queueEvents[256];
-std::atomic<uint32_t> queueEventNext{0};
-std::atomic<unsigned> outsideSignals{0}, outsideWaits{0}, outsideWaitsAhead{0}, outsideExecutes{0};
-std::atomic<void*> outsideLastCaller{nullptr};
-uintptr_t gameImageStart = 0, gameImageEnd = 0;
-bool FromGame(void* caller) {
-    if (!gameImageStart) {
-        MODULEINFO info{};
-        if (GetModuleInformation(GetCurrentProcess(), GetModuleHandleW(nullptr), &info, sizeof info)) {
-            gameImageStart = reinterpret_cast<uintptr_t>(info.lpBaseOfDll);
-            gameImageEnd = gameImageStart + info.SizeOfImage;
-        } else gameImageStart = 1;
-    }
-    const auto a = reinterpret_cast<uintptr_t>(caller);
-    return a >= gameImageStart && a < gameImageEnd;
-}
-void NoteQueueEvent(char kind, ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value, void* caller) noexcept {
-    if (FromGame(caller)) return;   // the game's own calls (thousands a second) are not kept
-    UINT64 done = 0;
-    if (fence) done = fence->GetCompletedValue();
-    const uint32_t i = queueEventNext.fetch_add(1) % 256;
-    queueEvents[i] = {NowMs(), caller, queue, fence, value, done, kind};
-    if (kind == 'S') outsideSignals.fetch_add(1);
-    else if (kind == 'W') { outsideWaits.fetch_add(1); if (done < value) outsideWaitsAhead.fetch_add(1); }
-    else outsideExecutes.fetch_add(1);
-    outsideLastCaller.store(caller);
-}
+// test352: two steps are not OriginX's own calls. dxgi.dll puts a Wait into the game's queue for a picture Windows still holds;
+// d3d11on12.dll signals once OBS's or Discord's copy is in (only they use it in the game).
 HRESULT STDMETHODCALLTYPE SignalDetour(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
-    NoteQueueEvent('S', queue, fence, value, _ReturnAddress());
-    return signalOrig(queue, fence, value);
+    const HRESULT hr = signalOrig(queue, fence, value);
+    if (queue == gameQueue.load() && on12Module.Has(_ReturnAddress())) MarkStep(MyClientQueueSteps::Step::Capture);
+    return hr;
 }
 HRESULT STDMETHODCALLTYPE WaitDetour(ID3D12CommandQueue* queue, ID3D12Fence* fence, UINT64 value) {
-    NoteQueueEvent('W', queue, fence, value, _ReturnAddress());
-    return waitOrig(queue, fence, value);
-}
-// Lines for the events between `from` and `to` (watchdog / game thread, after a stall).
-void ReportQueueEvents(double from, double to) {
-    static int reports = 0;
-    if (reports >= 25) return;
-    reports++;
-    const uint32_t end = queueEventNext.load();
-    const uint32_t first = end > 256 ? end - 256 : 0;
-    std::string line = "Queue events (test302) around the stall:";
-    int shown = 0, skipped = 0;
-    void* game = gameQueue.load();
-    for (uint32_t n = first; n < end; ++n) {
-        const QueueEvent e = queueEvents[n % 256];
-        if (e.at < from || e.at > to) continue;
-        if (shown >= 24) { skipped++; continue; }
-        shown++;
-        char part[200];
-        std::snprintf(part, sizeof part, " [%+.0f ms %c %s %s fence=%04llX value=%llu done=%llu]", e.at - from, e.kind,
-                      scaleprobe::ModuleOf(e.caller).c_str(), e.queue == game ? "gameQ" : "otherQ",
-                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(e.fence) & 0xFFFF),
-                      static_cast<unsigned long long>(e.value), static_cast<unsigned long long>(e.completed));
-        line += part;
+    const HRESULT hr = waitOrig(queue, fence, value);
+    if (queue == gameQueue.load()) {
+        if (dxgiModule.Has(_ReturnAddress())) {
+            MarkStep(MyClientQueueSteps::Step::Return);
+            NotePictureWait(fence, value);
+        } else if (on12Module.Has(_ReturnAddress())) MarkStep(MyClientQueueSteps::Step::Capture);
     }
-    if (!shown) line += " none from outside the game";
-    if (skipped) line += " (+" + std::to_string(skipped) + " more)";
-    Info(line);
-}
-void ReportQueueCounts() {   // every 10 s, from the capture check
-    static unsigned ls = 0, lw = 0, la = 0, le = 0;
-    const unsigned s = outsideSignals.load(), w = outsideWaits.load(), a = outsideWaitsAhead.load(), e = outsideExecutes.load();
-    if (s == ls && w == lw && e == le) return;
-    Info("Queue calls from outside the game (test302, 10 s): Signal " + std::to_string(s - ls) + ", Wait " + std::to_string(w - lw) +
-         " (" + std::to_string(a - la) + " for a value not yet reached), ExecuteCommandLists " + std::to_string(e - le) +
-         "; last by " + scaleprobe::ModuleOf(outsideLastCaller.load()) + ".");
-    ls = s; lw = w; la = a; le = e;
+    return hr;
 }
 void STDMETHODCALLTYPE ExecuteDetour(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
     if (!gameQueue.load() && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
@@ -4024,8 +3052,6 @@ void STDMETHODCALLTYPE ExecuteDetour(ID3D12CommandQueue* queue, UINT count, ID3D
         queue->AddRef();
         if (!gameQueue.compare_exchange_strong(expected, queue)) queue->Release();
     }
-    scaleprobe::Executed(queue == gameQueue.load(), count, lists, _ReturnAddress());
-    NoteQueueEvent('E', queue, nullptr, count, _ReturnAddress());   // test302
     executeOrig(queue, count, lists);
 }
 
@@ -4086,21 +3112,8 @@ void ChainTargetsOf(IDXGISwapChain3* swap, ID3D12CommandQueue* queue) {
     resize1Target = swapTable[39];    // IDXGISwapChain3::ResizeBuffers1
     void** queueTable = *reinterpret_cast<void***>(queue);
     executeTarget = queueTable[10];   // ID3D12CommandQueue::ExecuteCommandLists
-    signalTarget = queueTable[14];    // ID3D12CommandQueue::Signal (test302, diagnostics)
-    waitTarget = queueTable[15];      // ID3D12CommandQueue::Wait (test302, diagnostics)
-    // Frame steps (test333): the command list calls, from a throw-away list (every list of the device shares them).
-    ComPtr<ID3D12Device> dev;
-    ComPtr<ID3D12CommandAllocator> alloc;
-    ComPtr<ID3D12GraphicsCommandList> list;
-    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return;
-    if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) || !alloc ||
-        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))) || !list)
-        return;
-    list->Close();
-    void** listTable = *reinterpret_cast<void***>(list.Get());
-    for (scaleprobe::Fn* f : scaleprobe::kFns) f->target = listTable[f->slot];
-    ComPtr<ID3D12GraphicsCommandList4> list4;
-    if (SUCCEEDED(list.As(&list4)) && list4) scaleprobe::fnPass.target = (*reinterpret_cast<void***>(list4.Get()))[scaleprobe::fnPass.slot];
+    signalTarget = queueTable[14];    // ID3D12CommandQueue::Signal (test352, diagnostics)
+    waitTarget = queueTable[15];      // ID3D12CommandQueue::Wait (test352, diagnostics)
 }
 
 // The same addresses from a throw-away device and swap chain, for a game that made its swap chain before the
@@ -4396,11 +3409,13 @@ bool HookChainFunctions(const char* from) {
         return false;
     }
     // Both or no proxies: a proxy index with the real buffers (or the other way round) would mix the game's pictures.
-    // test302 Signal/Wait diagnostics removed in test305 (the hooks are no longer put in).
+    // test352: without these two the marks after the Windows and the capture step are missing, nothing else.
+    if (!Hook(signalTarget, &SignalDetour, signalOrig)) signalOrig = nullptr;
+    if (!Hook(waitTarget, &WaitDetour, waitOrig)) waitOrig = nullptr;
     if (!Hook(getBufferTarget, &GetBufferDetour, getBufferOrig)) getBufferOrig = nullptr;
     if (!Hook(indexTarget, &IndexDetour, indexOrig)) indexOrig = nullptr;
     proxyHooks = getBufferOrig && indexOrig;
-    // test256 mailbox: the game waits on OriginX's frame-latency object, so it is not held to each refresh.
+    // test256: the game waits on OriginX's frame-latency object, so it is not held to each refresh.
     if (!Hook(latencyTarget, &LatencyObjectDetour, latencyOrig)) latencyOrig = nullptr;
     hud.Data()->dllState = MyClientHudFrame::NotReady;   // a failed earlier attempt may have said Unsupported
     enabled.store(true);
@@ -4506,7 +3521,7 @@ bool Start(const Host& h, bool probe) {
         // enough and nothing in DXGI is called (making a factory here woke the GPU and held the start ~7 s).
         if (!GetModuleHandleW(L"dxgi.dll") && (exportHooks = HookFactoryExports())) {
             waitGameChain = true;
-            Info("In-game drawing (test319): dxgi.dll not loaded yet; the game's first DXGI factory brings the creation hooks in.");
+            Info("In-game drawing: dxgi.dll not loaded yet; the game's first DXGI factory brings the creation hooks in.");
         } else if (!FindFactoryTargets(why)) {
             exportHooks = HookFactoryExports();
             Warn("In-game drawing: no DXGI factory at load (" + why + "); " +
@@ -4519,7 +3534,7 @@ bool Start(const Host& h, bool probe) {
         static bool waiting = false;
         if (!waiting) {
             waiting = true;
-            Info("In-game drawing (test326): no probe at enable; the game's own swap chain brings the hooks in "
+            Info("In-game drawing: no probe at enable; the game's own swap chain brings the hooks in "
                  "(a probe follows only if none comes in 20 s).");
             if (HANDLE thread = CreateThread(nullptr, 0, ProbeFallback, nullptr, 0, nullptr)) CloseHandle(thread);
         }
@@ -4547,7 +3562,6 @@ void PollPresentationHooks() {
 }
 
 void Stop() {
-    scaleprobe::Invalidate("stop");
     enabled.store(false);
     std::lock_guard guard(renderMutex);
     ReleaseTargets();
@@ -4569,7 +3583,6 @@ void SetMatrices(const float view[16], const float proj[16], float x, float y, f
         std::memcpy(matrices.proj, proj, sizeof matrices.proj);
         matricesPos[0] = x; matricesPos[1] = y; matricesPos[2] = z;
         matricesAt = GetTickCount64();
-        scaleprobe::worldAt.store(matricesAt);
         warnMismatch = nameMarkFrames.Latch(frame);
         if (warnMismatch) tagFrame = nameMarkFrames.ForDraw(true).frame;
     }
@@ -4670,6 +3683,6 @@ bool DrainGameGpu() {
                         SUCCEEDED(barrier->SetEventOnCompletion(1, event));
     const bool done = queued && WaitForSingleObject(event, 250) == WAIT_OBJECT_0;
     CloseHandle(event);
-    return done && FlushPresentQueue();   // test258: OriginX's work on the back buffers runs on its own queue
+    return done;
 }
 }  // namespace MyClientCompositor

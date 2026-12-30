@@ -109,6 +109,14 @@ inline const std::string& MapBlockName(const BlockType& type)
     return *reinterpret_cast<const std::string*>(At(fullName, Layout::HashString));
 }
 
+// The hash the game keeps beside that name (HashedString: the hash, then the text).
+inline std::uint64_t MapBlockNameHash(const BlockType& type)
+{
+    std::uint64_t hash;
+    std::memcpy(&hash, At(At(&type, Layout::BlockNames), Layout::BlockFullName), sizeof hash);
+    return hash;
+}
+
 inline const std::string& BiomeName(const Biome& biome)
 {
     const auto* hash = At(&biome, Layout::BiomeHash);

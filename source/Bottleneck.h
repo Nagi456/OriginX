@@ -43,7 +43,7 @@ struct FrameHistogram {
 struct FrameStats { uint32_t frames = 0; double averageFps = 0, low1Fps = 0, longestMs = 0; };
 
 // Each frame counts as its bin's middle, except the last bin: the longest frame (at least 100 ms).
-// 1 % low = average FPS of the slowest (n-1)/100+1 frames, the same rule as FpsBenchmark.h Summarize.
+// 1 % low = average FPS of the slowest (n-1)/100+1 frames.
 inline FrameStats Summarize(const FrameHistogram::Snapshot& snap) {
     FrameStats out;
     out.longestMs = snap.longestNs / 1e6;
@@ -200,6 +200,7 @@ inline bool Own3dEngine(const std::string& instance, uint32_t pid) {
 }
 
 inline std::atomic<uint32_t> frameThread{0}, tickThread{0};   // threads running renderCurrentFrame / the world tick
+inline std::atomic<const void*> frameFunction{nullptr};   // the game's renderCurrentFrame (test366, FrameSampler.cpp)
 inline TickParts tickParts;
 
 }  // namespace MyClientBottleneck

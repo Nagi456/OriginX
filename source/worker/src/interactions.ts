@@ -4,18 +4,21 @@
 import type { Ctx, Env } from "./env";
 import { verifyDiscord } from "./crypto";
 import { DiscordError, addRole, registerCommands } from "./discord";
+import { answerRequest, pcCommand } from "./pass";
 
 const PING = 1;
 const COMMAND = 2;
 const BUTTON = 3;
 const PONG = 1;
 const MESSAGE = 4;
+const UPDATE_MESSAGE = 7;
 const ONLY_YOU = 64;
 const ADMINISTRATOR = 1n << 3n;
 
 interface Interaction {
   type: number;
-  data?: { name?: string; custom_id?: string };
+  channel_id?: string;
+  data?: { name?: string; custom_id?: string; options?: Array<{ name: string; options?: Array<{ name: string; value?: unknown }> }> };
   member?: { roles?: string[]; permissions?: string; user?: { id: string } };
 }
 
@@ -88,6 +91,30 @@ export async function handleInteraction(request: Request, env: Env, ctx: Ctx, no
       content: "OriginX を使うには、下のボタンで認証してください。\nPress the button below to verify and use OriginX.",
       components: [{ type: 1, components: [{ type: 2, style: 3, custom_id: "originx-verify", label: "認証する / Verify" }] }],
     });
+  }
+
+  // New PCs (pass.ts): the author's buttons in the approval channel, and /pc.
+  if (interaction.type === COMMAND && interaction.data?.name === "pc") {
+    if (!isAdmin(interaction.member?.permissions)) return privateReply("管理者だけが使えます。/ Only administrators can use this.");
+    const sub = interaction.data.options?.[0];
+    const value = (name: string) => sub?.options?.find((o) => o.name === name)?.value;
+    try {
+      return privateReply(await pcCommand(env, sub?.name ?? "", String(value("user") ?? ""), value("count") as number | undefined));
+    } catch (e) {
+      console.error("/pc failed", e instanceof Error ? e.message : "");
+      return privateReply("記録を読めませんでした。少し待ってからもう一度お試しください。");
+    }
+  }
+  if (interaction.type === BUTTON && interaction.data?.custom_id?.startsWith("pc:")) {
+    if (!isAdmin(interaction.member?.permissions) || !env.APPROVAL_CHANNEL_ID || interaction.channel_id !== env.APPROVAL_CHANNEL_ID)
+      return privateReply("管理者だけが使えます。/ Only administrators can use this.");
+    try {
+      const done = await answerRequest(env, interaction.data.custom_id);
+      if (done) return Response.json({ type: UPDATE_MESSAGE, data: { content: done, components: [], allowed_mentions: { parse: [] } } });
+    } catch (e) {
+      console.error("approval failed", e instanceof Error ? e.message : "");
+      return privateReply("記録できませんでした。もう一度押してください。");
+    }
   }
 
   if (interaction.type === BUTTON && interaction.data?.custom_id === "originx-verify") {

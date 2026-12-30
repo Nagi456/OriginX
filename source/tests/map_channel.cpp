@@ -19,8 +19,6 @@ int main(){
  assert(ConnectionLocality(true,true,1,"example.org")==2);
  assert(ConnectionLocality(true,true,0,"example.org")!=1);
  // Cave mode: in when the roof is 6+ above the eyes, out again only when it is 2 or less (no flicker in between).
- assert(!CaveNext(false,70,65.0) && CaveNext(false,71,65.0) && CaveNext(true,68,65.0) && !CaveNext(true,67,65.0));
- assert(!CaveNext(true,-64,65.0));   // no block above at all: open sky
  s=valid;s.cave=2;assert(!Valid(s,42));s.cave=1;assert(Valid(s,42));
  static_assert(Version==4 && offsetof(Shared,cave)==100592 && offsetof(Shared,biomes)==100600 && offsetof(Shared,blocks)==116984 &&
                offsetof(Shared,under)==149752 && sizeof(Shared)==182520);

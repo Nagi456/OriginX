@@ -9,6 +9,7 @@
 #include "mc/deps/nbt/CompoundTagVariant.h"
 #include "mc/deps/vanilla_components/AABBShapeComponent.h"
 #include "mc/entity/components/ActorEquipmentComponent.h"
+#include "mc/entity/components/AttributesComponent.h"
 #include "mc/entity/components/UserEntityIdentifierComponent.h"
 #include "mc/world/ContainerID.h"
 #include "mc/world/SimpleContainer.h"
@@ -18,6 +19,8 @@
 #include "mc/world/actor/player/Inventory.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/actor/player/PlayerInventory.h"
+#include "mc/world/attribute/Attribute.h"
+#include "mc/world/attribute/AttributeInstance.h"
 #include "mc/world/item/Item.h"
 #include "mc/world/item/ItemStack.h"
 #include "mc/world/level/block/Block.h"
@@ -40,6 +43,10 @@ static_assert(offsetof(Actor, mCategories) == ActorCategories[HeaderIndex]);
 static_assert(sizeof(ActorCategory) == sizeof(std::uint32_t) && static_cast<std::uint32_t>(ActorCategory::Player) == kPlayerCategory);
 static_assert(offsetof(Actor, mBuiltInComponents) == ActorBuiltInComponents[HeaderIndex]);
 static_assert(offsetof(BuiltInActorComponents, mAABBShapeComponent) == BuiltInAabbShape[HeaderIndex]);
+static_assert(sizeof(::AttributesComponent) == sizeof(Mine::AttributesComponent) && offsetof(Attribute, mIDValue) == AttributeId);
+// 26.45 steps 0x80 bytes in its own code (0x38f1613: shl r8, 5); its SDK header is that of the later games.
+static_assert((HeaderIndex == 0 || sizeof(AttributeInstance) == AttributeInstanceSize[HeaderIndex]) && offsetof(AttributeInstance, mAttribute) == InstanceAttribute &&
+              offsetof(AttributeInstance, mCurrentValues) + 4 == InstanceMost);
 static_assert(sizeof(BuiltInActorComponents::mAABBShapeComponent) == sizeof(void*));
 static_assert(offsetof(AABBShapeComponent, mAABB) == AabbShapeAabb[HeaderIndex]);
 static_assert(offsetof(Player, mInventory) == PlayerInventoryPtr[HeaderIndex]);

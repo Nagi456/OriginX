@@ -8,7 +8,6 @@ namespace MenuMotion {
 constexpr float kOpenMs = 260;                              // the panel: fade in, grow from 94 %, rise into place
 constexpr float kOpenRise = 16;                             // design units the panel rises
 constexpr float kTileDelayMs = 90, kTileRowMs = 40, kTileColMs = 14, kTileMs = 220, kTileRise = 10;
-constexpr float kGlideMs = 55;                              // scroll smoothing time constant (settles in ~0.2 s)
 constexpr unsigned char kDimAlpha = 64;                     // the game behind the open menu: 25 % darker
 
 inline float EaseOut(float t)
@@ -27,12 +26,6 @@ inline float TileT(float ms, int row, int col)
 inline float OpenDoneMs(int rows, int cols)
 {
     return kTileDelayMs + (rows - 1) * kTileRowMs + (cols - 1) * kTileColMs + kTileMs;
-}
-// One frame of the scroll glide toward `target` (rows); lands exactly once it is within 0.002 of it.
-inline float Glide(float shown, float target, float dtMs)
-{
-    const float v = shown + (target - shown) * (1 - std::exp(-dtMs / kGlideMs));
-    return std::fabs(target - v) < 0.002f ? target : v;
 }
 // How much of a row at height y shows: 0 at the list's top/bottom edge, 1 once a band inside it.
 inline float EdgeFade(float y, float top, float bottom, float topBand, float bottomBand)

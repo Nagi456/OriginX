@@ -10,6 +10,7 @@
 // cube round it, another one a red cube).
 #include "Schematic.h"
 
+#include "../HookRest.h"
 #include "../SchematicChannel.h"
 #include "../SchematicFile.h"
 #include "ClientSlots.h"
@@ -65,6 +66,7 @@ struct LevelRendererCameraGate {};   // the hook's `this` is only passed on
 constexpr float kCompareNear = 48.f;      // blocks: parts nearer than this are compared with the world in every round
 constexpr double kCompareMs = 0.1;        // a frame
 constexpr float kWarnOpacity = 0.45f;
+constexpr float kArrowOpacity = 0.9f;
 constexpr float kReach = 128.f;            // blocks: farther parts are not built or drawn
 constexpr float kForget = 160.f;           // blocks: farther parts give their memory back
 constexpr std::size_t kMostVertices = 1'500'000;
@@ -238,12 +240,8 @@ void ReadFile(std::wstring path, std::uint32_t load)
 }
 
 // ---- What is shown (render thread) ----
-// The game's ItemRenderCall (26.51.1): +8 mce::Mesh, +0x280 float 1.0, +0x288 mce::TexturePtr (the block atlas),
-// +0x2A9 vertex colours, +0x2AB blend. Read from renderObject 0x47B4A90 (test183, test188). The draw command keeps a
-// pointer to the mesh, so a buffer stays where it is and is freed a while after its last draw (Bury).
-constexpr std::size_t kCallMesh = 0x8, kCallScale = 0x280, kCallTexture = 0x288, kCallSize = 0x2B0;
-constexpr std::size_t kCallColour = 0x2A9, kCallBlend = 0x2AB;
-static_assert(kCallMesh + Schem::kMeshSize <= kCallScale && kCallTexture + Schem::kTexturePtrSize <= kCallSize);
+// The game's ItemRenderCall (Schem::kCall*; first read from 26.51.1's renderObject 0x47B4A90, test183 and test188). The
+// draw command keeps a pointer to the mesh, so a buffer stays where it is and is freed a while after its last draw (Bury).
 using Shared = std::shared_ptr<const void>;
 
 enum class Kind : char { Unknown, Normal, StandIn, Broken };   // Unknown: not tried alone yet; Broken: the game faulted on it
@@ -254,7 +252,6 @@ struct Section {
 struct Job {   // the section being built
     int section = -1;
     int next = 0;                // its next cell
-    int layer = -1;
     bool pointAgain = false;     // a fault put the builder back to how it was made
     std::vector<World::Vec3> at;
     std::vector<Schem::Vec4> normal;
@@ -270,13 +267,16 @@ struct View {
     std::vector<char> used;
     std::vector<const void*> blocks;   // by palette number; null = this game does not know it
     std::vector<Kind> kinds;
-    std::vector<std::uint8_t> layers;  // the render layer of each
+    std::vector<std::uint8_t> renderLayers;   // of each
     std::vector<char> grass, snow;
+    std::vector<std::optional<Compare::Way>> ways;   // the way each faces, in the file's directions
+    std::vector<char> waysKnown;
     std::size_t made = 0, probed = 0;  // palette entries with a block / tried alone
     std::uint32_t unknown = 0;
     Plan::Grid grid;
     std::vector<Section> sections;
     std::vector<Section> warnings;     // the yellow and red cubes of each section
+    std::vector<Section> arrows;       // on the yellow ones that face the wrong way
     std::vector<char> stale, warnStale;   // what stands in the world changed: its mesh / its cubes are made again
     std::vector<Compare::Mark> marks;  // of each cell, as last seen
     std::vector<std::uint32_t> placed; // right blocks by palette number
@@ -289,9 +289,8 @@ struct View {
     std::vector<std::uint64_t> notBefore;   // not 0: a section whose chunks are not there yet, asked again then
     Job job;
     Plan::LayerFollow follow;
-    int layer = -1;               // the only layer shown; -1 with `layerOnly` = none of them
-    bool layerOnly = false;
-    std::uint32_t mirror = 0;
+    Plan::Layers layers;          // what is shown
+    Plan::Turn turn;
     std::size_t vertices = 0;
     bool full = false, shownLogged = false;
     std::uint64_t restUntil = 0;  // nothing is left to build: the sections are looked over again then
@@ -343,14 +342,14 @@ std::unordered_map<Pair, Compare::Mark, PairHash> judged;   // the game has one 
 // ---- Our BlockSource ----
 struct Answers {
     World::BlockPos corner{};       // where the schematic's lowest corner stands
-    int layer = -1;                 // >= 0: only this layer is there
+    Plan::Layers layers;            // what is there
     const void* alone = nullptr;    // not null: this block at `corner` and nothing else
 } answers;
 const void* BlockAt(const void*, const World::BlockPos* pos)
 {
     const int x = pos->x - answers.corner.x, y = pos->y - answers.corner.y, z = pos->z - answers.corner.z;
     if (answers.alone) return x == 0 && y == 0 && z == 0 ? answers.alone : air;
-    if (answers.layer >= 0 && y != answers.layer) return air;
+    if (!answers.layers.Has(y)) return air;
     const int p = view.data.At(x, y, z);
     const void* block = p >= 0 && static_cast<std::size_t>(p) < view.blocks.size() ? view.blocks[static_cast<std::size_t>(p)] : nullptr;
     return block ? block : air;
@@ -527,9 +526,9 @@ void Sweep()
     for (auto& g : grave) {
         if (frame - g.frame < 8 || now - g.at < 1000) { grave[kept++] = g; continue; }
         if (!Try([&] {
-                game.meshEnd(g.call + kCallMesh);
-                std::destroy_at(reinterpret_cast<Shared*>(g.call + kCallTexture + Schem::kTextureClient));
-                std::destroy_at(reinterpret_cast<Shared*>(g.call + kCallTexture + Schem::kTextureLocation));
+                game.meshEnd(g.call + Schem::kCallMesh);
+                std::destroy_at(reinterpret_cast<Shared*>(g.call + Schem::kCallTexture + Schem::kTextureClient));
+                std::destroy_at(reinterpret_cast<Shared*>(g.call + Schem::kCallTexture + Schem::kTextureLocation));
             })) {
             Faulted("freeing a mesh");
             continue;   // its memory is left alone
@@ -542,6 +541,7 @@ void DropMeshes()
 {
     for (auto& s : view.sections) Bury(s);
     for (auto& s : view.warnings) Bury(s);
+    for (auto& s : view.arrows) Bury(s);
     std::fill(view.stale.begin(), view.stale.end(), char{0});
     std::fill(view.warnStale.begin(), view.warnStale.end(), char{1});
     Bury(view.frame);
@@ -549,6 +549,19 @@ void DropMeshes()
     std::fill(view.built.begin(), view.built.end(), char{0});
     std::fill(view.notBefore.begin(), view.notBefore.end(), std::uint64_t{0});
     view.job = {};
+    view.full = false;
+    view.restUntil = 0;
+}
+// Other layers: only the sections that look another way now are made again, and the old ones stay until then.
+void ShowLayers(const Plan::Layers& now)
+{
+    if (now == view.layers) return;
+    const Plan::Layers was = std::exchange(view.layers, now);
+    for (int i = 0; i < view.grid.Count(); ++i) {
+        if (!Plan::Touched(view.grid.BoxOf(i), was, now)) continue;
+        view.stale[static_cast<std::size_t>(i)] = view.warnStale[static_cast<std::size_t>(i)] = 1;
+        if (view.job.section == i) view.job = {};
+    }
     view.full = false;
     view.restUntil = 0;
 }
@@ -601,14 +614,12 @@ void Unload()
 bool FindTags()
 {
     if (tags.compound) return true;
-    // The game's vtables of CompoundTag / StringTag / IntTag / ByteTag (26.51.1, tests/layout_check_nbt.h has the
-    // shapes): one family of tag classes, which share print() at slot 8 and have their own hash() at slot 10.
-    static constexpr std::uint32_t kRvas[4] = {0xe821430u, 0xe821860u, 0xe821610u, 0xe8213d0u};
+    // One family of tag classes, which share print() at slot 8 and have their own hash() at slot 10.
     static constexpr std::uint8_t kIds[4] = {10, 8, 3, 1};
     const auto* image = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
     void* const* tables[4]{};
     for (int i = 0; i < 4; ++i) {
-        tables[i] = reinterpret_cast<void* const*>(image + kRvas[i]);
+        tables[i] = reinterpret_cast<void* const*>(image + Schem::kTagTables[i]);
         const auto* id = static_cast<const std::uint8_t*>(tables[i][5]);   // Tag::getId: mov al, <id>; ret
         if (id[0] != 0xB0 || id[1] != kIds[i] || id[2] != 0xC3 || tables[i][8] != tables[0][8]) return false;
         for (int k = 0; k < i; ++k)
@@ -671,7 +682,7 @@ bool MakeBlocks(const Budget& budget)
         if (!block) { ++view.unknown; view.kinds[i] = Kind::StandIn; continue; }
         int layer = 0;
         if (!Try([&] { layer = game.renderLayer(block); })) { Faulted("asking for a render layer"); view.kinds[i] = Kind::Broken; continue; }
-        view.layers[i] = static_cast<std::uint8_t>(layer);
+        view.renderLayers[i] = static_cast<std::uint8_t>(layer);
     }
     return true;
 }
@@ -729,7 +740,7 @@ bool MakeShapes(Pen& pen)
 bool Tessellate(Pen& pen, std::size_t palette, const World::BlockPos& pos)
 {
     const std::size_t before = pen.Size();
-    Schem::At<int>(builder, Schem::kBuilderLayer) = view.layers[palette];
+    Schem::At<int>(builder, Schem::kBuilderLayer) = view.renderLayers[palette];
     const void* block = view.blocks[palette];
     if (!Try([&] { game.tessellate(builder, pen.Get(), block, &pos, true); })) {
         pen.Cut(before);
@@ -755,7 +766,7 @@ bool ProbeBlocks(Pen& pen, const World::BlockPos& corner, const Budget& budget)
         const std::size_t i = view.probed;
         if (!view.blocks[i] || view.kinds[i] != Kind::Unknown) continue;
         if (budget.Over() || cannot.load() != Files::Phase::Off) return false;
-        answers = {corner, -1, view.blocks[i]};
+        answers = {corner, {}, view.blocks[i]};
         const World::Vec3 offset{-float(corner.x), -float(corner.y), -float(corner.z)};
         if (!PointBuilder(corner, false) || !pen.Begin(offset)) return false;
         const bool drawn = Tessellate(pen, i, corner);
@@ -772,7 +783,7 @@ bool Stands(int palette)
     const auto i = static_cast<std::size_t>(palette);
     return !view.data.palette[i].Nothing() && (view.kinds[i] == Kind::StandIn || view.kinds[i] == Kind::Broken);
 }
-int Shown(int x, int y, int z) { return view.job.layer >= 0 && y != view.job.layer ? -1 : view.data.At(x, y, z); }
+int Shown(int x, int y, int z) { return answers.layers.Has(y) ? view.data.At(x, y, z) : -1; }
 
 World::Vec3 ToVec3(const Plan::Vertex& v) { return {v.x, v.y, v.z}; }
 
@@ -810,22 +821,22 @@ void BuildCell(Pen& pen, const Plan::Box3& box, int x, int y, int z)
 }
 
 // The finished vertices as a mesh of the game, in a buffer laid out as its ItemRenderCall.
-bool MakeMesh(Pen& pen, Section& out, Plan::Mirror mirror, bool blue = true)
+bool MakeMesh(Pen& pen, Section& out, Plan::Turn turn, bool blue = true)
 {
     Job& job = view.job;
     const std::size_t n = job.at.size();
     float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f}, uvLo[2] = {1e9f, 1e9f}, uvHi[2] = {-1e9f, -1e9f};
     for (std::size_t i = 0; i < n; ++i) {
         auto& p = job.at[i];
-        Plan::MirrorVertex(p.x, p.z, mirror);
-        Plan::MirrorVertex(job.normal[i].x, job.normal[i].z, mirror);
+        Plan::TurnVertex(p.x, p.z, turn);
+        Plan::TurnVertex(job.normal[i].x, job.normal[i].z, turn);
         const std::uint32_t c = job.colour[i];   // 0xAABBGGRR: a little light blue
         if (blue) job.colour[i] = 0x80000000u | (c & 0xFF0000u) | ((((c >> 8) & 0xFF) * 9 / 10) << 8) | ((c & 0xFF) * 3 / 4);
         const float at[3] = {p.x, p.y, p.z}, uv[2] = {job.uv[i].x, job.uv[i].y};
         for (int a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], at[a]); hi[a] = std::max(hi[a], at[a]); }
         for (int a = 0; a < 2; ++a) { uvLo[a] = std::min(uvLo[a], uv[a]); uvHi[a] = std::max(uvHi[a], uv[a]); }
     }
-    if (mirror != Plan::Mirror::None) {
+    if (turn.mirror != Plan::Mirror::None) {
         Plan::TurnQuads(job.at.data(), n);
         Plan::TurnQuads(job.normal.data(), n);
         Plan::TurnQuads(job.colour.data(), n);
@@ -841,36 +852,38 @@ bool MakeMesh(Pen& pen, Section& out, Plan::Mirror mirror, bool blue = true)
     Schem::At<bool>(t, Schem::kTessFormatFixed) = true;
     std::memcpy(&Schem::At<float>(t, Schem::kTessMeshData + Schem::kDataBox), lo, sizeof lo);
     std::memcpy(&Schem::At<float>(t, Schem::kTessMeshData + Schem::kDataBox + sizeof lo), hi, sizeof hi);
-    std::memcpy(&Schem::At<float>(t, Schem::kTessMeshData + Schem::kDataUvBox), uvLo, sizeof uvLo);
-    std::memcpy(&Schem::At<float>(t, Schem::kTessMeshData + Schem::kDataUvBox + sizeof uvLo), uvHi, sizeof uvHi);
+    if constexpr (Schem::kUvBoxSize != 0) {
+        std::memcpy(&Schem::At<float>(t, Schem::kTessMeshData + Schem::kDataUvBox), uvLo, sizeof uvLo);
+        std::memcpy(&Schem::At<float>(t, Schem::kTessMeshData + Schem::kDataUvBox + sizeof uvLo), uvHi, sizeof uvHi);
+    }
     Schem::VoidBeginEnd(t) = 0;
-    auto* call = static_cast<std::byte*>(::operator new(kCallSize, std::align_val_t{16}, std::nothrow));
+    auto* call = static_cast<std::byte*>(::operator new(Schem::kCallSize, std::align_val_t{16}, std::nothrow));
     if (!call) { pen.Abandon(); return false; }
-    std::memset(call, 0, kCallSize);
+    std::memset(call, 0, Schem::kCallSize);
     const std::string_view name{"OriginX schematic"};
-    const bool ok = Try([&] { game.end(t, call + kCallMesh, 0, &name, 2); });
+    const bool ok = Try([&] { game.end(t, call + Schem::kCallMesh, 0, &name, 2); });
     pen.Abandon();
     if (!ok) { Faulted("ending a mesh"); return false; }   // the buffer may be half made: left alone
     const auto client = MyClientGame::Client();
     LevelRenderer& renderer = *MyClientGame::getLevelRenderer(*client);   // Frame checked both
-    Schem::At<float>(call, kCallScale) = 1.f;
-    std::construct_at(reinterpret_cast<Shared*>(call + kCallTexture + Schem::kTextureClient), Schem::AtlasClientTexture(renderer));
-    std::construct_at(reinterpret_cast<Shared*>(call + kCallTexture + Schem::kTextureLocation), Schem::AtlasLocation(renderer));
-    call[kCallColour] = std::byte{1};
-    call[kCallBlend] = std::byte{1};
+    Schem::At<float>(call, Schem::kCallScale) = 1.f;
+    std::construct_at(reinterpret_cast<Shared*>(call + Schem::kCallTexture + Schem::kTextureClient), Schem::AtlasClientTexture(renderer));
+    std::construct_at(reinterpret_cast<Shared*>(call + Schem::kCallTexture + Schem::kTextureLocation), Schem::AtlasLocation(renderer));
+    call[Schem::kCallColour] = std::byte{1};
+    call[Schem::kCallBlend] = std::byte{1};
     out = {call, static_cast<std::uint32_t>(n)};
     view.vertices += n;
     return true;
 }
 
-// The box is the same whichever way the schematic is mirrored.
 void MakeFrame(Pen& pen)
 {
     view.frameMade = true;   // tried once: without it the schematic still shows
     if (plain.Size() < 4) return;
     const Plan::Uv middle{(plain.uv[0].x + plain.uv[2].x) / 2, (plain.uv[0].y + plain.uv[2].y) / 2};
     Job& job = view.job = {};
-    Plan::AddFrame(plain, view.data.sx, view.data.sy, view.data.sz, kFrameThick, [&](const Plan::Vertex& at, int facing) {
+    const Plan::Cell size = Plan::SizeOf(view.turn, view.data.sx, view.data.sz);
+    Plan::AddFrame(plain, size.x, view.data.sy, size.z, kFrameThick, [&](const Plan::Vertex& at, int facing) {
         Schem::Vec4 normal{0.f, 0.f, 0.f, 0.f};
         (facing / 2 == 0 ? normal.x : facing / 2 == 1 ? normal.y : normal.z) = facing % 2 ? 1.f : -1.f;
         job.at.push_back(ToVec3(at));
@@ -878,44 +891,92 @@ void MakeFrame(Pen& pen)
         job.colour.push_back(0xFFFFE0A0u);   // MakeMesh takes it a little further to blue
         job.uv.push_back({middle.x, middle.y});
     });
-    MakeMesh(pen, view.frame, Plan::Mirror::None);
+    MakeMesh(pen, view.frame, {});
     job = {};
 }
 
-// The yellow and red cubes of a section, just outside the blocks they are about.
+// ---- The states of a block ----
+const Nbt::CompoundTag* StatesOf(const void* block)
+{
+    const auto& id = *reinterpret_cast<const Nbt::CompoundTag*>(static_cast<const std::byte*>(block) + Schem::kBlockSerializationId);
+    if (id.vtable != tags.compound) return nullptr;
+    const auto found = id.tags.find("states");
+    return found != id.tags.end() && found->second.Holds(Nbt::Type::Compound) ? &found->second.Get<Nbt::CompoundTag>() : nullptr;
+}
+std::optional<std::int32_t> NumberIn(const Nbt::Value& v)
+{
+    using IntTag = Nbt::Opaque<Nbt::Type::Int, Schem::kIntTagSize>;
+    if (v.Holds(Nbt::Type::Byte)) return static_cast<std::int32_t>(v.Get<Nbt::ByteTag>().data);
+    if (!v.Holds(Nbt::Type::Int)) return {};
+    std::int32_t out = 0;
+    std::memcpy(&out, v.Get<IntTag>().raw + Schem::kIntTagValue, sizeof out);
+    return out;
+}
+
+// The way a block of the palette faces, in the file's directions; nothing when it has no one front.
+std::optional<Compare::Way> WayOfPalette(std::size_t i)
+{
+    if (view.waysKnown[i]) return view.ways[i];
+    view.waysKnown[i] = 1;
+    if (!view.blocks[i]) return {};
+    const auto* states = StatesOf(view.blocks[i]);
+    if (!states) return {};
+    const auto* type = MyClientGame::WorldMap::BlockTypeOf(static_cast<const Block*>(view.blocks[i]));
+    const std::string& name = type ? MyClientGame::WorldMap::MapBlockName(*type) : view.data.palette[i].name;
+    for (const auto& [state, value] : states->tags) {
+        if (!Compare::Directional(state)) continue;
+        const auto way = value.Holds(Nbt::Type::String) ? Compare::WayOf(name, state, std::string_view(value.Get<Nbt::StringTag>().data))
+                                                        : Compare::WayOf(name, state, NumberIn(value).value_or(-1));
+        if (way) return view.ways[i] = way;
+    }
+    return {};
+}
+// The yellow and red cubes of a section, just outside the blocks they are about; an arrow on those that face the wrong way.
 void MakeWarnings(Pen& pen, std::size_t n)
 {
     view.warnStale[n] = 0;
     Bury(view.warnings[n]);
+    Bury(view.arrows[n]);
     if (plain.Size() < 4) return;
+    using Compare::Mark;
     const Plan::Uv middle{(plain.uv[0].x + plain.uv[2].x) / 2, (plain.uv[0].y + plain.uv[2].y) / 2};
     const Plan::Box3 b = view.grid.BoxOf(static_cast<int>(n));
-    const auto marked = [&](int x, int y, int z) {
-        if (view.data.At(x, y, z) < 0 || (view.layerOnly && y != view.layer)) return Compare::Mark::Unseen;
-        return view.marks[view.data.IndexOf(x, y, z)];
-    };
-    const auto shows = [&](int x, int y, int z) { const auto m = marked(x, y, z); return m == Compare::Mark::Turned || m == Compare::Mark::Wrong; };
+    const auto marked = [&](int x, int y, int z) { return view.data.At(x, y, z) < 0 || !view.layers.Has(y) ? Mark::Unseen : view.marks[view.data.IndexOf(x, y, z)]; };
+    const auto shows = [&](int x, int y, int z) { return Compare::Warns(marked(x, y, z)); };
     Job& job = view.job = {};
-    for (int x = b.x0; x < b.x1; ++x)
-        for (int y = b.y0; y < b.y1; ++y)
-            for (int z = b.z0; z < b.z1; ++z) {
-                if (!shows(x, y, z)) continue;
-                const std::uint32_t colour = marked(x, y, z) == Compare::Mark::Wrong ? 0x80202CFFu : 0x8018D8FFu;   // 0xAABBGGRR
-                const float middleOf[3] = {float(x - b.x0) + 0.5f, float(y - b.y0) + 0.5f, float(z - b.z0) + 0.5f};
-                Plan::AddCube(plain, {x - b.x0, y - b.y0, z - b.z0},
-                              [&](int facing) { const auto next = Plan::NextTo({x, y, z}, facing); return shows(next.x, next.y, next.z); },
-                              [&](const Plan::Vertex& at, const Plan::Uv&, std::uint32_t, int facing) {
-                                  if (facing < 0) return;
-                                  Schem::Vec4 normal{0.f, 0.f, 0.f, 0.f};
-                                  (facing / 2 == 0 ? normal.x : facing / 2 == 1 ? normal.y : normal.z) = facing % 2 ? 1.f : -1.f;
-                                  const auto out = [](float v, float centre) { return centre + (v - centre) * 1.004f; };
-                                  job.at.push_back({out(at.x, middleOf[0]), out(at.y, middleOf[1]), out(at.z, middleOf[2])});
-                                  job.normal.push_back(normal);
-                                  job.colour.push_back(colour);
-                                  job.uv.push_back({middle.x, middle.y});
-                              });
-            }
-    if (!job.at.empty()) MakeMesh(pen, view.warnings[n], static_cast<Plan::Mirror>(view.mirror), false);
+    const auto add = [&](const World::Vec3& at, int facing, std::uint32_t colour) {
+        Schem::Vec4 normal{0.f, 0.f, 0.f, 0.f};
+        (facing / 2 == 0 ? normal.x : facing / 2 == 1 ? normal.y : normal.z) = facing % 2 ? 1.f : -1.f;
+        job.at.push_back(at);
+        job.normal.push_back(normal);
+        job.colour.push_back(colour);
+        job.uv.push_back({middle.x, middle.y});
+    };
+    const auto each = [&](auto&& draw) {
+        for (int x = b.x0; x < b.x1; ++x)
+            for (int y = b.y0; y < b.y1; ++y)
+                for (int z = b.z0; z < b.z1; ++z) {
+                    if (!shows(x, y, z)) continue;
+                    const Plan::Cell cell{x - b.x0, y - b.y0, z - b.z0};
+                    const auto out = [cell](const Plan::Vertex& v) {   // a little outside the block
+                        const auto away = [](float at, int from) { const float centre = float(from) + 0.5f; return centre + (at - centre) * 1.004f; };
+                        return World::Vec3{away(v.x, cell.x), away(v.y, cell.y), away(v.z, cell.z)};
+                    };
+                    draw(x, y, z, cell, [&](int facing) { const auto next = Plan::NextTo({x, y, z}, facing); return shows(next.x, next.y, next.z); }, out);
+                }
+    };
+    each([&](int x, int y, int z, const Plan::Cell& cell, auto&& hidden, auto&& out) {
+        const std::uint32_t colour = marked(x, y, z) == Mark::Wrong ? 0x80202CFFu : 0x8018D8FFu;   // 0xAABBGGRR
+        Plan::AddCube(plain, cell, hidden, [&](const Plan::Vertex& at, const Plan::Uv&, std::uint32_t, int facing) { if (facing >= 0) add(out(at), facing, colour); });
+    });
+    if (!job.at.empty()) MakeMesh(pen, view.warnings[n], view.turn, false);
+    job = {};
+    each([&](int x, int y, int z, const Plan::Cell& cell, auto&& hidden, auto&& out) {
+        if (marked(x, y, z) != Mark::Facing) return;
+        if (const auto way = WayOfPalette(static_cast<std::size_t>(view.data.At(x, y, z))))
+            Plan::AddArrow(plain, cell, way->dir, way->both, hidden, [&](const Plan::Vertex& at, int facing) { add(out(at), facing, 0x80100C08u); });
+    });
+    if (!job.at.empty()) MakeMesh(pen, view.arrows[n], view.turn, false);
     job = {};
 }
 
@@ -940,7 +1001,6 @@ bool BuildSome(Pen& pen, const World::BlockPos& corner, const float eye[3], cons
 {
     Job& job = view.job;
     const Plan::Cell origin{corner.x, corner.y, corner.z};
-    const auto mirror = static_cast<Plan::Mirror>(view.mirror);
     if (job.section < 0) {
         if (!view.frameMade) { MakeFrame(pen); return true; }
         for (std::size_t i = 0; i < view.warnStale.size(); ++i)
@@ -948,15 +1008,17 @@ bool BuildSome(Pen& pen, const World::BlockPos& corner, const float eye[3], cons
         const std::uint64_t now = GetTickCount64();
         std::vector<char> skip = view.built;
         for (std::size_t i = 0; i < skip.size(); ++i) skip[i] = (skip[i] && !view.stale[i]) || now < view.notBefore[i];
-        const int next = Plan::NextToBuild(view.grid, skip, origin, mirror, eye, kReach);
+        const int next = Plan::NextToBuild(view.grid, skip, origin, view.turn, eye, kReach);
         if (next < 0) return false;
         const auto n = static_cast<std::size_t>(next);
         const Plan::Box3 box = view.grid.BoxOf(next);
-        if (view.layerOnly && (view.layer < box.y0 || view.layer >= box.y1)) { view.built[n] = 1; view.stale[n] = 0; return true; }
+        bool any = false;
+        for (int y = box.y0; y < box.y1; ++y) any = any || view.layers.Has(y);
+        if (!any) { Bury(view.sections[n]); view.built[n] = 1; view.stale[n] = 0; return true; }
         if (view.vertices >= kMostVertices && !view.built[n]) {   // the farthest part gives way to a much nearer one
-            const int last = Plan::FarthestBuilt(view.grid, view.built, origin, mirror, eye);
-            if (last < 0 || Plan::DistanceTo(Plan::BoundsOf(view.grid, last, origin, mirror), eye) <=
-                               Plan::DistanceTo(Plan::BoundsOf(view.grid, next, origin, mirror), eye) + 16.f) {
+            const int last = Plan::FarthestBuilt(view.grid, view.built, origin, view.turn, eye);
+            if (last < 0 || Plan::DistanceTo(Plan::BoundsOf(view.grid, last, origin, view.turn), eye) <=
+                               Plan::DistanceTo(Plan::BoundsOf(view.grid, next, origin, view.turn), eye) + 16.f) {
                 view.full = true;
                 return false;
             }
@@ -965,15 +1027,17 @@ bool BuildSome(Pen& pen, const World::BlockPos& corner, const float eye[3], cons
             return true;
         }
         view.full = false;
-        // The place the blocks are asked about is the unmirrored one: only their finished vertices are turned round.
-        if (!ChunksThere(box, corner)) { view.notBefore[n] = now + 500; return true; }
+        // The blocks are asked about as the file has them, only their finished vertices are turned round. So the whole
+        // schematic counts as moved, for this section, to where the section itself stands: its chunks and biomes are there.
+        const Plan::Cell low = Plan::LowOf(view.grid, next, view.turn);
+        const World::BlockPos moved{corner.x + low.x - box.x0, corner.y, corner.z + low.z - box.z0};
+        if (!ChunksThere(box, moved)) { view.notBefore[n] = now + 500; return true; }
         view.notBefore[n] = 0;
         view.stale[n] = 0;   // what changes from here on makes it stale again
         job = {};
         job.section = next;
-        job.layer = view.layerOnly ? view.layer : -1;
-        answers = {corner, job.layer, nullptr};
-        if (!PointBuilder({corner.x + box.x0, corner.y + box.y0, corner.z + box.z0}, true)) { view.built[n] = 1; job = {}; return true; }
+        answers = {moved, view.layers, nullptr};
+        if (!PointBuilder({moved.x + box.x0, moved.y + box.y0, moved.z + box.z0}, true)) { view.built[n] = 1; job = {}; return true; }
     }
     const Plan::Box3 box = view.grid.BoxOf(job.section);
     const int dx = box.x1 - box.x0, dy = box.y1 - box.y0, dz = box.z1 - box.z0, cells = dx * dy * dz;
@@ -1000,7 +1064,7 @@ bool BuildSome(Pen& pen, const World::BlockPos& corner, const float eye[3], cons
     if (job.next >= cells) {
         const auto n = static_cast<std::size_t>(job.section);
         Section made;   // the old one stays on the screen until this one is there
-        if (!job.at.empty()) MakeMesh(pen, made, mirror);
+        if (!job.at.empty()) MakeMesh(pen, made, view.turn);
         Bury(view.sections[n]);
         view.sections[n] = made;
         view.built[n] = 1;
@@ -1014,42 +1078,49 @@ bool BuildSome(Pen& pen, const World::BlockPos& corner, const float eye[3], cons
 }
 
 // ---- Comparing with the world ----
-const Nbt::CompoundTag* StatesOf(const void* block)
-{
-    const auto& id = *reinterpret_cast<const Nbt::CompoundTag*>(static_cast<const std::byte*>(block) + Schem::kBlockSerializationId);
-    if (id.vtable != tags.compound) return nullptr;
-    const auto found = id.tags.find("states");
-    return found != id.tags.end() && found->second.Holds(Nbt::Type::Compound) ? &found->second.Get<Nbt::CompoundTag>() : nullptr;
-}
 bool SameValue(const Nbt::Value& a, const Nbt::Value& b)
 {
     if (a.storage.index() != b.storage.index()) return false;
-    if (a.Holds(Nbt::Type::Byte)) return a.Get<Nbt::ByteTag>().data == b.Get<Nbt::ByteTag>().data;
     if (a.Holds(Nbt::Type::String)) return a.Get<Nbt::StringTag>().data == b.Get<Nbt::StringTag>().data;
-    if (a.Holds(Nbt::Type::Int)) {
-        using IntTag = Nbt::Opaque<Nbt::Type::Int, Schem::kIntTagSize>;
-        return std::memcmp(a.Get<IntTag>().raw + Schem::kIntTagValue, b.Get<IntTag>().raw + Schem::kIntTagValue, sizeof(std::int32_t)) == 0;
+    return NumberIn(a) == NumberIn(b);
+}
+// Is this direction what the schematic wants there, as it is mirrored and turned?
+bool SameTurned(std::string_view block, std::string_view state, const Nbt::Value& wanted, const Nbt::Value& there, Plan::Turn turn)
+{
+    if (wanted.storage.index() != there.storage.index()) return false;
+    if (wanted.Holds(Nbt::Type::String)) {
+        const auto want = Compare::TurnedText(block, state, wanted.Get<Nbt::StringTag>().data, turn);
+        return !want || *want == there.Get<Nbt::StringTag>().data;
     }
-    return true;
+    const auto number = NumberIn(wanted);
+    if (!number) return true;
+    const auto want = Compare::TurnedNumber(block, state, *number, turn);
+    return !want || want == NumberIn(there);
 }
 // Placed the same way? States of a block that cannot be read count as the same: no yellow without a reason.
-bool SameStates(const void* wanted, const void* there, bool mirrored)
+Compare::Mark StatesMark(std::string_view block, const void* wanted, const void* there, Plan::Turn turn)
 {
+    using Compare::Mark;
     const auto *a = StatesOf(wanted), *b = StatesOf(there);
-    if (!a || !b) return true;
+    if (!a || !b) return Mark::Right;
+    Mark out = Mark::Right;
     for (const auto& [name, value] : a->tags) {
-        if (Compare::OfTheWorld(name) || (mirrored && Compare::TurnedByMirror(name))) continue;
+        if (Compare::OfTheWorld(name, block)) continue;
         const auto other = b->tags.find(name);
-        if (other != b->tags.end() && !SameValue(value, other->second)) return false;
+        if (other == b->tags.end()) continue;
+        const bool way = Compare::Directional(name);
+        if (way ? SameTurned(block, name, value, other->second, turn) : SameValue(value, other->second)) continue;
+        if (way) return Mark::Facing;
+        out = Mark::Turned;
     }
-    return true;
+    return out;
 }
-Compare::Mark JudgeCell(int palette, const void* there, bool mirrored)
+Compare::Mark JudgeCell(int palette, const void* there, Plan::Turn turn)
 {
     const auto i = static_cast<std::size_t>(palette);
     const void* wanted = view.blocks[i];
-    if (there == wanted && !mirrored) return Compare::Mark::Right;
-    if (there == air) return Compare::Mark::Missing;
+    if (there == wanted && turn.Plain()) return Compare::Mark::Right;   // in a turned one, the same block may face the wrong way
+    if (there == air) return Compare::PistonArm(view.data.palette[i].name) ? Compare::Mark::Right : Compare::Mark::Missing;
     const auto known = judged.find({palette, there});
     if (known != judged.end()) return known->second;
     namespace Map = MyClientGame::WorldMap;
@@ -1057,7 +1128,7 @@ Compare::Mark JudgeCell(int palette, const void* there, bool mirrored)
     if (!type) return Compare::Mark::Unseen;
     const auto* wantedType = wanted ? Map::BlockTypeOf(static_cast<const Block*>(wanted)) : nullptr;
     const std::string& name = wantedType ? Map::MapBlockName(*wantedType) : view.data.palette[i].name;
-    const auto mark = Compare::Judge(name, Map::MapBlockName(*type), there == wanted, [&] { return !wanted || SameStates(wanted, there, mirrored); });
+    const auto mark = Compare::Judge(name, Map::MapBlockName(*type), false, [&] { return wanted ? StatesMark(name, wanted, there, turn) : Compare::Mark::Right; });
     if (judged.size() > 20000) judged.clear();
     judged.emplace(Pair{palette, there}, mark);
     return mark;
@@ -1070,17 +1141,16 @@ void SetMark(std::size_t section, std::size_t cell, int palette, Compare::Mark m
     const Mark old = std::exchange(kept, mark);
     const auto count = [&](Mark m, std::uint32_t by) {
         if (m == Mark::Right) { view.right += by; view.placed[static_cast<std::size_t>(palette)] += by; view.placedChanged = true; }
-        if (m == Mark::Turned) view.turned += by;
+        if (m == Mark::Turned || m == Mark::Facing) view.turned += by;
         if (m == Mark::Wrong) view.wrong += by;
         if (m != Mark::Unseen) view.compared += by;
     };
     count(old, ~std::uint32_t{0});   // one less
     count(mark, 1);
     if ((old == Mark::Right) != (mark == Mark::Right)) { view.stale[section] = 1; view.restUntil = 0; }
-    const auto warns = [](Mark m) { return m == Mark::Turned || m == Mark::Wrong; };
-    if (warns(old) || warns(mark)) { view.warnStale[section] = 1; view.restUntil = 0; }
+    if (Compare::Warns(old) || Compare::Warns(mark)) { view.warnStale[section] = 1; view.restUntil = 0; }
 }
-// The game's chunks under a section, where it stands with its mirror.
+// The game's chunks under a section, where it stands.
 bool ChunksUnder(const Plan::Bounds& b)
 {
     const auto chunkAt = reinterpret_cast<ChunkAtFn>(Schem::At<void**>(realRegion, 0)[Schem::kSlotGetChunkAt]);
@@ -1093,37 +1163,35 @@ bool ChunksUnder(const Plan::Bounds& b)
 }
 void CompareSome(const Plan::Cell& origin, const float eye[3], const Budget& budget)
 {
-    const auto mirror = static_cast<Plan::Mirror>(view.mirror);
     Comparing& c = comparing;
     if (c.at >= c.order.size()) {   // a new round: near parts always, the rest now and then
         const std::uint64_t now = GetTickCount64();
         if (now < c.restUntil) return;
         const float reach = c.round++ % 8 == 0 ? kReach : kCompareNear;
         c.order.clear();
-        for (const int i : Plan::FarToNear(view.grid, origin, mirror, eye))
-            if (Plan::DistanceTo(Plan::BoundsOf(view.grid, i, origin, mirror), eye) <= reach) c.order.push_back(i);
+        for (const int i : Plan::FarToNear(view.grid, origin, view.turn, eye))
+            if (Plan::DistanceTo(Plan::BoundsOf(view.grid, i, origin, view.turn), eye) <= reach) c.order.push_back(i);
         std::reverse(c.order.begin(), c.order.end());
         c.at = 0;
         c.cell = 0;
         c.restUntil = now + 150;
         if (c.order.empty()) return;
     }
-    const bool mirrored = mirror != Plan::Mirror::None;
     const bool ok = Try([&] {
         while (c.at < c.order.size()) {
             const int section = c.order[c.at];
             const Plan::Box3 b = view.grid.BoxOf(section);
             const int dx = b.x1 - b.x0, dy = b.y1 - b.y0, dz = b.z1 - b.z0, cells = dx * dy * dz;
-            if (c.cell < cells && ChunksUnder(Plan::BoundsOf(view.grid, section, origin, mirror))) {
+            if (c.cell < cells && ChunksUnder(Plan::BoundsOf(view.grid, section, origin, view.turn))) {
                 for (; c.cell < cells; ++c.cell) {
                     if (c.cell % 64 == 63 && budget.Over()) { ++c.cell; return; }
                     const int x = b.x0 + c.cell / (dy * dz), y = b.y0 + c.cell / dz % dy, z = b.z0 + c.cell % dz;
                     const int palette = view.data.At(x, y, z);
                     if (palette < 0 || view.data.palette[static_cast<std::size_t>(palette)].Nothing()) continue;
-                    const Plan::Cell at = Plan::MirrorCell({x, y, z}, mirror, view.data.sx, view.data.sz);
+                    const Plan::Cell at = Plan::TurnCell({x, y, z}, view.turn, view.data.sx, view.data.sz);
                     const World::BlockPos pos{origin.x + at.x, origin.y + at.y, origin.z + at.z};
                     const void* there = MyClientGame::WorldMap::BlockAt(*realRegion, World::GamePos(pos));
-                    if (there) SetMark(static_cast<std::size_t>(section), view.data.IndexOf(x, y, z), palette, JudgeCell(palette, there, mirrored));
+                    if (there) SetMark(static_cast<std::size_t>(section), view.data.IndexOf(x, y, z), palette, JudgeCell(palette, there, view.turn));
                 }
             }
             ++c.at;
@@ -1169,9 +1237,11 @@ void TakeRead()
     const std::size_t palette = view.data.palette.size();
     view.blocks.assign(palette, nullptr);
     view.kinds.assign(palette, Kind::Unknown);
-    view.layers.assign(palette, 0);
+    view.renderLayers.assign(palette, 0);
     view.grass.assign(palette, 0);
     view.snow.assign(palette, 0);
+    view.ways.assign(palette, {});
+    view.waysKnown.assign(palette, 0);
     for (std::size_t i = 0; i < palette; ++i) {
         const std::string& name = view.data.palette[i].name;
         view.grass[i] = name == "minecraft:grass_block" || name == "minecraft:grass";
@@ -1181,6 +1251,7 @@ void TakeRead()
     const auto count = static_cast<std::size_t>(view.grid.Count());
     view.sections.assign(count, {});
     view.warnings.assign(count, {});
+    view.arrows.assign(count, {});
     view.stale.assign(count, 0);
     view.warnStale.assign(count, 0);
     view.marks.assign(view.data.cells.size(), Compare::Mark::Unseen);
@@ -1196,10 +1267,9 @@ void TakeRead()
 void LookOver(const Plan::Cell& origin, const float eye[3])
 {
     view.reached = view.reachedBuilt = view.standIns = 0;
-    const auto mirror = static_cast<Plan::Mirror>(view.mirror);
     for (int i = 0; i < view.grid.Count(); ++i) {
         const auto n = static_cast<std::size_t>(i);
-        const float d = Plan::DistanceTo(Plan::BoundsOf(view.grid, i, origin, mirror), eye);
+        const float d = Plan::DistanceTo(Plan::BoundsOf(view.grid, i, origin, view.turn), eye);
         if (d < kReach) { if (view.built[n] || !view.notBefore[n]) { ++view.reached; view.reachedBuilt += view.built[n] ? 1u : 0u; } }
         else if (d > kForget && view.built[n]) { Bury(view.sections[n]); view.built[n] = 0; }
     }
@@ -1253,10 +1323,13 @@ void Step(ScreenContext& screen, Files::Status& out)
         DropMeshes();
         shapesMade = false;
     }
-    if (view.mirror != want.mirror) { view.mirror = want.mirror; DropMarks(); DropMeshes(); }
-    const bool only = want.layerOnly != 0;
-    const int layer = only ? view.follow.Next(out.feetY, want.y, view.data.sy, now) : -1;
-    if (only != view.layerOnly || layer != view.layer) { view.layerOnly = only; view.layer = layer; DropMeshes(); }
+    if (const Plan::Turn turn(static_cast<Plan::Mirror>(want.mirror), static_cast<int>(want.rotation)); !(turn == view.turn)) {
+        view.turn = turn;
+        DropMarks();
+        DropMeshes();
+    }
+    const int feet = view.follow.Next(out.feetY, want.y, view.data.sy, now);
+    ShowLayers(Plan::LayersOf(want.layer, want.below != 0, feet, view.data.sy));
 
     const World::BlockPos corner{want.x, want.y, want.z};
     const float eye[3] = {motion.position->x, motion.position->y, motion.position->z};
@@ -1274,6 +1347,10 @@ void Step(ScreenContext& screen, Files::Status& out)
         LookOver({corner.x, corner.y, corner.z}, eye);
         if (!more) view.restUntil = now + 100;
     }
+    out.sizeX = view.data.sx;
+    out.sizeY = view.data.sy;
+    out.sizeZ = view.data.sz;
+    out.feetLayer = feet + 1;
     out.sections = view.reached;
     out.built = view.reachedBuilt;
     out.standIns = view.standIns;
@@ -1290,7 +1367,7 @@ void Step(ScreenContext& screen, Files::Status& out)
                                 now - view.startedAt, view.builds, view.vertices, view.builds ? view.buildMs / view.builds : 0.0,
                                 view.unknown, out.standIns, view.full);
     }
-    seen.on = true;
+    seen.on = !want.hidden;
     seen.want = want;
 }
 
@@ -1313,21 +1390,21 @@ void DrawAll(BaseActorRenderContext& context, mce::MeshContext& mesh)
     const float forward[3] = {-look[2], -look[6], -look[10]};
 
     const Plan::Cell origin{seen.want.x, seen.want.y, seen.want.z};
-    const auto mirror = static_cast<Plan::Mirror>(view.mirror);
     // From the farthest to the nearest; sorted again when the eye has moved by a few blocks.
     static std::vector<int> order;
     static float orderEye[3]{};
     static Plan::Cell orderOrigin{};
-    static std::uint32_t orderFor = 0, orderMirror = 0;
+    static std::uint32_t orderFor = 0;
+    static Plan::Turn orderTurn;
     float moved = 0;
     for (int a = 0; a < 3; ++a) moved += std::fabs(eye[a] - orderEye[a]);
-    if (orderFor != view.load || orderMirror != view.mirror || order.size() != view.sections.size() || moved > 4.f || orderOrigin.x != origin.x ||
+    if (orderFor != view.load || !(orderTurn == view.turn) || order.size() != view.sections.size() || moved > 4.f || orderOrigin.x != origin.x ||
         orderOrigin.y != origin.y || orderOrigin.z != origin.z) {
-        order = Plan::FarToNear(view.grid, origin, mirror, eye);
+        order = Plan::FarToNear(view.grid, origin, view.turn, eye);
         std::copy_n(eye, 3, orderEye);
         orderOrigin = origin;
         orderFor = view.load;
-        orderMirror = view.mirror;
+        orderTurn = view.turn;
     }
 
     float* colour = Schem::ConstantValues(mesh, Schem::kActorChangeColor);
@@ -1345,39 +1422,30 @@ void DrawAll(BaseActorRenderContext& context, mce::MeshContext& mesh)
     ItemInHandRenderer& items = Schem::ItemsOf(context);
     const auto& metadata = *reinterpret_cast<const dragon::RenderMetadata*>(noMetadata);
     // The yellow and red cubes come first: after the samples, the depth of a block still to be placed would hide those behind it.
-    float warned[4];
-    Ghost::MarkedChangeColor(kWarnOpacity, warned);
-    std::copy_n(warned, 4, colour);
-    for (const int i : order) {
-        const Section& s = view.warnings[static_cast<std::size_t>(i)];
-        if (!s.call || !Plan::InView(view.grid, i, origin, mirror, eye, forward)) continue;
-        if (Plan::DistanceTo(Plan::BoundsOf(view.grid, i, origin, mirror), eye) > kReach) continue;
-        const Plan::Cell at = Plan::DrawOffset(view.grid.BoxOf(i), mirror, view.data.sx, view.data.sz);
-        world = Schem::Moved(float(double(origin.x + at.x) - eye[0]), float(double(origin.y + at.y) - eye[1]), float(double(origin.z + at.z) - eye[2]), Plan::kBefore);
-        Draw::MarkDirty(worldStack);
-        drawObject(items, context, *reinterpret_cast<const ItemRenderCall*>(s.call), metadata);
-        ++drawnCalls;
-    }
-    // Twice: the first, with nothing to see, only leaves the nearest surface's depth; the second colours that surface
-    // alone, so that a see-through wall does not show its own inside.
-    for (int pass = 0; pass < 2; ++pass) {
+    const auto drawEach = [&](const std::vector<Section>& sections, float opacity, float nearer) {
         float marked[4];
-        Ghost::MarkedChangeColor(pass == 0 ? 0.f : float(seen.want.opacity) / 100.f, marked);
+        Ghost::MarkedChangeColor(opacity, marked);
         std::copy_n(marked, 4, colour);
         for (const int i : order) {
-            const Section& s = view.sections[static_cast<std::size_t>(i)];
-            if (!s.call || !Plan::InView(view.grid, i, origin, mirror, eye, forward)) continue;
-            if (Plan::DistanceTo(Plan::BoundsOf(view.grid, i, origin, mirror), eye) > kReach) continue;
-            const Plan::Cell at = Plan::DrawOffset(view.grid.BoxOf(i), mirror, view.data.sx, view.data.sz);
-            world = Schem::Moved(float(double(origin.x + at.x) - eye[0]), float(double(origin.y + at.y) - eye[1]),
-                                 float(double(origin.z + at.z) - eye[2]), pass == 0 ? Plan::kBehindUnseen : Plan::kBehind);
+            const Section& s = sections[static_cast<std::size_t>(i)];
+            if (!s.call || !Plan::InView(view.grid, i, origin, view.turn, eye, forward)) continue;
+            if (Plan::DistanceTo(Plan::BoundsOf(view.grid, i, origin, view.turn), eye) > kReach) continue;
+            const Plan::Cell at = Plan::DrawOffset(view.grid.BoxOf(i), view.turn, view.data.sx, view.data.sz);
+            world = Schem::Moved(float(double(origin.x + at.x) - eye[0]), float(double(origin.y + at.y) - eye[1]), float(double(origin.z + at.z) - eye[2]), nearer);
             Draw::MarkDirty(worldStack);
             drawObject(items, context, *reinterpret_cast<const ItemRenderCall*>(s.call), metadata);
             ++drawnCalls;
         }
-    }
+    };
+    drawEach(view.warnings, kWarnOpacity, Plan::kBefore);
+    drawEach(view.arrows, kArrowOpacity, Plan::kArrowBefore);
+    // Twice: the first, with nothing to see, only leaves the nearest surface's depth; the second colours that surface
+    // alone, so that a see-through wall does not show its own inside.
+    drawEach(view.sections, 0.f, Plan::kBehindUnseen);
+    drawEach(view.sections, float(seen.want.opacity) / 100.f, Plan::kBehind);
+    const Plan::Cell size = Plan::SizeOf(view.turn, view.data.sx, view.data.sz);
     const Plan::Bounds all{{float(origin.x), float(origin.y), float(origin.z)},
-                           {float(origin.x + view.data.sx), float(origin.y + view.data.sy), float(origin.z + view.data.sz)}};
+                           {float(origin.x + size.x), float(origin.y + view.data.sy), float(origin.z + size.z)}};
     if (view.frame.call && Plan::DistanceTo(all, eye) <= kReach) {
         float marked[4];
         Ghost::MarkedChangeColor(kFrameOpacity, marked);
@@ -1397,38 +1465,29 @@ void DrawAll(BaseActorRenderContext& context, mce::MeshContext& mesh)
 // test193: the held-item path draws with ItemInHandTextured whatever material it is given: alpha = texture alpha x
 // MatColor.w, and the game never sets MatColor there. Our draws mark CHANGE_COLOR; here ChangeColor becomes white and
 // MatColor (1, 1, 1, alpha). Any other call goes straight through (one compare).
-struct UniformValue {
-    std::uint64_t count;
-    const float* values;
-};
+// The setter has another form from 26.70.3 on; only the hook of this game's form is ever installed (HookUniform).
+MYCLIENT_STATIC_HOOK(SchemUniformByNameHook, MyClientHook::Priority::Normal, MyClientGame::Target(UniformSetSymbol), void*,
+                     unsigned char* instance, void* placeOut, std::uint64_t const* name, Ghost::ValueByName const* value)
+{
+    return Ghost::SetByName([](auto... a) { return origin(a...); }, instance, placeOut, name, value);
+}
 MYCLIENT_STATIC_HOOK(SchemUniformHook, MyClientHook::Priority::Normal, MyClientGame::Target(UniformSetSymbol), void,
-                     unsigned char* instance, std::uint16_t const* index, UniformValue const* value)
-{ MYCLIENT_HOOK_TIME;
-    if (!instance || !index || !value || value->count != 1 || !Ghost::IsMarked(value->values)) {
-        origin(instance, index, value);
-        return;
-    }
-    const auto* list = *reinterpret_cast<const unsigned char* const*>(instance + Ghost::kListAt);
-    const std::size_t count = *reinterpret_cast<const std::uint16_t*>(instance + Ghost::kCountAt);
-    if (Ghost::HashAt(list, count, *index) != Ghost::kChangeColor) {
-        origin(instance, index, value);
-        return;
-    }
-    static constexpr float kWhite[4]{1.f, 1.f, 1.f, 1.f};
-    const UniformValue white{1, kWhite};
-    origin(instance, index, &white);
-    const int mat = Ghost::FindUniform(list, count, Ghost::kMatColor);
-    if (mat < 0) return;
-    const float faded[4]{1.f, 1.f, 1.f, value->values[3]};
-    const UniformValue fadedValue{1, faded};
-    const std::uint32_t matIndex = static_cast<std::uint16_t>(mat) | (1u << 16);   // the index and its flag byte, as the executor passes them
-    origin(instance, reinterpret_cast<const std::uint16_t*>(&matIndex), &fadedValue);
+                     unsigned char* instance, std::uint16_t const* index, Ghost::ValueByPlace const* value)
+{
+    Ghost::SetByPlace([](auto... a) { origin(a...); }, instance, index, value);
+}
+MyClientHook::HookRest uniformRest;   // Poll's thread only
+bool HookUniform()
+{
+    if (!MyClientGame::Target(UniformSetSymbol)) return false;
+    if constexpr (Schem::kUniformByName) return SchemUniformByNameHook::hook() == 0;
+    else return SchemUniformHook::hook() == 0;
 }
 
 // After the game's block entities, once a frame, outside the UI and the first-person pass.
 MYCLIENT_TYPE_INSTANCE_HOOK(SchemBlockEntitiesHook, MyClientHook::Priority::Normal, LevelRendererCameraGate,
                             MyClientGame::Symbol{BlockEntitiesSymbol}, void, BaseActorRenderContext& context, bool alphaLayer)
-{ MYCLIENT_HOOK_TIME;
+{
     origin(context, alphaLayer);
     if (!wanted.load(std::memory_order_relaxed) || cannot.load(std::memory_order_relaxed) != Files::Phase::Off) return;
     itemRenderer.store(&Schem::ItemsOf(context), std::memory_order_relaxed);
@@ -1459,10 +1518,10 @@ void Prepare()
     static bool tried = false;
     if (tried) return;
     tried = true;
-    (void)SchemUniformHook::_AutoHookCount; (void)SchemBlockEntitiesHook::_AutoHookCount;
+    (void)SchemUniformHook::_AutoHookCount; (void)SchemUniformByNameHook::_AutoHookCount; (void)SchemBlockEntitiesHook::_AutoHookCount;
     const auto* image = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + reinterpret_cast<const IMAGE_DOS_HEADER*>(image)->e_lfanew);
-    if (!Schem::kKnown || GameRva::FindExe(nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage) != 1) {
+    if (GameRva::FindExe(nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage) != Schem::kExe) {
         cannot.store(Files::Phase::Unsupported);
         return;
     }
@@ -1485,7 +1544,8 @@ void Prepare()
     const bool tagsFound = FindTags();
     const bool scene = sceneHook && sceneHook();
     const bool draw = drawObject && MyClientGame::Target(BlockEntitiesSymbol) && SchemBlockEntitiesHook::hook() == 0;
-    const bool uniform = MyClientGame::Target(UniformSetSymbol) && SchemUniformHook::hook() == 0;
+    const bool uniform = HookUniform();
+    if (uniform) uniformRest.Installed();
     MyClientLog::Get().info("Schematic: functions={} tags={} sceneHook={} drawHook={} ghostHook={}", game.All(), tagsFound, scene, draw, uniform);
     if (!game.All() || !tagsFound || !scene || !draw || !uniform) Stop("something it needs is missing in this game");
 }
@@ -1524,6 +1584,11 @@ void Poll(unsigned long long now)
             request = wants;
         }
         Prepare();
+    }
+    using Rest = MyClientHook::HookRest::Do;
+    if (const auto rest = uniformRest.Next(on, now); rest != Rest::Nothing) {
+        if constexpr (Schem::kUniformByName) SchemUniformByNameHook::setJump(rest == Rest::Enable);
+        else SchemUniformHook::setJump(rest == Rest::Enable);
     }
     wanted.store(on);
     if (!on) return;
@@ -1576,6 +1641,20 @@ void Carries(std::map<std::string, std::uint32_t> items)
     carriedNew = true;
 }
 void LeftWorld() { leftWorld.store(true); }
+std::string StatesText(const Block& block)
+{
+    std::string out;
+    const auto* states = FindTags() ? StatesOf(&block) : nullptr;
+    if (!states) return out;
+    for (const auto& [name, value] : states->tags) {
+        const auto number = NumberIn(value);
+        const std::string text = number ? std::to_string(*number) : value.Holds(Nbt::Type::String) ? value.Get<Nbt::StringTag>().data : std::string{};
+        if (text.empty() || out.size() + name.size() + text.size() + 2 > 250) continue;
+        if (!out.empty()) out += ',';
+        out += name + "=" + text;
+    }
+    return out;
+}
 void TexturesChanged() { newTextures.store(true); }
 
 }  // namespace MyClientSchematicView

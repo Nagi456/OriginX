@@ -24,6 +24,22 @@ int main()
     assert(pack.version[0] == 1 && pack.version[1] == 2 && pack.version[2] == 3);
     assert(pack.name == "Fancy \xE3\x83\x86\xE3\x82\xAF\xE3\x82\xB9\xE3\x83\x81\xE3\x83\xA3");   // \u escapes -> UTF-8
     assert(pack.description == "x");
+    // One pack with a long name or description ended the HUD at every start (from about 3,600 letters; found 2026-12-26):
+    // the text was read by std::regex, which goes one call deeper with every letter.
+    {
+        const std::string much(400000, 'a');
+        const std::string head = R"({"header":{"name":"N)" + much + R"(","description":"D)" + much + R"(","uuid":"abcdef01-2345-6789-abcd-ef0123456789","version":[1,2,3]},)";
+        const std::string subpacks = R"("subpacks":[{"folder_name":"F)" + much + R"(","name":"S)" + much + R"("}],)";
+        Pack big;
+        assert(ParseManifest(head + subpacks + R"("modules":[{"type":"resources"}]})", big));
+        assert(big.name.size() == much.size() + 1 && big.description.size() == much.size() + 1 && big.version[2] == 3);
+        assert(big.subpacks.size() == 1 && big.subpacks[0].folder.size() == much.size() + 1 && big.subpacks[0].name.size() == much.size() + 1);
+        assert(!ParseManifest(R"({"header":{"uuid":")" + much, big));              // no end
+        assert(ParseActive(R"([{"pack_id":")" + much + R"("},{"pack_id":"abcdef01-2345-6789-abcd-ef0123456789"}])").size() == 1);
+        const auto entries = ParseEntries(R"([{"pack_id":"abcdef01-2345-6789-abcd-ef0123456789","subpack":")" + much + R"("}])");
+        assert(entries.size() == 1 && SubpackOf(entries[0]) == much);
+        assert(SubpackOf(WithSubpack(entries[0], "a$1b")) == "a$1b");
+    }
     // description: the header's (not a module's), Minecraft's \u00a7 colour codes removed, translation keys dropped
     {
         Pack d;

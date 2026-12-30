@@ -9,9 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <regex>
 #include <string>
 #include <vector>
+
+#include "JsonFind.h"
 
 namespace MyClientReplayCamera {
 
@@ -130,10 +131,11 @@ inline std::string ToJson(const std::vector<Keyframe>& path, const std::string& 
 // Reads ToJson's format only (known keys; anything else in an object is ignored). False with a reason in `error`.
 inline bool FromJson(const std::string& text, std::vector<Keyframe>& path, std::string& error)
 {
-    static const std::regex versionRe("\"schemaVersion\"\\s*:\\s*(\\d+)");
-    std::smatch m;
-    if (!std::regex_search(text, m, versionRe)) { error = "not a camera file (no schemaVersion)"; return false; }
-    if (m[1].str() != "1") { error = "camera file version " + m[1].str() + " is not supported"; return false; }
+    JsonFind::Found found;
+    if (!JsonFind::Number(text, "schemaVersion", found)) { error = "not a camera file (no schemaVersion)"; return false; }
+    const std::string version = found.value.substr(0, found.value.find_first_not_of("0123456789"));
+    if (version.empty()) { error = "not a camera file (no schemaVersion)"; return false; }
+    if (version != "1") { error = "camera file version " + version.substr(0, 20) + " is not supported"; return false; }
     const size_t list = text.find("\"keyframes\"");
     const size_t open = list == std::string::npos ? std::string::npos : text.find('[', list);
     if (open == std::string::npos) { error = "camera file has no keyframes"; return false; }
@@ -141,28 +143,29 @@ inline bool FromJson(const std::string& text, std::vector<Keyframe>& path, std::
     if (close == std::string::npos) { error = "camera file is cut off"; return false; }
     std::vector<Keyframe> read;
     const std::string body = text.substr(open + 1, close - open - 1);
-    static const std::regex objectRe("\\{[^{}]*\\}");
     const auto number = [](const std::string& object, const char* key, double& value) {
-        const std::regex re(std::string("\"") + key + "\"\\s*:\\s*(-?[0-9.eE+-]+)");
-        std::smatch n;
-        if (!std::regex_search(object, n, re)) return false;
+        JsonFind::Found n;
+        if (!JsonFind::Number(object, key, n)) return false;
         char* end = nullptr;
-        const std::string token = n[1].str();
-        value = std::strtod(token.c_str(), &end);
+        value = std::strtod(n.value.c_str(), &end);
         return end && *end == '\0' && std::isfinite(value);
     };
-    static const std::regex easeRe("\"ease\"\\s*:\\s*\"([a-z]+)\"");
-    for (auto it = std::sregex_iterator(body.begin(), body.end(), objectRe); it != std::sregex_iterator(); ++it)
+    for (size_t at = 0; (at = body.find('{', at)) != std::string::npos;)   // each {...} that holds no other one
     {
-        const std::string object = it->str();
+        const size_t end = body.find_first_of("{}", at + 1);
+        if (end == std::string::npos) break;
+        if (body[end] == '{') { at = end; continue; }
+        const std::string object = body.substr(at, end + 1 - at);
+        at = end + 1;
         double t, x, y, z, pitch, yaw;
         if (!number(object, "t", t) || t < 0 || t > 1e12 || !number(object, "x", x) || !number(object, "y", y) || !number(object, "z", z) ||
             !number(object, "pitch", pitch) || !number(object, "yaw", yaw))
         { error = "a camera point is incomplete"; return false; }
         Keyframe k{static_cast<uint64_t>(t), Pose{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z),
                                                    static_cast<float>(pitch), static_cast<float>(yaw)}, Ease::InOut};
-        std::smatch e;
-        if (std::regex_search(object, e, easeRe) && !EaseFromName(e[1].str(), k.ease)) { error = "unknown movement '" + e[1].str() + "'"; return false; }
+        const auto word = [](const std::string& s) { return !s.empty() && s.find_first_not_of("abcdefghijklmnopqrstuvwxyz") == std::string::npos; };
+        if (JsonFind::Text(object, "ease", found, word) && !EaseFromName(found.value, k.ease))
+        { error = "unknown movement '" + found.value.substr(0, 20) + "'"; return false; }
         if (!AddOrReplace(read, k)) { error = "more than 64 camera points"; return false; }
     }
     path = std::move(read);

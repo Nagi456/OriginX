@@ -83,6 +83,14 @@ struct EquipmentComponent {   // ActorEquipmentComponent: two std::unique_ptr<Si
 struct UserIdentityComponent {   // UserEntityIdentifierComponent (read for its client UUID only)
     alignas(8) std::byte raw[592];
 };
+struct AttributesComponent {   // AttributesComponent: a sorted map in two vectors, the attributes' numbers and their AttributeInstance
+    const std::uint32_t *idsBegin, *idsEnd, *idsRoom;
+    const std::byte *begin, *end, *room;
+    alignas(8) std::byte rest[32];
+};
+static_assert(sizeof(AttributesComponent) == 80);
+inline constexpr std::size_t AttributeId = 4;                // Attribute::mIDValue
+inline constexpr std::size_t InstanceAttribute = 8, InstanceMost = 0x78;   // AttributeInstance::mAttribute, mCurrentMaxValue
 using Registry = entt::basic_registry<EntityId>;
 // EntityContext: EntityRegistry&, entt::basic_registry<EntityId>&, EntityId.
 struct EntityContextView {
@@ -105,6 +113,11 @@ struct entt::type_hash<MyClientGame::ActorLayout::UserIdentityComponent> {
     [[nodiscard]] static constexpr id_type value() noexcept { return entt::hashed_string::value("UserEntityIdentifierComponent"); }
     [[nodiscard]] constexpr operator id_type() const noexcept { return value(); }
 };
+template <>
+struct entt::type_hash<MyClientGame::ActorLayout::AttributesComponent> {
+    [[nodiscard]] static constexpr id_type value() noexcept { return entt::hashed_string::value("AttributesComponent"); }
+    [[nodiscard]] constexpr operator id_type() const noexcept { return value(); }
+};
 
 namespace MyClientGame::Own {
 using namespace ActorLayout;
@@ -121,6 +134,9 @@ const Component* ComponentOf(const Actor& actor)
     if (!context.entt) return nullptr;
     return std::as_const(*context.entt).try_get<Component>(context.entity);
 }
+
+// The number of the actor's entity
+inline std::uint32_t EntityOf(const Actor& actor) { return Read<EntityContextView>(&actor, ActorEntityContext).entity.mRawId; }
 
 // Actor::getAABB
 inline const AABB* AabbOf(const Actor& actor)
@@ -169,9 +185,6 @@ inline Uuid UuidOf(const Player& player)
     const auto* identity = ComponentOf<UserIdentityComponent>(reinterpret_cast<const Actor&>(player));
     return identity ? Read<Uuid>(identity, IdentityClientUuid) : Uuid{};
 }
-
-// HashedString::getString
-inline const std::string& HashedText(const std::byte* hashed) { return *reinterpret_cast<const std::string*>(hashed + kHashedStringText); }
 
 // Item::mFullName's offset, found once per process from the first item whose name checks out (ItemName.h): the
 // table's ItemFullName first. 26.70.3 moved it, and the table's offset crashed there (2026-12-11). -1 while unknown.

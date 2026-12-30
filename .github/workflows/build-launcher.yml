@@ -39,7 +39,7 @@ jobs:
             launcher/MyClientLauncher.cpp launcher/vendor/tinyxml2/tinyxml2.cpp build/myclient_res.o build/helper_res.o \
             -o build/MyClientLauncher.exe \
             -municode -mwindows -luser32 -lgdi32 -lcomdlg32 -lshell32 -lole32 -luuid -lbcrypt -lversion -lwinhttp \
-            -lws2_32 -lwindowscodecs -lmsimg32
+            -lws2_32 -lwindowscodecs -lcrypt32 -lmsimg32
           # compared by the author with the hash worked out again on their PC before signing (docs/signing.md §3)
           sha256sum build/MyClientLauncher.exe
       - uses: actions/upload-artifact@v4

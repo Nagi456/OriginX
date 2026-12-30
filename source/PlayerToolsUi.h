@@ -60,7 +60,8 @@ void DrawPotionEffects(HDC hdc)
     if (!overlayWindow || !GetClientRect(overlayWindow, &window)) window = {};
     const int x = MyClientTools::InsideWindow(potionEffectsHud.x, w, window.right), y = MyClientTools::InsideWindow(potionEffectsHud.y, h, window.bottom);
     effectsHudShown = {x, y, s};
-    DrawHudBox(hdc, HudElementId::PotionEffects, x, y, w, h, HudRadius(s), RGB(20,20,20));
+    if (HudMinecraftLook()) DrawTooltipBox(hdc, HudElementId::PotionEffects, x, y, w, h, std::max(1, px(1)));
+    else DrawHudBox(hdc, HudElementId::PotionEffects, x, y, w, h, HudRadius(s), RGB(20,20,20));
     const std::wstring gameDir = MinecraftDataProvider::GameTextureDirectory();
     const auto& packs = ActiveTexturePacks();
     const auto inked = [hdc, line, unit](const std::wstring& text, int tx, int ty, COLORREF color)
@@ -163,7 +164,13 @@ void DrawPaperDollBox(HDC hdc)
     const float s = paperDollHud.scale;
     const int w = (int)(kDollW * s), h = (int)(kDollH * s);
     DrawOutline(hdc, paperDollHud.x, paperDollHud.y, w, h, selectedHud == HudElementId::PaperDoll ? RGB(80,180,255) : RGB(150,160,185));
-    DrawTextCentered(hdc, paperDollHud.x, paperDollHud.y + h - (int)(20 * s), w, (int)(18 * s), L"Paper Doll", RGB(255,255,255), std::max(10, (int)(13 * s)));
+    if (HudMinecraftLook())
+    {
+        const float unit = std::max(1.0f, std::floor(1.8f * s));   // whole pixels, and no wider than the box
+        GameText(hdc, paperDollHud.x + (w - GameTextWidth(hdc, L"Paper Doll", unit)) / 2, paperDollHud.y + h - (int)(20 * s), L"Paper Doll", RGB(255,255,255), unit);
+    }
+    else
+        DrawTextCentered(hdc, paperDollHud.x, paperDollHud.y + h - (int)(20 * s), w, (int)(18 * s), L"Paper Doll", RGB(255,255,255), std::max(10, (int)(13 * s)));
 }
 
 // ------------------------- what the DLL is asked for -------
@@ -194,6 +201,7 @@ void SendPlayerTools()
     if (fogColorEnabled) t.flags |= FogOn;   // also with Optimization's "No fog": the DLL brings the fog back
     if (FreelookWanted()) t.flags |= FreelookOn;
     if (cameraTiltEnabled && !OnTheHive()) t.flags |= TiltOn;
+    if (connectedGlassEnabled) t.flags |= GlassJoined;
     if (cpsLimiterEnabled && (cpsLimitLeft > 0 || cpsLimitRight > 0)) t.flags |= ClicksLimited;
     t.extras = PackExtras(cameraTiltWalk, cameraTiltElytra, cpsLimitLeft, cpsLimitRight);
     if (potionEffectsEnabled) t.flags |= EffectsWanted;

@@ -22,22 +22,6 @@
 namespace MinecraftDataProvider {
 struct ComboState { bool available = false; uint32_t combo = 0; };
 ComboState Combo();
-struct BlockOutlineData {
-    bool valid = false;
-    float minX = 0, minY = 0, minZ = 0;
-    float maxX = 1, maxY = 1, maxZ = 1;
-};
-
-struct BlockOutlineScreenData {
-    bool valid = false;
-    POINT points[8]{};
-};
-
-struct TargetBlockData {
-    bool valid = false;
-    int32_t x = 0, y = 0, z = 0;
-};
-
 enum class Status { Disconnected, WaitingForData, Live, Stale, InvalidData };
 
 // These functions are called only by the overlay's UI thread.
@@ -56,14 +40,8 @@ bool IsOutOfWorld();
 bool IsGameRunning();
 // The game's title screen is on top (newer DLLs); -1 = the DLL does not say (older DLLs), 0 / 1 otherwise.
 int IsOnTitleScreen();
-Status GetStatus();
-const wchar_t* GetStatusText();
-const TargetBlockData& GetTargetBlockData();
-const BlockOutlineData& GetBlockOutlineData();
-const BlockOutlineScreenData& GetBlockOutlineScreenData();
-void UpdateBlockOutlineData(const BlockOutlineData& data);
-void UpdateBlockOutlineScreenData(const BlockOutlineScreenData& data);
-void ClearBlockOutlineData();
+uint32_t GameGuiScale100();   // the game's GUI scale x100 (screen pixels per GUI pixel); 0 = not known
+Status GetStatus();   // read by tests/bridge_smoke.cpp
 
 bool GetFps(float& fps);
 bool GetResources(MyClientResources::Counts& counts);
@@ -131,25 +109,26 @@ bool GetPlayerHealth(int& points);
 bool GetDebug(MyClientFeatures::Debug& out);
 // Block Details: the name / tags / tool of the block in GetDebug's lookBlock (false = none or an older DLL).
 bool GetLook(MyClientFeatures::Look& out);
+bool GetLookMore(MyClientFeatures::LookMore& out);   // states, mining, the mob, a chest's things (BlockLook.h)
 // Debug Menu: the GPU the game draws with (name UTF-8); false until the DLL has seen the game's first frame.
 struct Gpu { std::string name; uint32_t directX, featureLevel, videoMb, vendor; uint64_t driver; };
 bool GetGpu(Gpu& out);
 // Folder of the running Minecraft.Windows.exe (its data\resource_packs hold the game's own textures).
 std::wstring GameDirectory();
+// The game the HUD was started for (--minecraft-pid): its folder is known before it draws. Until test377 the first pack of a
+// start was written without it, with other particle names, and the right one a moment later: the game had to read all packs twice.
+void ExpectGame(DWORD pid);
 // Where the HUD reads the game's textures and .lang files: the game folder, or the DLL's copy when it is protected.
 std::wstring GameTextureDirectory();
 // Read after GameTextureDirectory() on the HUD thread.
 uint64_t GameTextureRevision();
 bool IsZoomApplied();
 void SetZoomRequested(bool requested, uint32_t key = 'C', uint32_t factorX100 = 300);
-bool IsZoomRequested();
 bool IsFullbrightApplied();
 bool IsFullbrightAvailable();
 void SetFullbrightRequested(bool requested);
 bool IsNametagApplied();
 bool GetPingTarget(std::string& host, int& port);
-bool GetHookRates(MyClientFeatures::Stats& rates);
-bool GetOutlineEcho(bool& leaseFresh, unsigned int& rgb);
 void SetTextures(bool on, unsigned int sequence);
 void SetAutoRq(unsigned int mode);  // 0 = off, 1..10 = AutoRq.h mode
 bool IsTexturesAvailable();
@@ -172,7 +151,6 @@ uint32_t ToolsReady();                                // the Tools.flags bits th
 bool GetEffects(MyClientFeatures::Effects& out);      // your potion effects, false outside a world
 void SetBlockAnimation(bool on, int amount);         // Shared.blockAnimation (amount 0 Low, 1 Normal, 2 High)
 int BlockAnimationState();   // 0 unknown (no world / DLL), 1 the placement hook is in, 2 not available in this game build
-bool RequestToggleSound(uint32_t sound);   // toggle sound played inside the game (OBS records it); false: play it here
 uint32_t RequestGameLanguage(const char* code);   // Game Language: asks the DLL to switch; the request's number (0: not sent)
 std::string GameLanguageCurrent();            // the game's language code ("ja_JP"); empty when not known
 int GameLanguageState();                      // MyClientGameLanguage::HudState: 0 unknown, 1 switchable, 2 not available, 3 last refused, 4 restart
@@ -205,6 +183,7 @@ void SetNickRequested(bool requested, const char* utf8Name);   // name shown abo
 // hitboxLook, hitboxPeriodMs
 struct HitboxLook { uint32_t colors[4] = {}, eye = 0, look = 0, periodMs = 0; };
 void SetHitboxRequested(bool requested, uint32_t filter = 1, const HitboxLook& look = {});
+void SetChunkLook(uint32_t look);   // MyClientFeatures::ChunkGrid | ChunkSlime; sent with the next command
 bool IsOutlineAvailable();
 bool IsOutlineRunning();
 bool IsOutlineColored();

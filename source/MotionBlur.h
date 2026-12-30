@@ -20,9 +20,6 @@ inline float BlendFactor(double dtMs, uint32_t strength, bool hasHistory) {
     if (!hasHistory || dtMs <= 0 || dtMs > 100) return 0.0f;
     return static_cast<float>(std::exp(-dtMs / TauMs(strength)));
 }
-inline bool HistoryUsable(uint32_t histW, uint32_t histH, uint32_t histFmt, uint32_t w, uint32_t h, uint32_t fmt) {
-    return histW && histH && histW == w && histH == h && histFmt == fmt;
-}
 // Blur only while playing in a world with no screen open: menus, chat and inventories are not smeared.
 inline bool Active(bool enabled, bool inWorld, bool gameScreenOpen, bool chatOpen) {
     return enabled && inWorld && !gameScreenOpen && !chatOpen;

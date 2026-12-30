@@ -28,20 +28,20 @@ struct Preset {
 // The config lines a preset keeps, and which of their values (from 0) are not its own.
 struct DetailLine { const char* key; std::initializer_list<int> notOurs; };
 inline const DetailLine kDetailLines[] = {
-    {"HUD", {}}, {"HUD_COLORS", {}}, {"COUNTERBG", {}}, {"ARMORHUD", {}}, {"CPSLABEL", {}}, {"ZOOMLEVEL", {}}, {"WAYPOINTS", {}}, {"BLOCK_OUTLINE", {}},
+    {"HUD", {}}, {"HUD_STYLE", {}}, {"HUD_COLORS", {}}, {"COUNTERBG", {}}, {"ARMORHUD", {}}, {"CPSLABEL", {}}, {"KEYSTROKES", {}}, {"ZOOMLEVEL", {}}, {"WAYPOINTS", {}}, {"BLOCK_OUTLINE", {}},
     {"RESOURCES", {0}}, {"PING", {0}}, {"FEATURELIST", {0}}, {"SHULKER", {0}}, {"TABLIST", {0}}, {"HIVESTATS", {0}}, {"DAYTIMER", {0}},
     {"BLOCKDETAILS", {0}}, {"COORDINATES", {0}}, {"PACKDISPLAY", {0}}, {"JAVACHAT", {0}}, {"MINIMAP", {0}}, {"COMBO", {0}},
     {"POTIONEFFECTS", {0}}, {"PAPERDOLL", {0}}, {"INVENTORYHUD", {0}}, {"TIMER", {0, 9, 10}},
     {"DEBUGMENU", {0}}, {"HEALTHWARNING", {0}}, {"CPSLIMITER", {0}}, {"ITEMCOUNTER", {0}}, {"HITEFFECT", {0}}, {"BLOCKANIM", {0}},
     {"MOTIONBLUR", {0}}, {"AUTOMOVE", {0, 1, 2}}, {"FOVCHANGER", {0}}, {"FOGCOLOR", {0}}, {"FREELOOK", {0}}, {"CAMERATILT", {0}},
-    {"SCHEMATIC", {0, 2, 3, 5}}, {"FLOATPANELS", {0}}, {"HITBOX", {0}}, {"CHUNKBORDER", {0}}, {"AUTORQ", {0}},
+    {"SCHEMATIC", {0, 2, 3, 5, 6, 8}}, {"FLOATPANELS", {0}}, {"HITBOX", {0}}, {"CHUNKBORDER", {0}}, {"AUTORQ", {0}},
     {"FRAMEGEN", {0}}, {"LITE", {0}}, {"LITE2", {}}, {"LITE3", {}}, {"LITE4", {}},
 };
 // Written to the config but left out of presets on purpose: keys, on/off alone (the states have it), the menu and the client
 // itself, and what is personal. A line in neither list fails tests/presets.cpp.
 inline const char* const kNotInPresets[] = {
-    "VERSION", "FEATURES", "SHORTCUTS", "SHORTCUTS2", "REPLAYKEYS", "COMMANDHOTKEYS", "COMMANDKEY", "ZOOM", "REPLAY", "MENUSOUNDS", "FASTINV", "LEFTHAND",
-    "GAMELANG", "DEATHCOORDS", "CUSTOMINVENTORY", "FULLBRIGHT", "NAMETAG", "TEXTURES", "HIVE", "FPSREAL", "MENUOPACITY", "GUI_SCALE", "MENU_ANIMATION",
+    "VERSION", "FEATURES", "SHORTCUTS", "SHORTCUTS2", "REPLAYKEYS", "COMMANDHOTKEYS", "COMMANDKEY", "QUICKKEY", "ZOOM", "REPLAY", "FASTINV", "LEFTHAND",
+    "GAMELANG", "DEATHCOORDS", "CUSTOMINVENTORY", "HOMESCREEN", "CONNECTEDGLASS", "FULLBRIGHT", "NAMETAG", "TEXTURES", "HIVE", "FPSREAL", "MENUOPACITY", "GUI_SCALE", "MENU_ANIMATION",
     "GLASS_DARK", "GLASS_LOOK", "MENU_TEXT", "SHOW_IN_RECORDINGS", "CAPEVIS", "NICK", "CLIENT", "PINNED", "PARTY_BEGIN", "PARTY_END",
 };
 inline const DetailLine* DetailLineOf(const std::string& key)

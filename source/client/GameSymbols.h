@@ -39,17 +39,6 @@ inline void NoteLookup(const char* symbol)
     catch (...) {}
 }
 
-template <class Fn>
-Fn ResolveMember(const char* symbol)
-{
-    static_assert(sizeof(Fn) == sizeof(void*), "expects a single-inheritance member function pointer");
-    Fn fn{};
-    NoteLookup(symbol);
-    void* address = reinterpret_cast<void*>(RvaFallback(symbol));
-    if (address) std::memcpy(&fn, &address, sizeof(address));
-    return fn;
-}
-
 // A member function of a class with several bases (its member pointers are 16 bytes), called as a plain function:
 // on x64 MSVC `this` comes first and a returned object goes through a hidden pointer right after it.
 template <class Fn>
@@ -87,8 +76,10 @@ inline constexpr const char* EntityTypeId = "?getEntityTypeId@Actor@@QEBA?AW4Act
 inline constexpr const char* IsSpectator = "?isSpectator@Actor@@QEBA_NXZ";
 // Debug Menu: the biome and the light (sky / block) at a block.
 inline constexpr const char* Health = "?getHealth@ActorAttribute@@YAHAEBVEntityContext@@@Z";
+inline constexpr const char* NameTag = "?getNameTag@Actor@@QEBAAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ";
 inline constexpr const char* Biome = "?getBiome@BlockSource@@QEBAAEBVBiome@@AEBVBlockPos@@@Z";
 inline constexpr const char* BrightnessPair = "?getBrightnessPair@BlockSource@@QEBA?AUBrightnessPair@@AEBVBlockPos@@@Z";
+inline constexpr const char* Texts = "?getI18n@@YAAEAVI18n@@XZ";   // Game Language
 // Block Details: a block's name in the game's language.
 inline constexpr const char* BlockDescriptionName = "?buildDescriptionName@Block@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ";
 inline constexpr const char* DisplayObjective =

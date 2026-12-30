@@ -98,7 +98,6 @@ inline std::string DimensionName(int n) {return n==0?"overworld":n==1?"nether":n
 inline std::string StoreFolderName(int n,bool cave) {return DimensionName(n)+(cave && n==0?"-cave":"");}
 struct Tile {std::array<uint32_t,TileSize*TileSize> cells{};};
 inline void Write32(std::ostream& s,uint32_t v){for(int i=0;i<4;++i)s.put(static_cast<char>(v>>(8*i)));}
-inline uint32_t Read32(std::istream& s){uint32_t v=0;for(int i=0;i<4;++i)v|=uint32_t(static_cast<unsigned char>(s.get()))<<(8*i);return v;}
 // Loaded: `out` holds the file. Missing: no file (a tile never explored). Corrupt: a file that is not a tile of this
 // format (wrong size, magic or version). Unreadable: the file is there but could not be read now (locked by another
 // program, a read error): the caller must not write over it.

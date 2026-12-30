@@ -14,6 +14,7 @@ int main() {
     assert(Inspect(Manifest("Pack", u1, "script")).kind == Kind::Behavior);
     assert(Inspect(Manifest("Pack", u1, "skin_pack")).kind == Kind::Skin);
     assert(Inspect(Manifest("Pack", u1, "world_template")).kind == Kind::World);
+    assert(Inspect(Manifest(std::string(400000, 'n'), u1, "resources")).name.size() == 400000);   // a long name (see texture_packs.cpp)
     assert(!Inspect("{}").valid && !Inspect(Manifest("Pack", "not-a-uuid", "resources")).valid);
     assert(FolderName("My Cool/Pack: ../x", u1) == "My_Cool_Pack_x_aaaaaaaa" || FolderName("My Cool/Pack: ../x", u1).find("..") == std::string::npos);
     assert(FolderName("日本語", u1) == "pack_aaaaaaaa");

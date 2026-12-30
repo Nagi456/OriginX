@@ -2,12 +2,15 @@
 // "Lite" module: writes a tiny generated resource pack ("OriginX Lite") that hides clouds, sun/moon,
 // fog, rain/snow and entity shadows, and can silence particle effects (critical hits, potion swirls, or
 // every particle) by redefining them to emit nothing. Plain file handling only, so it is unit-tested. Stacked above the user's own pack.
+#include "FileReplace.h"
+#include "HomeLook.h"
+#include "PauseLook.h"
 #include "InventoryLook.h"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -44,6 +47,12 @@ struct Options {
     // (ui/ui_common.json, SlotHighlightJson).
     bool slotHighlight = false;
     bool inventory = false;   // Custom Inventory (ui/inventory_screen.json and its pictures, InventoryLook.h)
+    // Home Screen (ui/start_screen.json, HomeLook.h): the logo as PNG bytes, and the blurred background's six pictures
+    // with a name for what they were made from (empty = could not be made: the game's own background stays).
+    bool homeScreen = false;
+    bool pauseScreen = false;   // ...and the pause screen in the same look (ui/pause_screen.json, PauseLook.h); only with homeScreen
+    std::string homeMark, homeSkyId;
+    std::array<std::string, 6> homeSky;
     bool javaChat = false;   // Java Chat: the game's own chat moved to the bottom left (ui/hud_screen.json)
     bool homeBrand = false;  // legacy option; shared Lite writes never emit branding (HomeBrandPack owns it)
     bool noCrit = false, noPotion = false;   // No Critical Hit Effect / No Potion Effect
@@ -233,6 +242,8 @@ inline int ContentVersion(const Options& o)
     if (o.slotHighlight) key += "|h2";
     if (o.inventory) key += "|i2";   // raise with every change to InventoryLook.h
     if (o.homeBrand) key += "|home-brand1";
+    if (o.homeScreen) key += "|home6|" + o.homeSkyId;   // raise with every change to HomeLook.h
+    if (o.homeScreen && o.pauseScreen) key += "|p4";     // raise with every change to PauseLook.h
     if (o.noParticles || o.noShadows) key += std::string("|x") + (o.noParticles ? '1' : '0') + (o.noShadows ? '1' : '0');
     if (o.noCrit) for (const auto& id : o.critParticles) key += "|c" + id;
     if (o.noPotion) for (const auto& id : o.potionParticles) key += "|p" + id;
@@ -351,67 +362,6 @@ inline const char* HomeBrandJson()
 )JSON";
 }
 
-// Java Chat: the game's own chat (hud.chat_panel), not a copy of it, moved from the top left to the bottom left
-// above the hotbar, as in Java Edition. The vanilla "chat_stack" (top left: paper doll / GUI paddings, position,
-// days played, tips, chat) is replaced by the same stack without the chat, and the chat is added on its own at the
-// bottom left with the same visibility binding. Only the layout changes: the game still makes, times and fades
-// every message.
-inline const char* JavaChatHudJson()
-{
-    return R"JSON({
-  "namespace": "hud",
-  "root_panel": {
-    "modifications": [
-      {
-        "array_name": "controls",
-        "operation": "replace",
-        "control_name": "chat_stack",
-        "value": {
-          "chat_stack": {
-            "type": "stack_panel",
-            "orientation": "vertical",
-            "size": [ "40%", "100%" ],
-            "anchor_from": "top_left",
-            "anchor_to": "top_left",
-            "controls": [
-              { "paper_doll_padding": { "type": "panel", "size": [ "100%", 50 ],
-                  "bindings": [ { "binding_name": "#paper_doll_visible" },
-                                { "binding_name": "#editor_chat_layout_active", "binding_condition": "always" },
-                                { "binding_type": "view", "source_property_name": "(#paper_doll_visible and not #editor_chat_layout_active)", "target_property_name": "#visible" } ] } },
-              { "non_centered_gui_padding": { "type": "panel", "size": [ "100%", 32 ],
-                  "bindings": [ { "binding_name": "#hud_visible_not_centered", "binding_type": "global" },
-                                { "binding_name": "#editor_chat_layout_active", "binding_condition": "always" },
-                                { "binding_type": "view", "source_property_name": "(#hud_visible_not_centered and not #editor_chat_layout_active)", "target_property_name": "#visible" } ] } },
-              { "player_position@hud.player_position": {} },
-              { "number_of_days_played@hud.number_of_days_played": {} },
-              { "game_tip@game_tip.game_tip_chat_stack_factory": { "size": [ "100%", "100%c" ] } }
-            ],
-            "bindings": [ { "binding_name": "#editor_chat_offset", "binding_name_override": "#offset", "binding_condition": "always" } ]
-          }
-        }
-      },
-      {
-        "array_name": "controls",
-        "operation": "insert_back",
-        "value": [
-          {
-            "originx_java_chat@hud.chat_panel": {
-              "anchor_from": "bottom_left",
-              "anchor_to": "bottom_left",
-              "offset": [ 2, -48 ],
-              "size": [ "40%", "100%c" ],
-              "max_size": [ "40%", "50%" ],
-              "bindings": [ { "binding_name": "#editor_chat_visible", "binding_name_override": "#visible", "binding_condition": "always" } ]
-            }
-          }
-        ]
-      }
-    ]
-  }
-}
-)JSON";
-}
-
 // Fast Inventory: the vanilla screen transitions (ui/_global_variables.json, 0.25-0.6 s) cut to 0.1 s.
 // Only these variables are listed, so the rest of the game's global UI variables stay untouched.
 inline const char* kFastUiSeconds = "0.1";
@@ -436,16 +386,7 @@ inline std::string FastUiJson()
 // those (LeftHand.h, ItemInHandRenderer hook).
 inline const char* kLeftHandAnimations = R"MCLH({"format_version":"1.8.0","animations":{"animation.player.first_person.attack_rotation":{"loop":true,"bones":{"rightarm":{"position":["-(math.clamp(-15.5 * math.sin(variable.first_person_item_rotation_factor * variable.attack_time * 112.0), -7.0, 999.0) * math.sin(variable.first_person_item_rotation_factor * variable.attack_time * 112.0))","math.sin(variable.first_person_item_rotation_factor * (1.0 - variable.attack_time) * (1.0 - variable.attack_time) * 200.0) * 7.5 - variable.first_person_item_rotation_factor * variable.attack_time * 15.0 + variable.short_arm_offset_right","math.sin(variable.first_person_item_rotation_factor * variable.attack_time * 120.0) * 1.75"],"rotation":["math.sin(variable.first_person_item_rotation_factor * (1.0 - variable.attack_time) * (1.0 - variable.attack_time) * 280.0) * -60.0","-(math.sin(variable.first_person_item_rotation_factor * (1.0 - variable.attack_time) * (1.0 - variable.attack_time) * 280.0) * 40.0)","-(math.sin(variable.first_person_item_rotation_factor * (1.0 - variable.attack_time) * (1.0 - variable.attack_time) * 280.0) * 20.0)"]}}},"animation.player.first_person.attack_rotation_item":{"loop":true,"override_previous_animation":true,"bones":{"rightitem":{"position":["-(-math.sin(math.sqrt(variable.attack_time) * Math.Pi * 100) * 10)","math.sin(math.sqrt(variable.attack_time) * Math.Pi * 2 * 60) * 10","-math.sin(variable.attack_time * Math.Pi * 65) * 2"],"rotation":["-math.sin(math.sqrt(variable.attack_time) * Math.Pi * 20) * 25","-(-math.sin(math.sqrt(variable.attack_time) * 75.0) * 15.0)","-(-math.sin(math.sqrt(variable.attack_time) * 25) * 15)"]}}},"animation.player.first_person.base_pose":{"loop":true,"bones":{"body":{"rotation":["query.target_x_rotation","query.target_y_rotation",0.0]},"head":{"rotation":["query.target_x_rotation","query.target_y_rotation + 180",0.0]},"rightarm":{"position":[10.0,0.0,0.0]},"leftarm":{"position":[-10.0,0.0,0.0]}}},"animation.player.first_person.crossbow_equipped":{"loop":true,"override_previous_animation":true,"bones":{"leftarm":{"position":["(-(1.5 - variable.item_use_normalized * 3.5)) + -10.0","-3.799999952316284 + variable.short_arm_offset_left","8.25 - (1 - variable.item_use_normalized)"],"rotation":[165.0,60.0,-45.0],"scale":[0.4,0.4,0.4]},"rightitem":{"position":[0.0,2.0,"2.5 - query.item_remaining_use_duration('main_hand', 1.0) * 1.5"],"rotation":[-20.0,15.0,30.0],"scale":[1.0,"1.15 - query.item_remaining_use_duration('main_hand', 1.0) * 0.15",1.0]}}},"animation.player.first_person.crossbow_hold":{"loop":true,"bones":{"rightitem":{"position":["-(query.get_equipped_item_name('off_hand') == 'shield' ? -4.0 : 0.0)",0.0,0.0]}}},"animation.player.first_person.melee_spear_hold":{"loop":true,"override_previous_animation":false,"bones":{"rightitem":{"position":[1.5,2.0,3.5],"rotation":[45.0,-55.0,12.5]}}},"animation.player.first_person.melee_spear_use":{"loop":true,"override_previous_animation":false,"bones":{"rightitem":{"position":["-(-1.5 + v.fp_melee_spear_use_item_position_x)","2.0 + v.fp_melee_spear_use_item_position_y","3.5 + v.fp_melee_spear_use_item_position_z"],"rotation":[45.0,"-(55.0 + v.fp_melee_spear_use_item_rotation_y)","-(-12.5 + v.fp_melee_spear_use_item_rotation_z)"]}}},"animation.player.first_person.melee_spear_attack":{"loop":true,"override_previous_animation":false,"bones":{"rightitem":{"position":["-(-1.5 + v.fp_melee_spear_attack_item_position_x)","2.0 + v.fp_melee_spear_attack_item_position_y","3.5 + v.fp_melee_spear_attack_item_position_z"],"rotation":[45.0,"-(55.0 + v.fp_melee_spear_attack_item_rotation_y)","-(-12.5 + v.fp_melee_spear_attack_item_rotation_z)"]}}},"animation.player.first_person.breathing_bob":{"loop":true,"override_previous_animation":false,"bones":{"rightitem":{"position":[0.0,"variable.bob_animation * math.sin(q.life_time * 45.0) * 0.5",0.0]}}},"animation.player.first_person.empty_hand":{"loop":true,"bones":{"rightarm":{"position":[-13.5,-10.0,12.0],"rotation":["95.0 + variable.is_using_vr * 7.5","-(-45.0 + variable.is_using_vr * 7.5)","-(115.0 + variable.is_using_vr * -2.5)"]},"rightitem":{"position":[0.0,"q.get_default_bone_pivot('rightarm',1) - q.get_default_bone_pivot('rightitem',1) - 7.0","-q.get_default_bone_pivot('rightitem',2)"]},"leftitem":{"position":[0.0,"q.get_default_bone_pivot('leftarm',1) - q.get_default_bone_pivot('leftitem',1) - 7.0","-q.get_default_bone_pivot('leftitem',2)"]}}},"animation.player.first_person.map_hold":{"loop":true,"bones":{"leftarm":{"position":["-(-16.250 + variable.is_vertical_splitscreen * 7.0)","-10.75 - variable.map_angle * 8.0 + variable.is_vertical_splitscreen * 0.6 - variable.short_arm_offset_left","9.0 - variable.map_angle * 8.0 + variable.short_arm_offset_left"],"rotation":[40.0,20.0,155.0],"scale":[1.15,1.15,1.15]},"rightarm":{"position":["-(12.50 + variable.is_vertical_splitscreen * 1.75)","-7.5 - variable.map_angle * 8.0 + variable.is_vertical_splitscreen * 0.5 - variable.short_arm_offset_right","5.25 - variable.map_angle * 8.0 + variable.short_arm_offset_right"],"rotation":[77.5,-7.5,-160.0]}}},"animation.player.first_person.map_hold_attack":{"loop":true,"bones":{"leftarm":{"position":["-(math.sin(variable.first_person_item_rotation_factor * variable.attack_time * 112.0) * -10.75)","math.sin(variable.first_person_item_rotation_factor * (1.0 - variable.attack_time) * (1.0 - variable.attack_time) * 200.0) * 3.75 - variable.first_person_item_rotation_factor * variable.attack_time * 1.25 + variable.short_arm_offset_left","math.sin(variable.first_person_item_rotation_factor * variable.attack_time * 120.0) * 5.75"],"rotation":["variable.map_angle * 90.0","-(-15.0 * math.sin(variable.first_person_item_rotation_factor * (1.0 - variable.attack_time) * -100.0))",0.0]},"rightarm":{"position":["-(math.sin(variable.first_person_item_rotation_factor * variable.attack_time * 112.0) * -6.25)","math.sin(variable.first_person_item_rotation_factor * (1.0 - variable.attack_time) * (1.0 - variable.attack_time) * 200.0) * 1.75 + variable.short_arm_offset_right","math.sin(variable.first_person_item_rotation_factor * variable.attack_time * 120.0) * 5.25"],"rotation":["variable.map_angle * 90.0",0.0,0.0]}}},"animation.player.first_person.map_hold_main_hand":{"loop":true,"bones":{"rightarm":{"position":["-(14.50 - variable.is_vertical_splitscreen * 0.75)","-8.25 + variable.short_arm_offset_right + math.sin(variable.first_person_item_rotation_factor * (1.0 - variable.attack_time) * (1.0 - variable.attack_time) * 200.0) * 2.75 - variable.first_person_item_rotation_factor * variable.attack_time * 3.0 - variable.is_horizontal_splitscreen","11.5 + math.sin(variable.first_person_item_rotation_factor * variable.attack_time * 120.0) * 3.5 + variable.is_horizontal_splitscreen * 3.5"],"rotation":[195.0,-182.5,5.0],"scale":[0.75,0.75,0.75]}}},"animation.player.first_person.map_hold_off_hand":{"loop":true,"bones":{"leftarm":{"position":["-(-14.50 + variable.is_horizontal_splitscreen * 2.0 + variable.is_vertical_splitscreen * 8.7)","-8.250 + variable.short_arm_offset_left","11.50 + variable.is_horizontal_splitscreen * 0.5"],"rotation":[195.0,-182.5,-2.5],"scale":[0.75,0.75,0.75]}}},"animation.player.first_person.swap_item":{"loop":true,"bones":{"leftarm":{"position":[0.0,"(query.get_equipped_item_name('off_hand') == 'filled_map' || query.get_equipped_item_name('off_hand') == 'shield') ? 0.0 : -10.0 * (1.0 - context.player_offhand_arm_height)",0.0]},"rightarm":{"position":[0.0,"-10.0 * (1.0 - variable.player_arm_height)",0.0]}}},"animation.player.first_person.shield_block":{"loop":true,"bones":{"leftarm":{"position":[0.0,"-10.0 * (1.0 - context.player_offhand_arm_height)",0.0]},"rightarm":{"position":[0.0,"query.get_equipped_item_name('off_hand') != 'shield' ? -10.0 * (1.0 - variable.player_arm_height) : 0.0",0.0]}}},"animation.player.first_person.vr_attack_rotation":{"loop":true,"bones":{"rightarm":{"position":["-(5.0 * math.sin(variable.first_person_item_rotation_factor * variable.attack_time * 112.0))","(math.sin(variable.first_person_item_rotation_factor * (1.0 - variable.attack_time) * (1.0 - variable.attack_time) * 200.0) - 0.8) * 8.75 + 5.0","math.sin(variable.first_person_item_rotation_factor * variable.attack_time * 120.0) * 15.0"],"rotation":["30.7 * math.sin(variable.first_person_item_rotation_factor * variable.attack_time * -180.0 - 45.0) * 1.5",0.0,"-(21.8 * math.sin(variable.first_person_item_rotation_factor * variable.attack_time * 200.0 + 30.0) * 1.25)"]}}},"animation.player.first_person.walk":{"loop":true,"bones":{"leftarm":{"position":["-(math.sin(-query.walk_distance * 180.0) * variable.hand_bob * 9.75)","-math.abs(math.cos(-query.walk_distance * 180.0)) * variable.hand_bob * 15.0 + variable.short_arm_offset_left",0.0]},"rightarm":{"position":["-(math.sin(-query.walk_distance * 180.0) * variable.hand_bob * 9.75)","-math.abs(math.cos(-query.walk_distance * 180.0)) * variable.hand_bob * 15.0 + variable.short_arm_offset_right",0.0]}}}}})MCLH";
 
-inline bool WriteFile(const fs::path& path, const std::string& data)
-{
-    std::error_code ec;
-    fs::create_directories(path.parent_path(), ec);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out.write(data.data(), static_cast<std::streamsize>(data.size()));
-    out.close();
-    return static_cast<bool>(out);
-}
+inline bool WriteFile(const fs::path& path, const std::string& data) { return FileReplace::Write(path, data); }
 
 inline bool Remove(const fs::path& path)
 {
@@ -475,8 +416,27 @@ inline bool Write(const fs::path& folder, const Options& o)
     const fs::path hud = folder / "ui" / "hud_screen.json";
     ok = Remove(hud) && ok; // migrated to the OriginX-only JavaChatPack source
     const fs::path start = folder / "ui" / "start_screen.json";
-    // Home branding belongs exclusively to the session-only generated source, never a shared Lite copy.
-    ok = Remove(start) && ok;
+    // Home Screen. The old brand text belonged to a pack of its own (HomeBrandPack.h) and never comes back here.
+    const fs::path textures = folder / "textures" / "ui", home = textures / "originx_home";
+    if (o.homeScreen) {
+        for (const auto& [name, p] : HomeLook::Pictures())
+            ok = WriteFile(textures / (std::string(name) + ".png"), RgbaPng(p.w, p.h, p.px)) && WriteFile(textures / (std::string(name) + ".json"), HomeLook::Slices()) && ok;
+        ok = WriteFile(textures / (std::string(HomeLook::kMark) + ".png"), o.homeMark) && ok;
+        ok = WriteFile(start, HomeLook::Json(HomeLook::DarkSky(o.homeSkyId))) && ok;
+    } else {
+        ok = Remove(start) && ok;   // its pictures stay: until the game reads its packs again it still has the old screen
+    }
+    const fs::path pause = folder / "ui" / "pause_screen.json";
+    if (o.homeScreen && o.pauseScreen) {
+        for (const auto& [name, p] : PauseLook::Pictures()) ok = WriteFile(home / (std::string(name) + ".png"), RgbaPng(p.w, p.h, p.px)) && ok;
+        ok = WriteFile(pause, PauseLook::Json()) && ok;
+    } else {
+        ok = Remove(pause) && ok;
+    }
+    for (size_t i = 0; i < o.homeSky.size(); ++i) {
+        const fs::path sky = textures / ("panorama_" + std::to_string(i) + ".png");
+        if (o.homeScreen && !o.homeSkyId.empty()) ok = WriteFile(sky, o.homeSky[i]) && ok; else ok = Remove(sky) && ok;
+    }
     const fs::path common = folder / "ui" / "ui_common.json";
     if (o.slotHighlight) ok = WriteFile(common, SlotHighlightJson()) && ok; else Remove(common);
     const fs::path ui = folder / "ui" / "_global_variables.json";
@@ -488,21 +448,29 @@ inline bool Write(const fs::path& folder, const Options& o)
             ok = WriteFile(pictures / (std::string(name) + ".png"), RgbaPng(p.w, p.h, p.px)) && ok;
         ok = WriteFile(inventory, InventoryLook::Json()) && ok;
     } else {
-        ok = Remove(inventory) && ok;
-        fs::remove_all(pictures, ec);
+        ok = Remove(inventory) && ok;   // the pictures stay, as Home Screen's do
     }
     // Silenced particles: the folder holds only what is switched on now.
-    fs::remove_all(folder / "particles", ec);
     std::vector<std::string> silent;
     if (o.noCrit) silent.insert(silent.end(), o.critParticles.begin(), o.critParticles.end());
     if (o.noPotion) silent.insert(silent.end(), o.potionParticles.begin(), o.potionParticles.end());
     if (o.noParticles) silent.insert(silent.end(), o.allParticles.begin(), o.allParticles.end());
     std::sort(silent.begin(), silent.end());
     silent.erase(std::unique(silent.begin(), silent.end()), silent.end());
-    for (const auto& id : silent)
-        ok = WriteFile(folder / "particles" / ParticleFileName(id), SilentParticle(id)) && ok;
-    if (!o.enchantedHit.empty())
-        ok = WriteFile(folder / "particles" / ParticleFileName(kEnchantedHitId), o.enchantedHit) && ok;
+    std::vector<std::string> kept;
+    for (const auto& id : silent) {
+        kept.push_back(ParticleFileName(id));
+        ok = WriteFile(folder / "particles" / kept.back(), SilentParticle(id)) && ok;
+    }
+    if (!o.enchantedHit.empty()) {
+        kept.push_back(ParticleFileName(kEnchantedHitId));
+        ok = WriteFile(folder / "particles" / kept.back(), o.enchantedHit) && ok;
+    }
+    std::vector<fs::path> dropped;
+    for (fs::directory_iterator it(folder / "particles", ec), end; !ec && it != end; it.increment(ec))
+        if (std::find(kept.begin(), kept.end(), it->path().filename().string()) == kept.end()) dropped.push_back(it->path());
+    for (const auto& file : dropped) fs::remove_all(file, ec);
+    if (kept.empty()) fs::remove_all(folder / "particles", ec);
     // Announce the new content version only after its assets were written successfully.
     return ok && WriteFile(folder / "manifest.json", Manifest(ContentVersion(o)));
 }

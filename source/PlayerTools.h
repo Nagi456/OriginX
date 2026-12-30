@@ -16,7 +16,7 @@ constexpr int TicksASecond = 20;
 // ---- Request.flags (HUD -> DLL) ----
 constexpr uint32_t AutoJump = 1u, AutoSneak = 2u, SprintHold = 4u, SprintRun = 8u, FovOn = 16u, FovSteady = 32u, FogOn = 64u,
                    FreelookOn = 128u, DollOn = 256u, DollAlways = 512u, EffectsWanted = 1024u, DeathChat = 2048u, JapaneseText = 4096u,
-                   SneakSwitch = 8192u, TiltOn = 16384u, ClicksLimited = 32768u;
+                   SneakSwitch = 8192u, TiltOn = 16384u, ClicksLimited = 32768u, GlassJoined = 65536u;
 
 // Potion Effects shows the player's effects itself: the game's own icons at the top right go meanwhile (the author saw both).
 constexpr bool HidesGameEffects(uint32_t flags, bool readable) { return readable && (flags & EffectsWanted); }
@@ -224,6 +224,9 @@ class Freelook {
     static void Put(float* rot, float* prev, const float* to) { rot[0] = prev[0] = to[0]; rot[1] = prev[1] = to[1]; }
 public:
     bool On() const { return on_; }
+    // The game draws most creatures together, from a list it works through at the end (DataDrivenRendererV2). This one must
+    // stay out of it: BeforeDraw / AfterDraw only reach a creature that is drawn on its own.
+    bool DrawnAlone(const void* actor, const void* player) const { return on_ && actor && actor == player; }
     void Forget() { on_ = false; }   // the player object is gone
     void Frame(bool wanted, float* rot, float* prev)
     {

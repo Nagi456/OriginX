@@ -7,13 +7,14 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <regex>
 #include <sstream>
 #include <string>
 #include <system_error>
 #include <vector>
 
+#include "FileReplace.h"
 #include "GameDataFolder.h"
+#include "JsonFind.h"
 
 namespace TexturePacks {
 
@@ -45,7 +46,8 @@ struct State {
     bool found = false;                 // a Minecraft data folder was located
     fs::path root;                      // ...\games\com.mojang that holds the active-pack list
     bool byGame = false;                // the game itself named that folder (GameDataFolder.h)
-    fs::path globalFile;                // root\minecraftpe\global_resource_packs.json
+    fs::path globalFile;                // the list the game reads: root\minecraftpe\global_resource_packs.json, or its own (GameList.h)
+    fs::path playersFile;               // the first of them, while the game has its own; else empty
     std::vector<Pack> packs;
     std::vector<std::string> active;    // uuids currently active (lower-case), highest priority first
     std::vector<Entry> stack;           // the same list with each entry's text
@@ -140,14 +142,12 @@ inline std::vector<std::string> JsonArrayObjects(const std::string& text, const 
 inline std::vector<Subpack> ParseSubpacks(const std::string& manifest)
 {
     std::vector<Subpack> out;
-    static const std::regex folderRe("\"folder_name\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
-    static const std::regex nameRe("\"name\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
     for (const auto& object : JsonArrayObjects(manifest, "subpacks")) {
-        std::smatch m;
-        if (!std::regex_search(object, m, folderRe)) continue;
+        JsonFind::Found found;
+        if (!JsonFind::Text(object, "folder_name", found)) continue;
         Subpack sp;
-        sp.folder = DecodeJsonString(m[1].str());
-        if (std::regex_search(object, m, nameRe)) sp.name = DecodeJsonString(m[1].str());
+        sp.folder = DecodeJsonString(found.value);
+        if (JsonFind::Text(object, "name", found)) sp.name = DecodeJsonString(found.value);
         if (!sp.folder.empty() && out.size() < 32) out.push_back(sp);
     }
     return out;
@@ -197,32 +197,26 @@ inline bool ParseManifest(const std::string& text, Pack& out)
 {
     const size_t header = text.find("\"header\"");
     if (header == std::string::npos) return false;
-    static const std::regex typeRe("\"type\"\\s*:\\s*\"resources\"");
-    if (!std::regex_search(text, typeRe)) return false;
+    JsonFind::Found found;
+    if (!JsonFind::Text(text, "type", found, [](const std::string& type) { return type == "resources"; })) return false;
 
     const std::string tail = text.substr(header);
-    static const std::regex uuidRe("\"uuid\"\\s*:\\s*\"([^\"]+)\"");
-    static const std::regex nameRe("\"name\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
-    static const std::regex versionRe("\"version\"\\s*:\\s*\\[\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\]");
-    std::smatch match;
-    if (!std::regex_search(tail, match, uuidRe)) return false;
-    const std::string uuid = Lower(match[1].str());
+    if (!JsonFind::Filled(tail, "uuid", found)) return false;
+    const std::string uuid = Lower(found.value);
     if (!ValidUuid(uuid)) return false;
     out.uuid = uuid;
     out.name.clear();
-    if (std::regex_search(tail, match, nameRe)) out.name = StripFormatting(DecodeJsonString(match[1].str()));
+    if (JsonFind::Text(tail, "name", found)) out.name = StripFormatting(DecodeJsonString(found.value));
     out.description.clear();
-    static const std::regex descriptionRe("\"description\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
-    const std::string headerText = HeaderObject(text);
-    if (std::regex_search(headerText, match, descriptionRe)) {
-        out.description = StripFormatting(DecodeJsonString(match[1].str()));
+    if (JsonFind::Text(HeaderObject(text), "description", found)) {
+        out.description = StripFormatting(DecodeJsonString(found.value));
         if (out.description.rfind("pack.", 0) == 0 && out.description.find(' ') == std::string::npos)
             out.description.clear();   // a translation key, not a text
     }
     out.version[0] = 1; out.version[1] = 0; out.version[2] = 0;
-    if (std::regex_search(tail, match, versionRe)) {
+    if (std::string version[3]; JsonFind::Three(tail, "version", version)) {
         for (int i = 0; i < 3; ++i) {
-            try { out.version[i] = std::min(std::stoi(match[1 + i].str()), 1000000); } catch (...) { out.version[i] = 0; }
+            try { out.version[i] = std::min(std::stoi(version[i]), 1000000); } catch (...) { out.version[i] = 0; }
         }
     }
     out.subpacks = ParseSubpacks(text);
@@ -233,9 +227,9 @@ inline bool ParseManifest(const std::string& text, Pack& out)
 inline std::vector<std::string> ParseActive(const std::string& text)
 {
     std::vector<std::string> uuids;
-    static const std::regex idRe("\"pack_id\"\\s*:\\s*\"([^\"]+)\"");
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), idRe); it != std::sregex_iterator(); ++it) {
-        const std::string uuid = Lower((*it)[1].str());
+    JsonFind::Found found;
+    while (JsonFind::Filled(text, "pack_id", found, found.end)) {
+        const std::string uuid = Lower(found.value);
         if (ValidUuid(uuid)) uuids.push_back(uuid);
     }
     return uuids;
@@ -245,7 +239,6 @@ inline std::vector<std::string> ParseActive(const std::string& text)
 inline std::vector<Entry> ParseEntries(const std::string& text)
 {
     std::vector<Entry> entries;
-    static const std::regex idRe("\"pack_id\"\\s*:\\s*\"([^\"]+)\"");
     int depth = 0;
     bool inString = false, escaped = false;
     size_t start = 0;
@@ -261,9 +254,9 @@ inline std::vector<Entry> ParseEntries(const std::string& text)
         else if (c == '{') { if (depth++ == 0) start = i; }
         else if (c == '}' && depth > 0 && --depth == 0) {
             const std::string object = text.substr(start, i + 1 - start);
-            std::smatch m;
-            if (std::regex_search(object, m, idRe)) {
-                const std::string uuid = Lower(m[1].str());
+            JsonFind::Found found;
+            if (JsonFind::Filled(object, "pack_id", found)) {
+                const std::string uuid = Lower(found.value);
                 if (ValidUuid(uuid)) entries.push_back({uuid, object});
             }
         }
@@ -282,9 +275,8 @@ inline Entry EntryFor(const Pack& pack)
 // The "subpack" an active-list entry selects ("" = none / the pack's default).
 inline std::string SubpackOf(const Entry& e)
 {
-    static const std::regex re("\"subpack\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
-    std::smatch m;
-    return std::regex_search(e.json, m, re) ? DecodeJsonString(m[1].str()) : std::string();
+    JsonFind::Found found;
+    return JsonFind::Text(e.json, "subpack", found) ? DecodeJsonString(found.value) : std::string();
 }
 
 // Where the pictures of the active packs are looked up, highest priority first. The chosen subpack comes before its pack: the
@@ -309,12 +301,8 @@ inline Entry WithSubpack(Entry e, const std::string& folder)
 {
     std::string safe;
     for (char c : folder) if (c != '"' && c != '\\' && static_cast<unsigned char>(c) >= 32) safe += c;
-    static const std::regex re("\"subpack\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)*\"");
-    if (std::regex_search(e.json, re)) {
-        std::string replacement = "\"subpack\": \"";
-        for (char c : safe) replacement += c == '$' ? std::string("$$") : std::string(1, c);   // '$' is special in a replacement
-        e.json = std::regex_replace(e.json, re, replacement + "\"", std::regex_constants::format_first_only);
-    }
+    if (JsonFind::Found found; JsonFind::Text(e.json, "subpack", found))
+        e.json.replace(found.begin, found.end - found.begin, "\"subpack\": \"" + safe + "\"");
     else if (const size_t close = e.json.rfind('}'); close != std::string::npos) {
         size_t end = close;
         while (end > 0 && (e.json[end - 1] == ' ' || e.json[end - 1] == '\n' || e.json[end - 1] == '\r' || e.json[end - 1] == '\t')) --end;
@@ -334,6 +322,24 @@ inline std::string BuildStack(const std::vector<Entry>& stack, const Pack* top =
     std::string out = "[\n";
     for (size_t i = 0; i < list.size(); ++i) out += (i ? ",\n  " : "  ") + list[i].json;
     return out + "\n]\n";
+}
+
+// The same packs in the same order, however the text is spaced: the game writes its list in its own way.
+inline bool SameList(const std::string& a, const std::string& b)
+{
+    const auto tight = [](const std::string& json) {
+        std::string out;
+        bool inString = false, escaped = false;
+        for (const char c : json) {
+            if (inString) { if (escaped) escaped = false; else if (c == '\\') escaped = true; else if (c == '"') inString = false; }
+            else if (c == '"') inString = true;
+            else if (c == ' ' || (c >= '\t' && c <= '\r')) continue;
+            out += c;
+        }
+        return out;
+    };
+    const auto x = ParseEntries(a), y = ParseEntries(b);
+    return x.size() == y.size() && std::equal(x.begin(), x.end(), y.begin(), [&](const Entry& p, const Entry& q) { return tight(p.json) == tight(q.json); });
 }
 
 // The chosen pack only, or an empty list for "no pack" (the default textures).
@@ -487,17 +493,13 @@ inline bool WriteStack(State& state, const std::vector<Entry>& stack, std::strin
     std::error_code ec;
     fs::create_directories(state.globalFile.parent_path(), ec);
     const fs::path backup = fs::path(state.globalFile.string() + ".myclient-backup");
-    if (fs::is_regular_file(state.globalFile, ec) && !fs::exists(backup, ec)) {
+    if (state.playersFile.empty() && fs::is_regular_file(state.globalFile, ec) && !fs::exists(backup, ec)) {
         const std::string original = ReadFile(state.globalFile);
         std::ofstream copy(backup, std::ios::binary | std::ios::trunc);
         copy << original;
     }
     const std::string text = BuildStack(stack, top);
-    std::ofstream out(state.globalFile, std::ios::binary | std::ios::trunc);
-    if (!out) { error = "Could not write global_resource_packs.json."; return false; }
-    out << text;
-    out.close();
-    if (!out) { error = "Could not write global_resource_packs.json."; return false; }
+    if (!FileReplace::Write(state.globalFile, text)) { error = "Could not write the pack list."; return false; }
     state.stack = ParseEntries(text);
     state.active.clear();
     for (const auto& e : state.stack) state.active.push_back(e.uuid);

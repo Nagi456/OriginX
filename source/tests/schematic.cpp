@@ -3,9 +3,11 @@
 #include "../SchematicFile.h"
 #include "../SchematicChannel.h"
 #include "../SchematicPlaces.h"
+#include "../SchematicKeys.h"
 #include "../SchematicList.h"
 #include "../client/SchemPlan.h"
 #undef NDEBUG
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -229,6 +231,65 @@ static void Mirrors()
     for (int i = 0; i < 8; i++) assert(quad[i] == turned[i]);
 }
 
+// Turned by quarters, clockwise seen from above, after the mirror; the lowest corner stays where the schematic was put.
+static void Turns()
+{
+    using namespace Plan;
+    const Turn once{Mirror::None, 1};
+    assert(Turn().Plain() && Turn(Mirror::None, 4).Plain() && !once.Plain() && !Turn(Mirror::X).Plain());
+    // 5 wide (x), 3 deep (z): its north side (z 0) looks east after a quarter.
+    assert(SizeOf(once, 5, 3).x == 3 && SizeOf(once, 5, 3).z == 5 && SizeOf(Turn(Mirror::X, 2), 5, 3).x == 5);
+    const Cell north = TurnCell({1, 7, 0}, once, 5, 3);
+    assert(north.x == 2 && north.y == 7 && north.z == 1);
+    for (Mirror m : {Mirror::None, Mirror::X, Mirror::Z})
+        for (int q = 0; q < 4; ++q) {
+            const Turn t{m, q};
+            const Cell size = SizeOf(t, 40, 21);
+            std::vector<char> hit(static_cast<std::size_t>(40 * 21), 0);
+            const Grid grid(40, 18, 21);
+            for (int i = 0; i < grid.Count(); ++i) {
+                const Box3 b = grid.BoxOf(i);
+                const Cell off = DrawOffset(b, t, 40, 21), low = LowOf(grid, i, t);
+                assert(100 + low.x == BoundsOf(grid, i, {100, 0, 200}, t).lo[0] && low.y == b.y0 && 200 + low.z == BoundsOf(grid, i, {100, 0, 200}, t).lo[2]);
+                const Bounds all = BoundsOf(grid, i, {100, 0, 200}, t);
+                for (int x = b.x0; x < b.x1; ++x)
+                    for (int z = b.z0; z < b.z1; ++z) {
+                        // Where the cell's cube is drawn, and where its block is looked for in the world, are one place.
+                        const Cell c = TurnCell({x, b.y0, z}, t, 40, 21);
+                        assert(c.x >= 0 && c.x < size.x && c.z >= 0 && c.z < size.z);
+                        if (!b.y0) assert(!hit[static_cast<std::size_t>(c.x * size.z + c.z)]++);
+                        float lx = float(x - b.x0), lz = float(z - b.z0), hx = lx + 1, hz = lz + 1;
+                        TurnVertex(lx, lz, t);
+                        TurnVertex(hx, hz, t);
+                        assert(std::min(lx, hx) + float(off.x) == float(c.x) && std::min(lz, hz) + float(off.z) == float(c.z));
+                        assert(100 + c.x >= all.lo[0] && 101 + c.x <= all.hi[0] && 200 + c.z >= all.lo[2] && 201 + c.z <= all.hi[2]);
+                    }
+            }
+        }
+}
+
+// Which layers show: all, the one at the feet, or a chosen one; with or without what is under it.
+static void LayerChoice()
+{
+    using namespace Plan;
+    assert(LayersOf(LayerAll, false, -1, 20).Has(0) && LayersOf(LayerAll, true, -1, 20).Has(19));
+    const Layers one = LayersOf(5, false, -1, 20), under = LayersOf(5, true, -1, 20);   // 5: the fifth from the ground
+    assert(one.Has(4) && !one.Has(3) && !one.Has(5) && under.Has(4) && under.Has(0) && !under.Has(5));
+    assert(LayersOf(LayerFeet, false, 7, 20).Has(7) && !LayersOf(LayerFeet, false, 7, 20).Has(6) && LayersOf(LayerFeet, true, 7, 20).Has(6));
+    assert(!LayersOf(LayerFeet, true, -1, 20).Has(0));          // above or below the schematic: none
+    assert(LayersOf(50, false, -1, 20).Has(19));                // another file, not so high: its top layer
+    // Only the parts whose layers change are made again: also those that touch one (a face shows or hides there).
+    const Box3 low{0, 0, 0, 16, 16, 16}, high{0, 16, 0, 16, 32, 16};
+    assert(Touched(low, one, LayersOf(6, false, -1, 40)) && !Touched(high, one, LayersOf(6, false, -1, 40)));
+    assert(Touched(high, LayersOf(15, true, -1, 40), LayersOf(16, true, -1, 40)) && !Touched(low, LayersOf(30, true, -1, 40), LayersOf(31, true, -1, 40)));
+    assert(!Touched(low, one, one));
+    // The arrow keys go round: all, then from the ground up, then all again.
+    assert(NextLayer(LayerAll, 1, -1, 3) == 1 && NextLayer(1, 1, -1, 3) == 2 && NextLayer(3, 1, -1, 3) == LayerAll);
+    assert(NextLayer(LayerAll, -1, -1, 3) == 3 && NextLayer(1, -1, -1, 3) == LayerAll && NextLayer(9, -1, -1, 3) == 2);
+    assert(NextLayer(LayerFeet, 1, 1, 3) == 3 && NextLayer(LayerFeet, -1, 1, 3) == 1);     // from the one at the feet
+    assert(NextLayer(LayerFeet, 1, -1, 3) == 1 && NextLayer(LayerAll, 1, -1, 0) == LayerAll);
+}
+
 static void Order()
 {
     using namespace Plan;
@@ -274,7 +335,7 @@ static void Layers()
 static void Channel()
 {
     Request r{};
-    r.load = 3; r.x = -115; r.y = -60; r.z = 38; r.mirror = 1; r.layerOnly = 1; r.opacity = 60;
+    r.load = 3; r.x = -115; r.y = -60; r.z = 38; r.mirror = 1; r.rotation = 1; r.layer = 5; r.below = 1; r.opacity = 60;
     assert(SetPath(r, L"C:\\Users\\a\\schematics\\\u57CE.mcstructure"));
     assert(std::u16string(r.path) == u"C:\\Users\\a\\schematics\\\u57CE.mcstructure");
     assert(!SetPath(r, std::wstring(600, L'a')) && r.path[0] == 0);
@@ -285,7 +346,7 @@ static void Channel()
     s.version++;
     assert(!Valid(s, 7));
     // What the HUD sends is brought into range before the game uses it.
-    r.mirror = 99; r.opacity = 5000; r.x = 2000000000; r.y = -2000000000;
+    r.mirror = 99; r.rotation = 7; r.layer = -9; r.opacity = 5000; r.x = 2000000000; r.y = -2000000000;
     static_assert((std::size_t)MaxKinds == (std::size_t)MaxPalette);
     // the right blocks by palette number, only for the load they are about
     Reset(s, 7);
@@ -305,7 +366,7 @@ static void Channel()
     s.heldCount = 100000;
     assert(HeldOf(s).empty());   // not a sane number
     const Request c = Clean(r);
-    assert(c.mirror == 0 && c.opacity == 100 && c.x == 30000000 && c.y == -4096 && c.z == 38 && c.load == 3);
+    assert(c.mirror == 0 && c.rotation == 3 && c.layer == 0 && c.below == 1 && c.opacity == 100 && c.x == 30000000 && c.y == -4096 && c.z == 38 && c.load == 3);
     assert(!Fresh(0, 100, 1000) && Fresh(100, 200, 1000) && !Fresh(100, 1200, 1000) && !Fresh(300, 200, 1000));
 }
 
@@ -376,6 +437,52 @@ void Faces()
     assert(n.x == 1 && n.y == 0 && u.y == 1 && u.x == 2 && s.z == 2);
 }
 
+// The arrow on a yellow block: on the four sides along its way, a mark on the side it points to.
+void Arrows()
+{
+    using namespace Plan;
+    const Shape cube = Cube();
+    const auto normalOf = [](const Vertex* q) {   // which side the face is seen from
+        const float a[3] = {q[1].x - q[0].x, q[1].y - q[0].y, q[1].z - q[0].z}, b[3] = {q[2].x - q[0].x, q[2].y - q[0].y, q[2].z - q[0].z};
+        return std::array<float, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    };
+    for (const bool both : {false, true})
+        for (int dir = 0; dir < 6; ++dir) {
+            std::vector<Vertex> out;
+            std::vector<int> on;
+            AddArrow(cube, {3, 4, 5}, dir, both, [](int) { return false; }, [&](const Vertex& v, int facing) { out.push_back(v); on.push_back(facing); });
+            assert(out.size() % 4 == 0 && out.size() == (both ? 4u * 3 * 4 : 4u * 2 * 4 + 4));
+            float most = -9, least = 9;
+            for (std::size_t q = 0; q < out.size(); q += 4) {
+                const auto n = normalOf(&out[q]);
+                const int f = on[q];
+                std::size_t c = 0;   // the cube's own face there, for the way it turns
+                while (FacingOf(cube.at.data() + c, Cell{0, 0, 0}) != f) c += 4;
+                const auto want = normalOf(&cube.at[c]);
+                assert(n[f / 2] * want[f / 2] > 0);
+                assert(both ? f / 2 != dir / 2 : f != (dir ^ 1));   // nothing on the back
+                for (std::size_t i = q; i < q + 4; ++i) {
+                    const float at[3] = {out[i].x - 3, out[i].y - 4, out[i].z - 5};
+                    for (int a = 0; a < 3; ++a) {
+                        if (a == f / 2) { assert(std::fabs(at[a] - float(f % 2)) < 0.001f); continue; }
+                        assert(at[a] > 0.05f && at[a] < 0.95f);
+                        if (a == dir / 2) { const float along = (at[a] - 0.5f) * (dir % 2 ? 1.f : -1.f); most = std::max(most, along); least = std::min(least, along); }
+                    }
+                }
+            }
+            assert(most > 0.3f && least < -0.3f);
+            // The tip is narrow and in front: at the far end along `dir` there is only the middle.
+            for (const Vertex& v : out) {
+                const float at[3] = {v.x - 3, v.y - 4, v.z - 5};
+                if ((at[dir / 2] - 0.5f) * (dir % 2 ? 1.f : -1.f) < most - 0.001f || at[dir / 2] < 0.01f || at[dir / 2] > 0.99f) continue;
+                for (int a = 0; a < 3; ++a) if (a != dir / 2 && at[a] > 0.01f && at[a] < 0.99f) assert(std::fabs(at[a] - 0.5f) < 0.001f);
+            }
+        }
+    int faces = 0;
+    AddArrow(cube, {0, 0, 0}, 1, false, [](int facing) { return facing == 3; }, [&](const Vertex&, int facing) { assert(facing != 3); ++faces; });
+    assert(faces == 3 * 8 + 4);   // a side another yellow block stands on has none
+}
+
 void LastUsed()
 {
     Places p;
@@ -387,6 +494,59 @@ void LastUsed()
     Places again;
     again.Read(p.Text());
     assert(again.Last() == "a.mcstructure" && again.Size() == 2);
+}
+
+// Several can be open at once, one of them shows; each keeps its turn and its layer too (test357).
+void Opened()
+{
+    Places p;
+    p.Set("a b.mcstructure", Place{1, -60, 3, 2, 3, 7});
+    p.Set("b.mcstructure", Place{4, 5, 6, 0, 0, -1});
+    assert(p.Open().empty() && p.NextOpen("b.mcstructure", 1) == "b.mcstructure");
+    p.SetOpen("a b.mcstructure", true);
+    p.SetOpen("b.mcstructure", true);
+    p.SetOpen("farms/c.mcstructure", true);
+    p.SetOpen("b.mcstructure", true);   // it keeps its place among them
+    assert(p.IsOpen("b.mcstructure") && !p.IsOpen("d") && p.Open().size() == 3);
+    p.Set("a b.mcstructure", Place{1, -60, 3, 2, 3, 8});   // used again: the round stays the same
+    Places q;
+    q.Read(p.Text());
+    assert(q.Open() == p.Open() && *q.Get("a b.mcstructure") == (Place{1, -60, 3, 2, 3, 8}) && q.Get("b.mcstructure")->layer == -1 && q.Last() == "a b.mcstructure");
+    assert(q.NextOpen("a b.mcstructure", 1) == "b.mcstructure" && q.NextOpen("a b.mcstructure", -1) == "farms/c.mcstructure" &&
+           q.NextOpen("farms/c.mcstructure", 1) == "a b.mcstructure" && q.NextOpen("not open", 1) == "a b.mcstructure");
+    q.SetOpen("b.mcstructure", false);
+    assert(!q.IsOpen("b.mcstructure") && q.Get("b.mcstructure") && q.NextOpen("a b.mcstructure", 1) == "farms/c.mcstructure");
+    // Files of older versions, and lines that make no sense.
+    q.Read("5 70 6 1 old name.mcstructure\n#3 1 2 3 0 9 0 x\n#3 1 2 3 0 1\n#3 1 2 3 0 1 -5 y\n+ \n+ old name.mcstructure\n");
+    assert(q.Size() == 1 && *q.Get("old name.mcstructure") == (Place{5, 70, 6, 1, 0, 0}) && q.Open().size() == 1);
+}
+
+// The arrow keys (test357): the four everyday ones at once, all of them after F10.
+void ArrowKeys()
+{
+    using namespace Keys;
+    Pad pad;
+    const auto at = [&](Down d, std::uint64_t now) { const auto p = pad.Poll(d, now); return p ? static_cast<int>(p->control) * 10 + p->step : -999; };
+    const auto is = [](Control c, int step) { return static_cast<int>(c) * 10 + step; };
+    const Down none{}, up{true}, down{false, true}, left{false, false, true}, right{false, false, false, true}, more{false, false, false, false, true};
+    assert(at(none, 0) == -999 && at(up, 100) == is(Control::Layer, 1) && at(up, 200) == -999);     // held: not at once again
+    assert(at(up, 560) == is(Control::Layer, 1) && at(up, 600) == -999 && at(up, 650) == is(Control::Layer, 1));   // ...but after a while, again and again
+    assert(at(none, 660) == -999 && at(down, 670) == is(Control::Layer, -1) && at(none, 680) == -999);
+    assert(at(left, 700) == is(Control::Show, 1) && at(left, 5000) == -999 && at(none, 5010) == -999);   // a switch does not flicker
+    assert(at(right, 5100) == is(Control::Opacity, 1) && at(none, 5110) == -999 && !pad.more);
+    // F10: left and right choose, up and down do it. F10 again: back.
+    assert(at(more, 6000) == -999 && pad.more && at(more, 9000) == -999 && pad.more && at(none, 9010) == -999);
+    assert(pad.chosen == Control::Layer && at(right, 9100) == -999 && pad.chosen == Control::Below && at(none, 9110) == -999);
+    assert(at(up, 9200) == is(Control::Below, 1) && at(up, 12000) == -999 && at(none, 12010) == -999);
+    assert(at(left, 12100) == -999 && at(none, 12110) == -999 && at(left, 12200) == -999 && pad.chosen == Control::Materials && at(none, 12210) == -999);   // round
+    pad.chosen = Control::MoveX;
+    assert(at(down, 12300) == is(Control::MoveX, -1) && at(down, 12800) == is(Control::MoveX, -1) && at(none, 12810) == -999);
+    assert(at(more, 13000) == -999 && !pad.more && at(none, 13010) == -999 && at(down, 13100) == is(Control::Layer, -1));
+    // A key held while the game was not listening (the menu, the chat) does nothing when it listens again.
+    pad.Quiet(up);
+    assert(at(up, 20000) == -999 && at(up, 30000) == -999 && at(none, 30010) == -999 && at(up, 30020) == is(Control::Layer, 1));
+    // How see-through: tens, round.
+    assert(NextOpacity(60, 1) == 70 && NextOpacity(100, 1) == 10 && NextOpacity(10, -1) == 100 && NextOpacity(65, 1) == 70 && NextOpacity(65, -1) == 60);
 }
 
 void Folder()
@@ -492,6 +652,6 @@ int main()
     TestBothPassesShow();
     Faces(); Frame();
     Parsing();
-    Format2(); Limits(); Sections(); Mirrors(); Order(); Layers(); Channel(); Remembered(); LastUsed(); Folder(); Loading();
+    Format2(); Limits(); Sections(); Mirrors(); Turns(); LayerChoice(); Order(); Layers(); Channel(); Arrows(); Remembered(); LastUsed(); Opened(); ArrowKeys(); Folder(); Loading();
     std::puts("PASS schematic");
 }

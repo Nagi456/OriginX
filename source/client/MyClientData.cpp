@@ -6,9 +6,11 @@
 #include "game/HitResultView.h"
 #include "game/BlockInfo.h"
 #include "game/PartyNetwork.h"
+#include "BlockLook.h"
 #include "GameRva.h"
 #include "HitboxLook.h"
 #include "HitboxOcclusion.h"
+#include "ChunkWorld.h"
 #include "HitboxWorld.h"
 #include <unordered_map>
 #include "OriginMarks.h"
@@ -25,9 +27,11 @@
 #include "GameState.h"
 #include "GameAccess.h"
 #include "Log.h"
-#include "FpsBenchmarkStage1.h"
 #include "ClassicSkinGeometry.h"
 #include "FeatureAdapter.h"
+#include "PackList.h"
+#include "PackFiles.h"
+#include "PlayPage.h"
 #include "PlayerTools.h"
 #include "Schematic.h"
 #include "TextureReloadPolicy.h"
@@ -98,7 +102,6 @@ void LogSpike(const std::string& line)
 #include <cstddef>
 #include <string_view>
 
-std::atomic<int64_t> closetChangeNs{0}; // when your player last changed (HandlerPlayerSkinHook's log)
 
 namespace {
 namespace World = MyClientGame::World;
@@ -228,23 +231,6 @@ MYCLIENT_HANDLER_HOOK(HandlerSetTimeHook, SetTimePacket)
 struct SkinCheckGate {};
 thread_local bool closetHandingSkin = false;
 thread_local uint32_t closetApplyDepth = 0;
-struct ClosetThreadSample {
-    static inline std::atomic<unsigned> activeThreads{0};
-    static inline std::atomic<unsigned> overlaps{0};
-    static inline thread_local unsigned depth = 0;
-
-    explicit ClosetThreadSample(const char* operation) {
-        if (depth++ != 0) return;
-        const unsigned active = activeThreads.fetch_add(1) + 1;
-        if (active > 1 && overlaps.load() < 3 && overlaps.fetch_add(1) < 3)
-            MyClientLog::Get().warn("Audit: Closet thread overlap operation={} tid={} activeThreads={}",
-                                    operation, GetCurrentThreadId(), active);
-    }
-    ~ClosetThreadSample() {
-        if (--depth == 0) activeThreads.fetch_sub(1);
-    }
-};
-
 struct ClosetApplyScope {
     ClosetApplyScope() { ++closetApplyDepth; }
     ~ClosetApplyScope() { --closetApplyDepth; }
@@ -256,7 +242,7 @@ constexpr const char* KeepSkinSymbol =
     "?_shouldKeepSkinBasedOnMemory@LegacyClientNetworkHandler@@AEBA_NAEBVUUID@mce@@AEBVSerializedSkinRef@@@Z";
 MYCLIENT_TYPE_INSTANCE_HOOK(CanUseSkinHook, MyClientHook::Priority::Normal, SkinCheckGate, MyClientGame::Symbol{CanUseSkinSymbol},
                       bool, Skin::Ref const& skin, Skin::NetworkId const& source, Skin::ActorId const& player)
-{ MYCLIENT_HOOK_TIME;
+{
     const bool ok = origin(skin, source, player);
     if (!closetHandingSkin) return ok;
     closetCanUse.store(ok ? 1 : 0);
@@ -264,7 +250,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(CanUseSkinHook, MyClientHook::Priority::Normal, Skin
 }
 MYCLIENT_TYPE_INSTANCE_HOOK(KeepSkinHook, MyClientHook::Priority::Normal, SkinCheckGate, MyClientGame::Symbol{KeepSkinSymbol},
                       bool, Skin::Uuid const& playerId, Skin::Ref const& skin)
-{ MYCLIENT_HOOK_TIME;
+{
     const bool ok = origin(playerId, skin);
     if (!closetHandingSkin) return ok;
     closetKeep.store(ok ? 1 : 0);
@@ -523,10 +509,9 @@ constexpr const char* DollUpdateSymbol =
     "?_update@PaperDollRenderer@@QEAAXAEAVIPaperDollUpdateContext@@AEBUPaperDollUpdateOwnerData@@@Z";
 MYCLIENT_TYPE_INSTANCE_HOOK(DollUpdateHook, MyClientHook::Priority::Normal, DollRendererGate, MyClientGame::Target(DollUpdateSymbol),
                       void, void* context, void const* data)
-{ MYCLIENT_HOOK_TIME;
+{
     if (!MyClientHook::Present(this) || !context || !data) return;
     namespace Doll = MyClientGame::Doll;
-    const ClosetThreadSample sample("doll-update");
     dollUpdates.fetch_add(1, std::memory_order_relaxed);
     bool titleRefreshThisUpdate = false;
     if (!MyClientGame::TextureReloadHeld() && MyClientGame::TitleAvatarRefreshPending()) {
@@ -793,7 +778,7 @@ constexpr const char* DollSkinSymbol =
     "?getSkinFromPlayer@PaperDollClientInstanceUpdateContext@@UEAA?AV?$optional@UPaperDollPlayerSkinInfo@@@std@@AEBVUUID@mce@@@Z";
 MYCLIENT_STATIC_HOOK(DollSkinHook, MyClientHook::Priority::Normal, MyClientGame::Symbol{DollSkinSymbol}, void*,
                void* self, void* out, Skin::Uuid const& id)
-{ MYCLIENT_HOOK_TIME;
+{
     void* result = origin(self, out, id);
     MarkDollsDirty(self);
     try
@@ -829,9 +814,8 @@ constexpr const char* DollBuildSymbol =
     "?createOrUpdateSkin@PaperDollClientInstanceUpdateContext@@UEAAXAEAVAnimationComponent@@AEBVSerializedSkinRef@@AEBUSkinImages@@@Z";
 MYCLIENT_STATIC_HOOK(DollBuildHook, MyClientHook::Priority::Normal, MyClientGame::Target(DollBuildSymbol), void,
                void* self, AnimationComponent& animation, Skin::Ref const& skin, Skin::Images const& images)
-{ MYCLIENT_HOOK_TIME;
+{
     if (!self) return;
-    const ClosetThreadSample sample("doll-build");
     MarkDollsDirty(self);
     const auto* sourceOwner = skin.mSkinImpl.get();
     if (self == pauseDollContext && dollTitleScope && sourceOwner) {
@@ -967,7 +951,7 @@ inline uintptr_t DollReadyTarget()
 }
 MYCLIENT_STATIC_HOOK(DollReadyHook, MyClientHook::Priority::Normal, DollReadyTarget(), bool,
                     void* self, std::string_view name)
-{ MYCLIENT_HOOK_TIME;
+{
     if (!self) return false;
     if (self != pauseDollContext || dollBuiltFullId.empty()) return origin(self, name);
     const bool ready = origin(self, std::string_view(dollBuiltFullId)); // never force readiness to true
@@ -1242,8 +1226,7 @@ void HookClientPacketHandler(MyClientLog::Logger& log)
         dollReadyHooked.store(ready);
         log.info("Closet: own doll readiness hook={}", ready);
         dollBuildHooked.store(build);
-        log.info("Closet look (test341): new looks are made before your player changes={}",
-                 build && ready && GiveLookBackFunction() != nullptr);
+        if (!build || !ready || !GiveLookBackFunction()) log.warn("Closet: a new look cannot be made before your player changes; a change may flash.");
         dollUpdateHooked = MyClientGame::Target(DollUpdateSymbol) && DollUpdateHook::hook() == 0;
         log.info("Closet: pause screen doll hook={} picture hook={} update hook={} (dirty={} context table={}; without it the table "
                  "is found from markLocalPlayerAsDirty)", doll, build, dollUpdateHooked, DollDirtyFunction() != nullptr,
@@ -1260,7 +1243,7 @@ void HookClientPacketHandler(MyClientLog::Logger& log)
     const int hooked = (HandlerStartGameHook::hook() == 0) + (HandlerActorDataHook::hook() == 0) +
                        (HandlerMoveDeltaHook::hook() == 0) + (HandlerSetTimeHook::hook() == 0);
     log.info("Closet: client packet handler hooks {}/4", hooked);
-    log.info("Closet echo (test332): hook={}", HookSkinEcho());
+    if (!HookSkinEcho()) log.warn("Closet: the server's copy of your own skin cannot be caught; a change may flash.");
 }
 
 // Hands `packet` to the client's own PlayerSkinPacket handler. False when the handler was not seen yet.
@@ -1337,124 +1320,12 @@ void OpenCapeSizeGate()
     }
 }
 
-// The cape's width: MyClientSkin::CapeWidth (the Closet's full picture) once the size check is open, else 64. For a test,
-// %LOCALAPPDATA%\\MyClient\\cape_trial_size.txt may hold 64, 128, 256, 512 or 1024 to force one size.
-uint32_t CapeTrialWidth()
-{
-    const uint32_t fallback = capeGateOpen ? MyClientSkin::CapeWidth : 64;
-    wchar_t base[MAX_PATH]{};
-    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
-    if (!n || n >= MAX_PATH) return fallback;
-    std::ifstream in(std::filesystem::path(base) / L"MyClient" / L"cape_trial_size.txt");
-    unsigned value = 0;
-    if (!(in >> value) || (value != 64 && value != 128 && value != 256 && value != 512 && value != 1024)) return fallback;
-    return value;
-}
-void LogClosetSkin(const char* phase, const Skin::Impl& skin) noexcept
-{
-    try {
-        auto& log = MyClientLog::Get();
-        const auto id = [&](const char* field, const std::string& value) {
-            // Native identifiers may embed account identifiers. Only show generated IDs.
-            const bool generated = std::string_view(field) != "mFullId" &&
-                (value.starts_with("MyClient_") || value.starts_with("OriginX_trial_cape_"));
-            const bool safe = generated && value.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == value.npos;
-            log.info("Skin trial [{}]: {} length={} prefix={}", phase, field, value.size(),
-                     safe ? std::string_view(value).substr(0, 40) : std::string_view(value.empty() ? "" : "[redacted]"));
-        };
-        id("mId", SkinView::Read<std::string>(skin, SkinView::Id));
-        id("mFullId", SkinView::Read<std::string>(skin, SkinView::FullId));
-        id("mCapeId", SkinView::Read<std::string>(skin, SkinView::CapeId));
-        const auto& geometry = SkinView::Read<std::string>(skin, SkinView::GeometryName);
-        const bool knownGeometry = geometry == "geometry.humanoid.custom" || geometry == "geometry.humanoid.customslim";
-        log.info("Skin trial [{}]: mDefaultGeometryName={}", phase, knownGeometry ? std::string_view(geometry) : std::string_view(geometry.empty() ? "" : "[redacted]"));
-        const std::string_view patch = SkinView::Read<std::string>(skin, SkinView::ResourcePatch);
-        const bool knownPatch = patch == MyClientSkin::ResourcePatch(false) || patch == MyClientSkin::ResourcePatch(true);
-        log.info("Skin trial [{}]: mResourcePatch bytes={} value={}", phase, patch.size(), knownPatch ? patch : std::string_view(patch.empty() ? "" : "[redacted]"));
-        const auto json = [&](const char* field, const Skin::JsonValue& value) {
-            // SDK storage is visible here. Avoid invoking unregistered stand-alone Json methods.
-            size_t entries = 0;
-            if (value.isArray() && value.value_.array_) entries = value.value_.array_->size();
-            if (value.isObject() && value.value_.map_) entries = value.value_.map_->size();
-            log.info("Skin trial [{}]: {} type={} entries={} storageBytes={}", phase, field,
-                     static_cast<unsigned>(value.type()), entries, sizeof(value));
-        };
-        json("mGeometryData", SkinView::Read<Skin::JsonValue>(skin, SkinView::Geometry));
-        json("mGeometryDataMutable", SkinView::Read<Skin::JsonValue>(skin, SkinView::MutableGeometry));
-        const auto& engine = Skin::MinEngineVersion(skin);
-        const auto& sem = engine.sem;
-        log.info("Skin trial [{}]: mGeometryDataMinEngineVersion={}.{}.{} valid={} any={} command={} molang={}",
-                 phase, sem.mMajor, sem.mMinor, sem.mPatch, sem.mValidVersion, sem.mAnyVersion,
-                 static_cast<int>(engine.mCommandVersion), static_cast<int>(engine.mMolangVersion));
-        log.info("Skin trial [{}]: mIsTrustedSkin={}", phase, static_cast<int>(Skin::IsTrustedSkin(skin)));
-        log.info("Skin trial [{}]: mIsPremium={}", phase, bool(SkinView::Read<bool>(skin, SkinView::Premium)));
-        log.info("Skin trial [{}]: mIsPersona={}", phase, bool(SkinView::Read<bool>(skin, SkinView::Persona)));
-        log.info("Skin trial [{}]: mIsPersonaCapeOnClassicSkin={}", phase, bool(SkinView::Read<bool>(skin, SkinView::PersonaCape)));
-        log.info("Skin trial [{}]: mIsPrimaryUser={}", phase, bool(SkinView::Read<bool>(skin, SkinView::Primary)));
-        log.info("Skin trial [{}]: mOverridesPlayerAppearance={}", phase, bool(SkinView::Read<bool>(skin, SkinView::Overrides)));
-        const std::string_view hash = SkinView::Read<std::string>(skin, SkinView::ProfileHash);
-        const bool hex = hash.find_first_not_of("0123456789abcdefABCDEF") == hash.npos;
-        log.info("Skin trial [{}]: mProfileHash length={} prefix={}", phase, hash.size(),
-                 hex ? hash.substr(0, 8) : std::string_view("[redacted]"));
-        const auto image = [&](const char* field, const Skin::Image& data) {
-            log.info("Skin trial [{}]: {} format={} width={} height={} mUsage={} mAlphaUsage={} bytes={}", phase, field,
-                     static_cast<unsigned>(data.imageFormat), data.mWidth, data.mHeight,
-                     static_cast<unsigned>(data.mUsage), static_cast<unsigned>(data.mAlphaUsage), data.mImageBytes.size());
-        };
-        image("mSkinImage", Skin::SkinImage(skin));
-        image("mCapeImage", SkinView::Read<Skin::Image>(skin, SkinView::CapeImage));
-        log.info("Skin trial [{}]: mSkinAnimatedImages count={}", phase, Skin::AnimatedImages(skin).size());
-        log.info("Skin trial [{}]: mPersonaPieces count={}", phase, Skin::PersonaPieces(skin).size());
-    } catch (...) {}
-}
-
-std::atomic<unsigned> capeFillSerial{0};   // which cape fill of this run a log line belongs to
-
 bool HasClassicClosetGeometry(const Skin::Impl& skin)
 {
     const auto& geometry = Skin::Geometry(skin);
     // 26.60+ keeps the account skin's engine version unset (0.0.0, not valid) although its geometry is there and the
     // game draws it; requiring a valid version left Closet skins with no geometry there (an invisible player).
     return !Skin::IsPersona(skin) && geometry.isObject() && geometry.value_.map_ && !geometry.value_.map_->empty();
-}
-
-const Skin::JsonValue* FindGeometryMember(const Skin::JsonValue& object, std::string_view name)
-{
-    if (!object.isObject() || !object.value_.map_) return nullptr;
-    for (const auto& [key, value] : *object.value_.map_)
-        if (key.cstr_ && name == key.cstr_) return &value;
-    return nullptr;
-}
-
-void LogClosetGeometrySource(const char* sourceName, const Skin::JsonValue& geometry) noexcept
-{
-    try {
-        // Read the SDK's public storage without calling native JSON accessors.
-        std::string keys, identifiers;
-        size_t keyCount = 0;
-        for (const auto& member : *geometry.value_.map_) {
-            const char* name = member.first.cstr_;
-            if (!name) continue;
-            if (keyCount == 8) break;
-            if (keyCount++ != 0) keys += ", ";
-            keys += name;
-        }
-        const auto* models = FindGeometryMember(geometry, "minecraft:geometry");
-        if (models && models->isArray() && models->value_.array_) {
-            size_t identifierCount = 0;
-            for (const auto* model : *models->value_.array_) {
-                if (identifierCount == 4) break;
-                const auto* description = model ? FindGeometryMember(*model, "description") : nullptr;
-                const auto* identifier = description ? FindGeometryMember(*description, "identifier") : nullptr;
-                if (!identifier || !identifier->isString() || !identifier->value_.string_) continue;
-                const char* name = identifier->value_.string_->cstr_;
-                if (!name) continue;
-                if (identifierCount++ != 0) identifiers += ", ";
-                identifiers += name;
-            }
-        }
-        MyClientLog::Get().info("Closet: geometry source={} keys=[{}] identifiers=[{}]", sourceName, keys, identifiers);
-    } catch (...) {} // Diagnostic formatting must not interrupt skin application.
 }
 
 // The game's classic skin models (client/ClassicSkinGeometry.h) parsed once by the game's own Json::Reader, so every
@@ -1491,7 +1362,6 @@ void CopyClosetGeometry(Skin::Impl& target, const Skin::Impl& old)
 {
     using CopyValue = void* (*)(Skin::JsonValue*, const Skin::JsonValue*);
     static const auto copy = MyClientGame::ResolveFunction<CopyValue>("??0Value@Json@@QEAA@AEBV01@@Z");
-    const char* sourceName = "none";
     if (!copy || !Skin::Geometry(target).isNull() || !Skin::MutableGeometry(target).isNull()) {
         static std::atomic<bool> warned{false};
         if (!copy && !warned.exchange(true, std::memory_order_relaxed))
@@ -1500,9 +1370,9 @@ void CopyClosetGeometry(Skin::Impl& target, const Skin::Impl& old)
         const auto original = closetOriginal;
         const auto first = firstNativeClosetSkin.load();
         const Skin::Impl* source = nullptr;
-        if (HasClassicClosetGeometry(old)) { source = &old; sourceName = "a"; }
-        else if (original && HasClassicClosetGeometry(original->mObject)) { source = &original->mObject; sourceName = "b"; }
-        else if (first && HasClassicClosetGeometry(first->mObject)) { source = &first->mObject; sourceName = "c"; }
+        if (HasClassicClosetGeometry(old)) source = &old;
+        else if (original && HasClassicClosetGeometry(original->mObject)) source = &original->mObject;
+        else if (first && HasClassicClosetGeometry(first->mObject)) source = &first->mObject;
         if (source) {
             copy(&Skin::Geometry(target), &Skin::Geometry(*source));
             // 2026-11-29 (author, 26.62.1, cape on -> invisible player): every fill of that run had an empty mutable
@@ -1511,11 +1381,6 @@ void CopyClosetGeometry(Skin::Impl& target, const Skin::Impl& old)
             const bool mutableMissing = Skin::MutableGeometry(*source).isNull();
             copy(&Skin::MutableGeometry(target),
                  mutableMissing ? &Skin::Geometry(*source) : &Skin::MutableGeometry(*source));
-            if (mutableMissing) {
-                static std::atomic<int> told{0};
-                if (told.fetch_add(1) < 3)
-                    MyClientLog::Get().info("Closet: source {} had no mutable geometry; its geometry was copied into both", sourceName);
-            }
             auto& to = Skin::MinEngineVersion(target);
             const auto& from = Skin::MinEngineVersion(*source);
             auto& toSem = to.sem;
@@ -1527,21 +1392,16 @@ void CopyClosetGeometry(Skin::Impl& target, const Skin::Impl& old)
             toSem.mAnyVersion = fromSem.mAnyVersion;
             to.mCommandVersion = from.mCommandVersion;
             to.mMolangVersion = from.mMolangVersion;
-            LogClosetGeometrySource(sourceName, Skin::Geometry(*source));
         } else if (const Skin::JsonValue* builtIn = BuiltInClassicGeometry()) {
             // No classic skin to copy from (the account wears a persona skin): the game's own classic models.
             copy(&Skin::Geometry(target), builtIn);
             copy(&Skin::MutableGeometry(target), builtIn);
-            sourceName = "d";
-            static std::atomic<int> told{0};
-            if (told.fetch_add(1) < 3) LogClosetGeometrySource("d", *builtIn);
         } else {
             static std::atomic<bool> warned{false};
             if (!warned.exchange(true, std::memory_order_relaxed))
                 MyClientLog::Get().warn("Closet: no classic skin with geometry and a valid engine version");
         }
     }
-    if (std::string_view(sourceName) == "none") MyClientLog::Get().info("Closet: geometry source=none");
 }
 
 // The Closet's skin written into a skin object: `old` is the skin it replaces (cape and account data are kept from it).
@@ -1566,12 +1426,7 @@ void FillClosetSkin(Skin::Impl& impl, Skin::Impl& old, bool own, MyClientSkin::R
         Skin::CapeId(impl) = Skin::CapeId(capeSource);
         Skin::Image cape(Skin::CapeImage(capeSource));
         if (capeId) {
-            // r57-test37: the 512x256 cape was never drawn, 64x32 was. r57-test38 trial: one size per cape to find the
-            // largest the game draws (Founder 64x32, Member 128x64, Patron 256x128, Creator and others 512x256).
-            // r57-test38 result (user): 64x32 and 128x64 are drawn, 256x128 and 512x256 are not. Every cape is 128x64.
-            // r57-test39: at 128x64 no cape was drawn (test38's Member showed only after a 64x32 one). 64x32 until the
-            // size limit is found (TODO: cape HD, option 2).
-            const uint32_t outW = CapeTrialWidth();
+            const uint32_t outW = capeGateOpen ? MyClientSkin::CapeWidth : 64;   // full size once the size check is open
             const uint32_t outH = outW / 2;
             static std::vector<uint8_t> scaled;
             scaled.assign(static_cast<size_t>(outW) * outH * 4, 0);
@@ -1591,8 +1446,6 @@ void FillClosetSkin(Skin::Impl& impl, Skin::Impl& old, bool own, MyClientSkin::R
             cape.mDepth = 1;
             cape.mImageBytes = Skin::Blob(scaled.data(), scaled.size());
             Skin::CapeId(impl) = std::string("OriginX_trial_cape_") + std::to_string(capeId);
-            MyClientLog::Get().info("Capes fill #{}: cape {} written as {}x{} (trial size file; skin cape image replaced)",
-                                    capeFillSerial.fetch_add(1) + 1, request.capeId, outW, outH);
         }
         static_cast<Skin::Image&>(Skin::CapeImage(impl)) = std::move(cape);
         Skin::SkinColor(impl) = Skin::SkinColor(old);
@@ -1616,21 +1469,6 @@ void FillClosetSkin(Skin::Impl& impl, Skin::Impl& old, bool own, MyClientSkin::R
     Skin::IsPremium(impl) = false;
     Skin::IsTrustedSkin(impl) = Skin::Trusted::True;   // an untrusted skin may be drawn as a default one
     if (own) CopyClosetGeometry(impl, old);
-    LogClosetSkin("closet fill", impl);
-}
-
-// Serialized input only: neither a cape id nor a ready skin proves a dedicated GPU cape registration.
-void NoteCapeRenderInput(const char* who, const Skin::Impl* skin)
-{
-    if (!loaded.load()) return;
-    if (!skin) {
-        MyClientLog::Get().info("Capes render input: who={} skinPresent=false nativeCapeTexture=unknown nativeCapeGeometry=unknown", who);
-        return;
-    }
-    const auto& image = Skin::CapeImage(*skin);
-    MyClientLog::Get().info("Capes render input: who={} skinPresent=true capeIdPresent={} originXCape={} width={} height={} format={} bytes={} capePatchDeclared={} fill#={} nativeCapeTexture=unknown nativeCapeGeometry=unknown (serialized data only)",
-        who, !Skin::CapeId(*skin).empty(), MyClientCapes::IsOriginXCape(Skin::CapeId(*skin)), image.mWidth, image.mHeight,
-        static_cast<uint32_t>(image.imageFormat), image.mImageBytes.size(), Skin::ResourcePatch(*skin).find("\"cape\"") != std::string::npos, capeFillSerial.load());
 }
 
 std::atomic<bool> closetReapplyWanted{false};
@@ -1664,15 +1502,10 @@ bool IsOwnSkinEcho(Skin::Packet const& packet)
 }
 MYCLIENT_TYPE_INSTANCE_HOOK(HandlerPlayerSkinHook, MyClientHook::Priority::Normal, ClientPacketHandler, SkinPacketHandlerTarget(),
                       void, Skin::NetworkId const& source, Skin::Packet const& packet)
-{ MYCLIENT_HOOK_TIME;
+{
     bool echo = false;
     try { echo = IsOwnSkinEcho(packet); } catch (...) {}
-    if (echo) {
-        const double ms = (std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() -
-                           closetChangeNs.load()) / 1e6;
-        MyClientLog::Get().info("Closet echo (test332): the server's copy of the skin you wear was dropped before the game took it, {:.0f} ms after the change", ms);
-        return;
-    }
+    if (echo) return;
     origin(source, packet);
 }
 
@@ -1684,9 +1517,8 @@ struct PlayerGate {};
 MYCLIENT_TYPE_INSTANCE_HOOK(PlayerUpdateSkinHook, MyClientHook::Priority::Normal, PlayerGate,
                       MyClientGame::Target("?updateSkin@Player@@QEAAXAEBVSerializedSkinRef@@H@Z"), void,
                       Skin::Ref const& skin, int clientSubId)
-{ MYCLIENT_HOOK_TIME;
+{
     if (!MyClientHook::Present(this)) return;
-    const ClosetThreadSample sample("native-skin-update");
     const auto nativeCaller = _ReturnAddress();
     std::shared_ptr<Skin::Packet> capeEcho; // independent native object; never mutate the const input
     if (!closetApplyDepth && loaded.load()) {
@@ -1774,16 +1606,7 @@ MYCLIENT_TYPE_INSTANCE_HOOK(PlayerUpdateSkinHook, MyClientHook::Priority::Normal
         const auto client = MyClientGame::Client();
         auto* local = client ? LocalPlayerOf(*client) : nullptr;
         const auto* current = Skin::Of(*this) ? Skin::Of(*this)->mSkinImpl.get() : nullptr;
-        if (local && local == reinterpret_cast<Player*>(this) && desired->capeId) {
-            const auto incoming = skin.mSkinImpl;
-            MyClientLog::Get().info("Closet trace: updateSkin returned (deliberate={} inputPresent={} inputCape={} inputOriginXCape={} localPresent={} localCape={} localOriginXCape={} wantedCape={})",
-                                   closetApplyDepth != 0, bool(incoming),
-                                   incoming && !Skin::CapeId(incoming->mObject).empty(),
-                                   incoming && MyClientCapes::IsOriginXCape(Skin::CapeId(incoming->mObject)), current != nullptr,
-                                   current && !Skin::CapeId(current->mObject).empty(),
-                                   current && MyClientCapes::IsOriginXCape(Skin::CapeId(current->mObject)), desired->capeId);
-        }
-        if (closetApplyDepth) return; // diagnostics must not enqueue our deliberate application
+        if (closetApplyDepth) return;   // our own change asks for nothing
         if (local && local == reinterpret_cast<Player*>(this) && current &&
             !MyClientSkin::MatchesSelection(Skin::Id(current->mObject), ClosetSkinId(*desired))) {
             const auto& observed = current->mObject;
@@ -1836,7 +1659,6 @@ std::shared_ptr<Skin::Packet> NewClosetSkin(Player& player, MyClientSkin::Reques
 MyClientSkin::Result PutOnClosetSkin(ClientInstance& client, Level& level, Player& player, MyClientSkin::Request& request,
                                      std::shared_ptr<Skin::Packet> const& skinPacket, const char* when)
 {
-    const ClosetThreadSample sample("wear-skin");
     ClosetApplyScope applying; // do not intercept this deliberate choice using the previous saved selection
     auto& log = MyClientLog::Get();
     MyClientSkin::Result result = MyClientSkin::Result::Failed;
@@ -1897,10 +1719,6 @@ MyClientSkin::Result PutOnClosetSkin(ClientInstance& client, Level& level, Playe
                             Skin::PacketUuid(*serverPacket) = PlayerUuid(player);
                             Skin::PacketNewName(*serverPacket) = name;
                             Skin::PacketOldName(*serverPacket) = std::string{};
-                            const auto& remoteCape = Skin::CapeImage(serverSkin);
-                            const auto& localCape = Skin::CapeImage(impl);
-                            log.info("Closet trace: serverCapeSize={}x{} localCapeSize={}x{}",
-                                     remoteCape.mWidth, remoteCape.mHeight, localCape.mWidth, localCape.mHeight);
                         }
                         if (MyClientCapes::IsOriginXCape(Skin::CapeId(Skin::PacketSkin(*serverPacket).mSkinImpl->mObject))) {
                             log.warn("Closet: refused to send an OriginX cape to the server");
@@ -1917,7 +1735,6 @@ MyClientSkin::Result PutOnClosetSkin(ClientInstance& client, Level& level, Playe
                     sent = true;
                     closetSentThisWorld = true;
                 }
-                closetChangeNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
                 try { handled = HandleSkinLocally(*skinPacket); } catch (...) { handled = false; }
                 viaHandler = handled && wearing();
                 if (!viaHandler && updateSkin)
@@ -1933,7 +1750,6 @@ MyClientSkin::Result PutOnClosetSkin(ClientInstance& client, Level& level, Playe
                 closetWornObject = ref->mSkinImpl;
                 closetWornUuid = PlayerUuid(player);
             }
-            if (request.capeId) NoteCapeRenderInput("own", ref && ref->mSkinImpl ? &ref->mSkinImpl->mObject : nullptr);
             SkinChangedForDolls();
             log.info("Closet: wearing \"{}\"{} ({}x{}, {} arms{}){}{}{}{}{}", name, when, w, h, slim ? "slim" : "wide",
                      wasPersona ? ", was a persona skin" : "", heldBack ? ", put on locally only (the server got a skin moments ago)" : sent ? ", sent to the server" : ", NOT sent (no packet sender)",
@@ -1962,7 +1778,6 @@ MyClientSkin::Result PutOnClosetSkin(ClientInstance& client, Level& level, Playe
 MyClientSkin::Result PutBackOwnSkin(ClientInstance& client, Level& level, Player& player,
                                     std::shared_ptr<Skin::Packet> const& skinPacket)
 {
-    const ClosetThreadSample sample("take-off-skin");
     auto& log = MyClientLog::Get();
     try
     {
@@ -2035,9 +1850,8 @@ void AnswerClosetRequest(uint32_t serial, MyClientSkin::Result result)
 void FinishClosetChange(ClientInstance& client, Level& level, Player& player)
 {
     const ClosetChange change = std::exchange(closetChange, {});
-    if (!closetLooks.Coming().empty())
-        MyClientLog::Get().info("Closet look (test341): {} after {} ms, your player changes now",
-                                change.wait.Ready() ? "finished" : "NOT finished", GetTickCount64() - change.wait.asked);
+    if (!closetLooks.Coming().empty() && !change.wait.Ready())
+        MyClientLog::Get().info("Closet: the new look was not finished after {} ms; your player changes now", GetTickCount64() - change.wait.asked);
     auto result = change.ownSkin ? PutBackOwnSkin(client, level, player, change.skin)
                                  : PutOnClosetSkin(client, level, player, closetKept, change.skin, change.when);
     closetEchoReapplyWanted.store(false);   // everything was just put on anew
@@ -2114,11 +1928,7 @@ void TakeOffClosetSkin(ClientInstance& client, Level& level, Player& player, uin
 // handler only (HandleSkinLocally): nothing is sent to the server, so only you see it. Persona skins and skins of a
 // size the Closet cannot hold are left as they are. The pictures are the HUD's (%LOCALAPPDATA%\MyClient\capes\<id>.rgba).
 MyClientCapes::Channel capeChannel;
-struct CapeApplyRecord {
-    uint32_t cape;
-    uint64_t lastSeenTick;
-};
-std::unordered_map<std::string, CapeApplyRecord> capesApplied;   // xuid -> cape put on in this world
+std::unordered_map<std::string, uint32_t> capesApplied;   // xuid -> cape put on in this world
 const Level* capesLevel = nullptr;
 
 const std::vector<uint8_t>* CapePicture(uint32_t id)
@@ -2173,61 +1983,7 @@ bool PutCapeOn(Level& level, PlayerListEntry& entry, uint32_t cape)
     Skin::PacketUuid(*packet) = FromListKey(MyClientGame::LevelRead::Uuid(entry));
     Skin::PacketNewName(*packet) = std::string{};
     Skin::PacketOldName(*packet) = std::string{};
-    const auto uuid = MyClientGame::LevelRead::Uuid(entry);
-    const bool handled = HandleSkinLocally(*packet); // this game only, never sendToServer
-    // The handler can rebuild the player list: reacquire by UUID instead of retaining entry across it.
-    const auto& list = MyClientGame::LevelRead::PlayerList(level);
-    const auto applied = list.find(uuid);
-    const auto object = applied != list.end() ? Skin::InListEntry(&applied->second).mSkinImpl : SkinObject{};
-    NoteCapeRenderInput("other", object ? &object->mObject : nullptr);
-    return handled;
-}
-
-void PublishOriginMarks(const OriginMarks::Table& table, uint64_t now)
-{
-    OriginMarks::Publish(table);
-    static unsigned lastCount = 0;
-    static uint64_t lastLog = 0;
-    const auto alloc = OriginMarks::statMarkAlloc.load(std::memory_order_relaxed);
-    const unsigned count = table.count + (table.self.tier != 0);
-    if (count != lastCount || (count && now - lastLog >= 30000)) {
-        MyClientLog::Get().info("Origin marks: marks={} alloc={}", count, alloc);
-        lastCount = count; lastLog = now;
-    }
-}
-
-// Cape HD diagnosis (TODO "マント高画質（案 2）"): 26.51's query.has_cape reads player+0xAB0 -> [0] -> +0xF8 (non-zero =
-// has a cape). Logs that slot and its neighbours when they change (and every 30 s), so a 64x32 cape and a 128x64 one
-// can be compared: whether the game keeps a cape object at all for the larger size. 26.51 only (offsets from its image).
-#ifndef MYCLIENT_GAME_VERSION
-#define MYCLIENT_GAME_VERSION "1.26.51"
-#endif
-void LogNativeCapeSlot(Player& player, uint64_t now)
-{
-    if (std::string_view(MYCLIENT_GAME_VERSION) != "1.26.51") return;
-    static uint64_t lastLog = 0;
-    static uintptr_t lastSlot[6]{};
-    static bool lastOk = false;
-    const auto* bytes = reinterpret_cast<const char*>(&player);
-    uintptr_t holder = 0, object = 0, slot[6]{};
-    bool ok = ReadableBytes(bytes + 0xAB0, 8);
-    if (ok) { std::memcpy(&holder, bytes + 0xAB0, 8); ok = ReadableBytes(reinterpret_cast<const void*>(holder), 8); }
-    if (ok) { std::memcpy(&object, reinterpret_cast<const void*>(holder), 8); ok = ReadableBytes(reinterpret_cast<const char*>(object) + 0xE8, 6 * 8); }
-    if (ok) std::memcpy(slot, reinterpret_cast<const char*>(object) + 0xE8, sizeof slot);
-    const bool changed = ok != lastOk || std::memcmp(slot, lastSlot, sizeof slot) != 0;
-    if (!changed && now - lastLog < 30000) return;
-    lastLog = now;
-    lastOk = ok;
-    std::memcpy(lastSlot, slot, sizeof slot);
-    if (!ok) { MyClientLog::Get().info("Capes native slot: unreadable (holder={:#x} object={:#x})", holder, object); return; }
-    // +0xF8 (has_cape) and, if it looks like a pointer, the first 4 qwords it points at.
-    uintptr_t inner[4]{};
-    const bool innerOk = slot[2] && ReadableBytes(reinterpret_cast<const void*>(slot[2]), sizeof inner);
-    if (innerOk) std::memcpy(inner, reinterpret_cast<const void*>(slot[2]), sizeof inner);
-    MyClientLog::Get().info("Capes native slot: +E8={:#x} +F0={:#x} +F8={:#x} (has_cape={}) +100={:#x} +108={:#x} +110={:#x} "
-                            "[+F8]={} {:#x} {:#x} {:#x} {:#x} fill#={}",
-                            slot[0], slot[1], slot[2], slot[2] != 0, slot[3], slot[4], slot[5],
-                            innerOk ? "read" : "none", inner[0], inner[1], inner[2], inner[3], capeFillSerial.load());
+    return HandleSkinLocally(*packet); // this game only, never sendToServer
 }
 
 void TickCapes(Level& level, Player& player)
@@ -2236,10 +1992,9 @@ void TickCapes(Level& level, Player& player)
     const uint64_t now = GetTickCount64();
     if (now - last < 1000) return;
     last = now;
-    LogNativeCapeSlot(player, now);
     if (capesLevel != &level) { capesApplied.clear(); capesLevel = &level; }
     const DWORD pid = GetCurrentProcessId();
-    if (!capeChannel.Data() && !capeChannel.Open(pid, true)) { PublishOriginMarks({}, now); return; }
+    if (!capeChannel.Data() && !capeChannel.Open(pid, true)) { OriginMarks::Publish({}); return; }
     auto& list = const_cast<MyClientGame::LevelRead::PlayerListMap&>(MyClientGame::LevelRead::PlayerList(level));
     const ListKeyType self = ListKey(PlayerUuid(player));
     std::string own;
@@ -2249,7 +2004,7 @@ void TickCapes(Level& level, Player& player)
         if (others.size() < MyClientCapes::MaxPlayers && !MyClientGame::LevelRead::Xuid(entry).empty()) others.push_back(&entry);
     }
     std::vector<uint32_t> wanted(others.size(), 0);
-    if (!capeChannel.Lock()) { PublishOriginMarks({}, now); return; }
+    if (!capeChannel.Lock()) { OriginMarks::Publish({}); return; }
     auto& shared = *capeChannel.Data();
     OriginMarks::Table marks;
     if (!list.empty() && MyClientCapes::Valid(shared, pid) && MyClientCapes::AnswerFresh(shared.hudAt, now)) {
@@ -2299,27 +2054,17 @@ void TickCapes(Level& level, Player& player)
     }
     shared.dllAt = now;
     capeChannel.Unlock();
-    PublishOriginMarks(marks, now);
-    static uint64_t capeTick = 0; // only advance after a successful snapshot
-    const uint64_t tick = ++capeTick;
+    OriginMarks::Publish(marks);
     std::vector<uint32_t> applied(others.size(), 0);
     for (size_t i = 0; i < others.size(); ++i) {
         const auto it = capesApplied.find(MyClientGame::LevelRead::Xuid(*others[i]));
-        if (it == capesApplied.end()) continue;
-        auto& record = it->second;
-        applied[i] = record.cape;
-        static unsigned reuses = 0, reappearances = 0; // world tick only
-        const bool afterGap = tick - record.lastSeenTick > 1;
-        unsigned& samples = afterGap ? reappearances : reuses;
-        if (wanted[i] && applied[i] == wanted[i] && samples < 3)
-            MyClientLog::Get().info("Audit: cape apply record reused afterListGap={} count={}", afterGap, ++samples);
-        record.lastSeenTick = tick;
+        if (it != capesApplied.end()) applied[i] = it->second;
     }
     for (size_t i : MyClientCapes::NeedsApply(wanted, applied)) {
         if (!wanted[i]) { capesApplied.erase(MyClientGame::LevelRead::Xuid(*others[i])); continue; }   // the server's skin comes back with their next skin change
         bool ok = false;
         try { ok = PutCapeOn(level, *others[i], wanted[i]); } catch (...) { ok = false; }
-        capesApplied[MyClientGame::LevelRead::Xuid(*others[i])] = {wanted[i], tick};   // tried once per change, whatever the result
+        capesApplied[MyClientGame::LevelRead::Xuid(*others[i])] = wanted[i];   // tried once per change, whatever the result
         MyClientLog::Get().info("Capes: other player's cape {} local handler {} (visual result unconfirmed)",
                                wanted[i], ok ? "accepted" : "failed (persona, unusual skin, or unavailable resources)");
     }
@@ -2332,7 +2077,6 @@ void TickCapes(Level& level, Player& player)
 // Player::updateSkin puts yours back and makes its picture again.
 void RefreshOwnSkinLook(Level& level, Player& player)
 {
-    const ClosetThreadSample sample("refresh-own-skin");
     if (!loaded.load()) return;
     auto& log = MyClientLog::Get();
     try
@@ -2668,16 +2412,11 @@ void PublishHover(uint64_t now)
     wokenFor = key;
 }
 
-// The game's GUI scale (screen pixels per GUI pixel) x100, so the HUD draws the popup at the size of the game's
-// own slots. 0 when it cannot be read or is out of range (the HUD then keeps its own size).
+// So the HUD draws the popup at the size of the game's own slots; 0: it keeps its own size.
 uint32_t GameGuiScale100()
 {
     const auto client = MyClientGame::Client();
-    if (!client) return 0;
-    const auto gui = MyClientGame::JavaChatGui::Gui(*client);
-    if (!gui.data) return 0;
-    const float scale = InventoryLayout::Scale(*gui.data);
-    return scale >= 1.0f && scale <= 10.0f ? static_cast<uint32_t>(scale * 100.0f + 0.5f) : 0;
+    return client ? MyClientGame::GuiScale100(*client) : 0;
 }
 
 void OnSlotHovered(ContainerScreenController const* screen, std::string const& collection, int index)
@@ -2939,7 +2678,7 @@ void ClearHover()
 
 MYCLIENT_STATIC_HOOK(SlotHoveredHook, MyClientHook::Priority::Normal,
                       MyClientGame::Symbols::SlotHovered(), ui::ViewRequest, ContainerScreenController* screen, std::string const& collectionName, int index)
-{ MYCLIENT_HOOK_TIME;
+{
     const auto result = origin(screen, collectionName, index);
     if (hoverOn.load(std::memory_order_relaxed))
         try {
@@ -2953,7 +2692,7 @@ MYCLIENT_STATIC_HOOK(SlotHoveredHook, MyClientHook::Priority::Normal,
 
 MYCLIENT_STATIC_HOOK(SlotUnhoveredHook, MyClientHook::Priority::Normal,
                       MyClientGame::Symbols::SlotUnhovered(), ui::ViewRequest, ContainerScreenController* screen, std::string const& collectionName, int index)
-{ MYCLIENT_HOOK_TIME;
+{
     const auto result = origin(screen, collectionName, index);
     if (hoverOn.load(std::memory_order_relaxed))
         try { OnSlotUnhovered(screen, collectionName, index); } catch (...) {}
@@ -2962,7 +2701,7 @@ MYCLIENT_STATIC_HOOK(SlotUnhoveredHook, MyClientHook::Priority::Normal,
 
 MYCLIENT_STATIC_HOOK(ScreenTickHook, MyClientHook::Priority::Normal,
                       MyClientGame::Symbols::ScreenTick(), ui::DirtyFlag, ContainerScreenController* screen)
-{ MYCLIENT_HOOK_TIME;
+{
     const auto result = origin(screen);
     if (hoverOn.load(std::memory_order_relaxed))
         try {
@@ -3316,9 +3055,24 @@ void SampleMap(ClientInstance& client, Level& level, Player& player) {
     }
 }
 
+// Chunk Border: the player's chunk and the ground of the slime chunks around (ChunkWorld.h).
+void TickChunkLines(ClientInstance& client, const Level& level, Player& player)
+{
+    const uint32_t look = MyClientGame::ChunkLook();
+    using RegionFn = BlockSource* (*)(const Actor*);
+    static const auto getRegion = MyClientGame::ResolveFunction<RegionFn>(MyClientGame::Symbols::DimensionBlockSource);
+    const BlockSource* region = !look ? nullptr : getRegion ? getRegion(&AsActor(player)) : MyClientGame::WorldMap::ClientRegion(client);
+    const auto* box = region ? MyClientGame::AabbOf(AsActor(player)) : nullptr;
+    if (!box) return MyClientChunkWorld::Clear();
+    const World::Box& body = World::BoxOf(*box);
+    const float feet[3] = {(body.min.x + body.max.x) / 2, body.min.y, (body.min.z + body.max.z) / 2};
+    MyClientChunkWorld::Tick(look, level, *region, feet);
+}
+
 void PublishEmpty()
 {
-    PublishOriginMarks({}, GetTickCount64());
+    MyClientChunkWorld::Clear();
+    OriginMarks::Publish({});
     ClearMap();
     PublishResources({}, false);
     PublishShulkers({}, false);
@@ -3865,6 +3619,7 @@ void Sample(Level& tickedLevel)
 
         tickClock.Skip();
         try { SampleMap(*client, *level, *player); } catch (...) { ClearMap(); }
+        try { TickChunkLines(*client, *level, *player); } catch (...) { MyClientChunkWorld::Clear(); }
         tickClock.Part(Bn::Map);
         MyClientGame::TickParty();
         tickClock.Part(Bn::Party);
@@ -3874,7 +3629,8 @@ void Sample(Level& tickedLevel)
         MyClientGame::SampleArmor();
         tickClock.Skip();
         MyClientGame::SampleClock(MyClientGame::LevelRead::Time(*level), SampleDebug(*client, *player, MyClientGame::LevelRead::HitResult(*level)),   // getTime: virtual (ILevel)
-                                  SampleLook(*client, *player, MyClientGame::LevelRead::HitResult(*level)), SampleHealth(*player));
+                                  SampleLook(*client, *player, MyClientGame::LevelRead::HitResult(*level)),
+                                  MyClientBlockLook::Sample(*client, *player, *level, MyClientGame::LevelRead::HitResult(*level)), SampleHealth(*player));
         tickClock.Part(Bn::Clock);
         NoteClosetWorld(*client, *player);
         if (!closetNativeSkinLogged && Skin::Of(*player) && Skin::Of(*player)->mSkinImpl) {
@@ -3882,7 +3638,6 @@ void Sample(Level& tickedLevel)
             if (!Skin::Id(native).starts_with("MyClient_") && !Skin::SkinImage(native).mImageBytes.empty()) {
                 closetNativeSkinLogged = true;
                 firstNativeClosetSkin.store(static_cast<SkinObject>(Skin::Of(*player)->mSkinImpl));
-                LogClosetSkin("first native local skin", native);
             }
         }
         TickClosetChange(*client, *level, *player);
@@ -3891,7 +3646,7 @@ void Sample(Level& tickedLevel)
         if (MyClientGame::TakeSkinRefresh()) RefreshOwnSkinLook(*level, *player);
         PublishSkin(*player);
         tickClock.Part(Bn::Skin);
-        try { TickCapes(*level, *player); } catch (...) { PublishOriginMarks({}, GetTickCount64()); }
+        try { TickCapes(*level, *player); } catch (...) { OriginMarks::Publish({}); }
         tickClock.Part(Bn::Capes);
         Inventory& inventory = *MyClientGame::InventoryOf(*player);   // checked non-null above
         const int slots = InventoryLayout::Size(inventory);
@@ -3957,7 +3712,7 @@ void Sample(Level& tickedLevel)
     }
 }
 
-void OnExit(ClientInstance& client)
+void OnExit(ClientInstance* client)
 {
     std::lock_guard lock(callbackMutex);
     callbackHolder.store("exit", std::memory_order_relaxed);
@@ -3966,19 +3721,23 @@ void OnExit(ClientInstance& client)
     lastSentClosetPacket.reset();
     firstNativeClosetSkin.store(nullptr);
     DropClosetChange();
-    closetLooks.Left(GiveLookBack{client});   // now, while the game still counts them: later it could take one of the next world's
+    // Now, while the game still counts them: later it could take one of the next world's. No client: only forgotten.
+    if (client) closetLooks.Left(GiveLookBack{*client});
+    else closetLooks.Left([](std::string const&) {});
     closetNewWorld.store(true);
 }
 
 // The world tick and leaving the world, hooked by MyClient instead of LeviLamina's ClientLevelTickEvent /
 // ClientExitLevelEvent (same places: ll/api/event/world/ClientLevelTickEvent.cpp, client/ClientExitLevelEvent.cpp,
 // and like them before the game's own code). On 26.51 the addresses are in GameRvaTable.inc.
-// The hooks' `this` is the ClientLevel / ClientInstance (empty stand-in types: no SDK header).
+// The first hook's `this` is the ClientLevel. The second one's is NOT the ClientInstance but a later base inside it (0x80 or
+// 0x88 bytes in): read as the client, its table is another one, and a call through it ended the game (test341 to test362:
+// every time a world was left with a skin or cape of the Closet on; tests/test_hook_this.py).
 struct ClientLevelGate {};
-struct ClientInstanceGate {};
+struct ClientInstanceInnerGate {};
 MYCLIENT_TYPE_INSTANCE_HOOK(LevelTickHook, MyClientHook::Priority::Normal, ClientLevelGate,
                             MyClientGame::Symbol{"?$_subTick@ClientLevel@@QEAAXXZ"}, void)
-{ MYCLIENT_HOOK_TIME;
+{
     MyClientProfile::GameScope levelTickProf(MyClientProfile::LevelTick);   // test327: the whole world tick, the game's part included
     Level& level = World::AsLevel(*reinterpret_cast<ClientLevel*>(this));
     MyClientGame::NoteWorldTick(&level);
@@ -3995,21 +3754,22 @@ MYCLIENT_TYPE_INSTANCE_HOOK(LevelTickHook, MyClientHook::Priority::Normal, Clien
     } catch (...) {}
 }
 
-MYCLIENT_TYPE_INSTANCE_HOOK(LevelExitHook, MyClientHook::Priority::Normal, ClientInstanceGate,
+MYCLIENT_TYPE_INSTANCE_HOOK(LevelExitHook, MyClientHook::Priority::Normal, ClientInstanceInnerGate,
                             MyClientGame::Symbol{"?$onLevelExit@ClientInstance@@QEAAXXZ"}, void)
-{ MYCLIENT_HOOK_TIME;
+{
     MyClientGame::NoteWorldExit();
     MyClientTools::LeftWorld();
     MyClientSchematicView::LeftWorld();
+    MyClientBlockLook::LeftWorld();
+    ClientInstance* const client = MyClientGame::Client();
     MyClientGame::NoteClient(nullptr);
-    OnExit(reinterpret_cast<ClientInstance&>(*this));
+    OnExit(client);
     origin();
 }
 
 void Disable()
 {
     enabled.store(false);
-    MyClientFpsBenchmark::Stage1::Stop();
     MyClientGame::DisableFeatures();
     MyClientGame::DisableParty();
     // The world hooks stay in (MyClient's hooks are never taken out); they see enabled=false.
@@ -4112,7 +3872,7 @@ void StartGameDataMirror()
             MyClientLog::Get().warn("Game textures for the HUD: the game exe cannot be read (error {}); nothing copied.", GetLastError());
             return;
         }
-        const std::string stamp = "v4|" + utf8(gameDir.wstring()) + "|" +
+        const std::string stamp = "v6|" + utf8(gameDir.wstring()) + "|" +
             std::to_string((static_cast<unsigned long long>(info.nFileSizeHigh) << 32) | info.nFileSizeLow) + "|" +
             std::to_string((static_cast<unsigned long long>(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime);
         if (MyClientGameData::ReadStamp(root) == stamp && MyClientGameData::HasLooseItemTextures(root.wstring())) {
@@ -4332,6 +4092,9 @@ bool MyClientStart::Load()
         try { MyClientLog::Get().info("{}", line); } catch (...) {}
     });
     OpenCapeSizeGate();   // before any skin is registered
+    MyClientPlayPage::Install();   // before the game opens its web pages
+    MyClientPackList::Install();   // before it reads its packs
+    MyClientPackFiles::Install();
     MyClientLog::Get().info("OriginX loaded (built " __DATE__ " " __TIME__ " UTC): arrows, target coordinates, render FPS, armor, hold-to-zoom, full bright and Hive party acceptance.");
     StartGameDataMirror();
     // Before the game makes its window's swap chain (enable comes ~8 s later, after it): only its creation is
@@ -4375,8 +4138,6 @@ bool MyClientStart::Enable()
     {
         if (!MyClientGame::EnableFeatures())
             MyClientLog::Get().error("Zoom/FPS/armor unavailable: game symbol, hook or feature channel initialization failed. Arrow/target sampling remains enabled.");
-        else if (!MyClientFpsBenchmark::Stage1::Start())
-            MyClientLog::Get().warn("FPS benchmark: temporary control unavailable.");
         EnableShulkerHover(MyClientLog::Get());
         HookClientPacketHandler(MyClientLog::Get());
         LoadClosetSkin(MyClientLog::Get());
@@ -4423,14 +4184,10 @@ bool MyClientStart::Enable()
                                       *MyClientHook::LastError() ? "; last refusal " : "", MyClientHook::LastError()); } catch (...) {}
         // The busiest hooks, every 30 s from now on (the FPS regression of 2026-11: which hook runs how often).
         (void)MyClientHook::CallReport(1.0);   // start counting from here
-        (void)MyClientHook::TimeReport(1.0);
-        for (int round = 1;; ++round)
+        for (;;)
         {
-            std::this_thread::sleep_for(std::chrono::seconds(10));
-            // test305: own time per hook every 10 s (the server slowdown); call counts stay every 30 s
-            try { MyClientLog::Get().info("Hook time (test305, 10 s): {}", MyClientHook::TimeReport(10.0)); } catch (...) {}
-            if (round % 3 == 0)
-                try { MyClientLog::Get().info("Hook calls per second (30 s): {}", MyClientHook::CallReport(30.0)); } catch (...) {}
+            std::this_thread::sleep_for(std::chrono::seconds(30));
+            try { MyClientLog::Get().info("Hook calls per second (30 s): {}", MyClientHook::CallReport(30.0)); } catch (...) {}
         }
     }).detach();
     // Bytes at each game function MyClient uses, for signatures that work without LeviLamina (SignatureDump.cpp).

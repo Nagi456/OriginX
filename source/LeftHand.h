@@ -88,11 +88,4 @@ inline bool MirrorWorldInView(const float view[16], float world[16])
     return true;
 }
 
-// projection := S * projection, S = mirror of clip-space X: everything drawn with it lands on the other side of
-// the screen (the whole first-person pass: arm and item). Negates row 0 (m[col * 4 + 0]).
-inline void MirrorProjection(float projection[16])
-{
-    for (int c = 0; c < 4; ++c) projection[c * 4] = -projection[c * 4];
-}
-
 }  // namespace MyClientLeftHand
