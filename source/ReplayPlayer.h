@@ -15,7 +15,8 @@ struct Status {
     float speed = 1.f;
     bool packsRequested = false;   // the game asked for resource packs the recording cannot give
     bool freeCamera = false;       // the viewer flies freely and sees the recorded player (ReplayServer.h FreeCam)
-    bool rewinding = false;        // a jump back is under way (the game connects again)
+    bool inWorld = false;          // the game has loaded the replay's world (again, after a jump back)
+    bool rewinding = false;        // a jump back into another dimension is under way (the game connects again)
     uint64_t positionAtMicros = 0; // when positionMs was taken (ReplayCameraChannel::NowMicros): the camera path's clock
     std::wstring warning; // incomplete tail or known game-version mismatch; playback is still allowed
     std::wstring file, error;   // error: why the last playback ended early (empty = it did not)

@@ -7,6 +7,7 @@
 // Layouts: 1.26.50 and later. Another layout is not understood, and then nothing is kept or answered.
 #include "ReplayWire.h"
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <string>
@@ -85,6 +86,49 @@ public:
         return packets;
     }
 
+    // Block changes that turn the ground of `now` into the ground of `then`, for a game that has the first (time goes back while
+    // it stays connected). Pieces recorded only after `then` go back to how they were when they came.
+    static std::vector<std::string> Back(const ReplayChunks& now, const ReplayChunks& then) {
+        std::vector<std::string> out;
+        const uint32_t air = now.Air();
+        for (const auto& [key, piece] : now.pieces_) {
+            const auto it = then.pieces_.find(key);
+            const Piece* old = it == then.pieces_.end() ? nullptr : &it->second;
+            const bool same = !old || old->body == piece.body;
+            std::map<Place, uint32_t> want;   // what differs -> the block it was
+            Blocks before[2];
+            const bool read = Read(old ? old->body : piece.body, air, before);
+            if (!read) continue;
+            const auto was = [&](const Place& at) {
+                if (old) if (const auto c = old->changes.find(at); c != old->changes.end()) return static_cast<uint32_t>(c->second.first);
+                return before[at.second].At(at.first.x & 15, at.first.y & 15, at.first.z & 15);
+            };
+            if (!same) {
+                Blocks after[2];
+                if (Read(piece.body, air, after))
+                    for (int i = 0; i < 4096; ++i)
+                        for (uint32_t layer = 0; layer < 2; ++layer) {
+                            const Place at{{key.x * 16 + (i >> 8), key.y * 16 + (i & 15), key.z * 16 + ((i >> 4) & 15)}, layer};
+                            if (after[layer].At(i >> 8, i & 15, (i >> 4) & 15) != was(at)) want[at] = was(at);
+                        }
+            }
+            for (const auto& [at, change] : piece.changes) if (at.second < 2) { const uint32_t w = was(at); if (w != change.first) want[at] = w; else want.erase(at); }
+            if (old) for (const auto& [at, change] : old->changes) if (at.second < 2 && !piece.changes.count(at) && same) want[at] = static_cast<uint32_t>(change.first);
+            for (const auto& [at, block] : want) {
+                Out u; u.VarU64(kUpdateBlock);
+                PutZig(u, at.first.x); PutZig(u, at.first.y); PutZig(u, at.first.z);
+                u.VarU64(block); u.VarU64(2); u.VarU64(at.second);   // tell the screen, no neighbours
+                out.push_back(u.b);
+            }
+            if (old)
+                for (const auto& [at, packet] : old->entities) {
+                    const auto e = piece.entities.find(at);
+                    if (e == piece.entities.end() || e->second != packet) out.push_back(packet);
+                }
+        }
+        return out;
+    }
+
 private:
     struct Block { int x, y, z; bool operator<(const Block& o) const { return std::tie(x, y, z) < std::tie(o.x, o.y, o.z); } };
     struct Key {
@@ -96,6 +140,60 @@ private:
         std::map<std::pair<Block, uint32_t>, std::pair<uint64_t, uint64_t>> changes;   // place and layer -> block, flags
         std::map<Block, std::string> entities;   // chests, signs...: the whole packet
     };
+    using Place = std::pair<Block, uint32_t>;   // and layer
+    // One layer of a piece: 4096 numbers into its list of blocks.
+    struct Blocks {
+        std::vector<uint32_t> list; std::string words; int bits = 0;
+        uint32_t At(int x, int y, int z) const {
+            if (bits == 0) return list[0];
+            const int i = x << 8 | z << 4 | y, each = 32 / bits;
+            uint32_t word; std::memcpy(&word, words.data() + static_cast<size_t>(i / each) * 4, 4);
+            const uint32_t n = (word >> (i % each * bits)) & ((1u << bits) - 1);
+            return n < list.size() ? list[n] : list[0];
+        }
+    };
+    static constexpr uint32_t kHashedAir = 3690217760u;   // minecraft:air where blocks go by the hash of their name
+    // A piece's entry in SubChunk (after the three offsets): its result, then the blocks.
+    static bool Read(const std::string& body, uint32_t air, Blocks (&layers)[2]) {
+        for (auto& l : layers) { l.list = {air}; l.bits = 0; }
+        In in(body);
+        const uint32_t result = in.U8();
+        if (in.U8() == 0) return in.ok && result == 6;   // all air
+        in.VarU64();
+        const uint32_t version = in.U8();
+        if (version != 8 && version != 9) return false;
+        const uint32_t count = in.U8();
+        if (version == 9) in.U8();
+        for (uint32_t i = 0; in.ok && i < count; ++i) {
+            Blocks b;
+            const uint32_t head = in.U8();
+            b.bits = static_cast<int>(head >> 1);
+            if (!(head & 1) || b.bits > 16) return false;   // 1 = numbers of this connection, not names
+            if (b.bits) { const size_t each = 32 / b.bits; b.words = in.Bytes((4096 + each - 1) / each * 4); }
+            const uint64_t entries = b.bits ? static_cast<uint32_t>(Zig(in)) : 1;
+            if (!in.ok || entries == 0 || entries > 4096) return false;
+            for (uint64_t e = 0; e < entries; ++e) b.list.push_back(static_cast<uint32_t>(Zig(in)));
+            if (in.ok && i < 2) layers[i] = std::move(b);
+        }
+        return in.ok;
+    }
+    // The number of air: known when blocks go by hashes; else what the highest pieces are made of.
+    uint32_t Air() const {
+        const Piece* top = nullptr; int y = -1000;
+        for (const auto& [key, piece] : pieces_) {
+            Blocks l[2];
+            if (piece.body.empty() || piece.body[0] != 1 || !Read(piece.body, 0, l)) continue;
+            for (const uint32_t b : l[0].list) if (b == kHashedAir) return b;
+            if (key.y > y) { y = key.y; top = &piece; }
+        }
+        if (!top) return kHashedAir;
+        Blocks l[2]; Read(top->body, 0, l);
+        std::map<uint32_t, int> seen;
+        for (int i = 0; i < 4096; ++i) ++seen[l[0].At(i >> 8, i & 15, (i >> 4) & 15)];
+        uint32_t best = 0; int most = -1;
+        for (const auto& [block, n] : seen) if (n > most) { most = n; best = block; }
+        return best;
+    }
     static constexpr size_t kMaxBytes = 192u << 20;   // far more than one view; a very long recording drops its oldest pieces
     std::map<Key, Piece> pieces_;
     std::deque<Key> order_;

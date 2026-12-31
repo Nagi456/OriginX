@@ -418,10 +418,10 @@ void PollProgress()
         message = Lang::T(L"ダウンロード中 (", L"Downloading (") + index + L")\r\n" + label + (detail.empty() ? L"" : L"   " + detail + L" MB");
     else if (phase == "cached") message = Lang::T(L"保存済みのファイルを確認しました (", L"Checked the saved file (") + index + L")\r\n" + label;
     else if (phase == "extract") message = Lang::T(L"展開中\r\n", L"Extracting\r\n") + label;
-    else if (phase == "activate") message = Lang::T(L"ゲーム本体にローダーを組み込んでいます。1分ほどかかることがあります。", L"Building the loader into the game. This can take about a minute.");
+    else if (phase == "activate") message = Lang::T(L"OriginX を入れています。1分くらいかかることがあります。", L"Putting OriginX in. This can take about a minute.");
     else if (phase == "done") message = Lang::T(L"準備が完了しました。Minecraftを起動します…", L"Ready. Starting Minecraft…");
     else message = Lang::T(L"ダウンロードの準備をしています…", L"Preparing the download…");
-    const std::wstring text = Lang::T(L"ローダーの準備中  ", L"Preparing the loader  ") + std::to_wstring(percent) + L"%\r\n" + message +
+    const std::wstring text = Lang::T(L"準備中  ", L"Getting ready  ") + std::to_wstring(percent) + L"%\r\n" + message +
                               Lang::T(L"\r\n初回のみ時間がかかります。このウィンドウは閉じないでください。", L"\r\nOnly the first time takes long. Do not close this window.");
     if (percent == progressPercent && text == progressText) return;
     progressPercent = percent;
@@ -688,7 +688,7 @@ void ApplyLauncherUpdate()
     catch (const std::exception& error)
     {
         std::error_code ignored; fs::remove(staged, ignored);
-        Status(Lang::T(L"ランチャーを自動で更新できませんでした。サイトから新しいランチャーを入れ直してください。\r\n", L"Could not update the launcher automatically. Reinstall the new launcher from the site.\r\n") + Wide(error.what()));
+        Status(Lang::T(L"ランチャーを更新できませんでした。サイトから新しいランチャーを入れてください。\r\n", L"Could not update the launcher. Get the new one from the site.\r\n") + Wide(error.what()));
         return;
     }
     Status(Lang::T(L"ランチャーを build ", L"Updated the launcher to build ") + std::to_wstring(build) + Lang::T(L" に更新しました。再起動します…", L". Restarting…"));
@@ -734,14 +734,14 @@ void ApplyLauncherUpdate()
         RollbackLauncher(launcherExe);
         Save();
         Status(Lang::T(L"ランチャーの更新（build ", L"Could not apply the launcher update (build ") + std::to_wstring(build) +
-               Lang::T(L"）を適用できなかったため、前の版に戻しました。今の版のまま使えます。次回の更新で再試行します。",
+               Lang::T(L"）を入れられなかったので、前の版に戻しました。このまま使えます。次の更新の時にもう一度やってみます。",
                        L"), so the previous version was put back. You can keep using this version. The next update will be tried again."));
     }
     catch (const std::exception& error)
     {
         try { Save(); } catch (...) {}
         Status(Lang::T(L"ランチャーの更新（build ", L"Could not apply the launcher update (build ") + std::to_wstring(build) +
-               Lang::T(L"）を適用できず、前の版にも戻せませんでした: ", L") and could not put the previous version back: ") + Wide(error.what()));
+               Lang::T(L"）を入れられず、前の版にも戻せませんでした: ", L") and could not put the previous version back: ") + Wide(error.what()));
     }
 }
 
@@ -813,15 +813,15 @@ void MergeChannelVersions()
         " test=" + (accountStatus && !accountStatus->test.is_null() ? "1" : "0") +
         " early=" + (accountStatus && !accountStatus->early.is_null() ? "1" : "0"));
     if (wantedChannel == Channel::Stable || !accountStatus) {
-        if (wantedChannel != Channel::Stable) channelVersionsNote = Lang::T(L"test/early一覧をまだ取得できていません。ログイン状態を確認してください。", L"The test/early list has not been fetched yet. Check your login.");
+        if (wantedChannel != Channel::Stable) channelVersionsNote = Lang::T(L"バージョンの一覧がまだ届いていません。Discord にログインしているか見てください。", L"The version list is not here yet. See if you are logged in with Discord.");
         VersionDiagnostic(wantedChannel == Channel::Stable ? "skip: stable channel" : "skip: account status not ready");
         return;
     }
     const Json& doc = wantedChannel == Channel::Early ? accountStatus->early : accountStatus->test;
-    if (doc.is_null()) { channelVersionsNote = Lang::T(L"選択中のtest/early一覧がありません。接続と利用権限を確認してください。", L"There is no list for the chosen test/early. Check your connection and permissions."); VersionDiagnostic("skip: selected channel catalogue missing"); return; }
+    if (doc.is_null()) { channelVersionsNote = Lang::T(L"バージョンの一覧を受け取れませんでした。ネットにつながっているか、Discord のロールが付いているか見てください。", L"Did not get the version list. See if you are online and still have your Discord role."); VersionDiagnostic("skip: selected channel catalogue missing"); return; }
     Catalog extra;
     try { extra = ParseCatalog(doc, SignedFileUrl); }
-    catch (const std::exception&) { channelVersionsNote = Lang::T(L"選択中のtest/early一覧を読み取れません。launcher.logを確認してください。", L"Cannot read the chosen test/early list. Check launcher.log."); VersionDiagnostic("skip: selected channel catalogue parse failed"); return; }
+    catch (const std::exception&) { channelVersionsNote = Lang::T(L"バージョンの一覧が壊れています。「更新を確認」を押してください。", L"The version list is damaged. Press \"Check for updates\"."); VersionDiagnostic("skip: selected channel catalogue parse failed"); return; }
     for (const auto& release : extra.releases) {
         if (!release.available) { VersionDiagnostic("skip id=" + release.target.id + " reason=release unavailable"); continue; }
         const auto listed = std::find_if(releases.begin(), releases.end(), [&](const Release& r) { return r.target.id == release.target.id; });
@@ -857,7 +857,7 @@ void Pick(int id)
     {
         SetWindowTextW(GetDlgItem(window, id), path.data());
         Save();
-        Status(Lang::T(L"選択を保存しました。「適用して起動」で導入先を確認して起動します。", L"Saved the selection. \"Apply & Launch\" checks the install location and launches."));
+        Status(Lang::T(L"保存しました。「適用して起動」を押すと始まります。", L"Saved. Press \"Apply & Launch\" to start."));
     }
 }
 
@@ -1009,7 +1009,7 @@ void StartHud(DWORD pid)
     {
         if (WaitForSingleObject(hudProcess, 0) == WAIT_TIMEOUT && hudGamePid == pid)
         {
-            Status(Lang::T(L"HUDは既に起動しています。ゲームでGを押して設定を開いてください。", L"The HUD is already running. Press G in the game to open settings."));
+            Status(Lang::T(L"OriginX はもう動いています。ゲームで G を押すとメニューが開きます。", L"OriginX is already running. Press G in the game to open the menu."));
             Busy(State::Idle);
             return;
         }
@@ -1222,7 +1222,7 @@ void LaunchStandalone()
     startedAt = GetTickCount64();
     Busy(State::Waiting);
     Status(std::wstring(Lang::T(L"Minecraftを起動しました。OriginXの準備ができるまで少しお待ちください…", L"Started Minecraft. Please wait a moment while OriginX gets ready…")) +
-           (started.loadedSignal ? L"" : Lang::T(L"\r\nOriginXがまだ動き始めていません。このまま進まない場合はログを確認してください。", L"\r\nOriginX has not started yet. If nothing happens, check the log.")) +
+           (started.loadedSignal ? L"" : Lang::T(L"\r\nOriginX がまだ動いていません。もう少し待っても変わらない時は、ゲームを開き直してください。", L"\r\nOriginX has not started yet. If nothing happens, restart the game.")) +
            (launchNote.empty() ? std::wstring{} : L"\r\n" + launchNote));
 }
 
@@ -1349,7 +1349,7 @@ void ApplyAttach(const fs::path& source)
          attachDir, privateDirectory / "runtime-setup.log");
     Busy(State::Installing);
     BeginProgress();
-    Status(Lang::T(L"ローダーを公式配布元から準備しています（本体は変更しません）。初回はインターネット接続が必要です。\r\n進行状況は「ログを開く」で確認できます。", L"Preparing the loader from the official source (the game is not modified). The first time needs an internet connection.\r\nSee progress with \"Open log\"."));
+    Status(Lang::T(L"必要なファイルをダウンロードしています（ゲーム本体は変えません）。\r\n初めての時だけ、少し時間がかかります。", L"Downloading the files it needs (the game itself is not changed).\r\nThis takes a while only the first time."));
 }
 
 void PrepareRuntimeOrLaunch()
@@ -1376,7 +1376,7 @@ void PrepareRuntimeOrLaunch()
          pending.directory, privateDirectory / "runtime-setup.log");
     Busy(State::Installing);
     BeginProgress();
-    Status(Lang::T(L"必要なローダーを公式配布元から準備しています。初回はインターネット接続が必要です。\r\n準備が終わるとMinecraftを起動します。進行状況は「ログを開く」で確認できます。", L"Preparing the required loader from the official source. The first time needs an internet connection.\r\nMinecraft starts when it is ready. See progress with \"Open log\"."));
+    Status(Lang::T(L"必要なファイルをダウンロードしています。初めての時だけ、少し時間がかかります。\r\n終わると Minecraft が始まります。", L"Downloading the files it needs. This takes a while only the first time.\r\nMinecraft starts when it is done."));
 }
 
 bool FindInstalledGame(bool quiet);
@@ -1522,8 +1522,8 @@ void Tick()
         {
             Busy(State::Idle);
             Status(injectedPid ?
-                Lang::T(L"OriginXが動き始めたか確認できませんでした。\r\nログを開いて確認してください。", L"Could not confirm that OriginX started.\r\nOpen the log to check.") :
-                Lang::T(L"Minecraftのプロセスを確認できませんでした。Xboxアプリから起動できるか確認してください。", L"Could not find the Minecraft process. Check that it starts from the Xbox app."));
+                Lang::T(L"OriginX が動いていないようです。\r\nゲームを閉じて、もう一度起動してください。", L"OriginX does not seem to be running.\r\nClose the game and launch again.") :
+                Lang::T(L"Minecraft が見つかりませんでした。Xbox アプリから起動できるか試してください。", L"Could not find Minecraft. See if it starts from the Xbox app."));
         }
     }
     else if (state == State::Waiting)
@@ -1542,7 +1542,7 @@ void Tick()
             {
                 lateAttachPid = 0;
                 Busy(State::Idle);
-                Status(Lang::T(L"OriginXが動き始めたか確認できませんでした。ログを開いて確認してください。", L"Could not confirm that OriginX started. Open the logs."));
+                Status(Lang::T(L"OriginX が動いていないようです。ゲームを閉じて、もう一度起動してください。", L"OriginX does not seem to be running. Close the game and launch again."));
             }
             return;
         }
@@ -1559,7 +1559,7 @@ void Tick()
         if (GetTickCount64() - startedAt > 120000)
         {
             Busy(State::Idle);
-            Status(Lang::T(L"OriginXが動き始めたか確認できませんでした。ゲームのログとWindowsの必要な部品を確認してください。\r\nゲーム起動後に「適用して起動」を押すと、もう一度確認します。", L"Could not confirm that OriginX started. Check the game log and the Windows components it needs.\r\nAfter the game starts, press \"Apply & Launch\" to check again."));
+            Status(Lang::T(L"OriginX が動いていないようです。\r\nゲームを開いたまま「適用して起動」を押すと、もう一度調べます。", L"OriginX does not seem to be running.\r\nWith the game open, press \"Apply & Launch\" to check again."));
         }
     }
 }
@@ -1827,7 +1827,7 @@ bool FindInstalledGame(bool quiet)
             ResolveGame(candidate, selected.target);
             SetWindowTextW(GetDlgItem(window, Game), candidate.c_str());
             Status(Lang::T(L"本体を自動検出しました:\r\n", L"Found the game automatically:\r\n") + candidate.wstring() +
-                   Lang::T(L"\r\n「適用して起動」で導入先を確認して起動します。", L"\r\n\"Apply & Launch\" checks the install location and launches."));
+                   Lang::T(L"\r\n「適用して起動」を押すと始まります。", L"\r\nPress \"Apply & Launch\" to start."));
             return true;
         }
         catch (const std::exception& error)
@@ -1842,7 +1842,7 @@ bool FindInstalledGame(bool quiet)
                     ResolveGame(candidate, selected.target, false);
                     SetWindowTextW(GetDlgItem(window, Game), candidate.c_str());
                     Status(Lang::T(L"保護されたXbox版の本体を検出しました:\r\n", L"Found the protected Xbox game:\r\n") + candidate.wstring() +
-                           Lang::T(L"\r\n本体は変更せず、起動後にOriginXを読み込みます。「適用して起動」を押してください。", L"\r\nThe game is not modified; OriginX is loaded after it starts. Press \"Apply & Launch\"."));
+                           Lang::T(L"\r\nゲーム本体は変えません。「適用して起動」を押してください。", L"\r\nThe game itself is not changed. Press \"Apply & Launch\"."));
                     return true;
                 }
                 catch (const std::exception& inner) { lastError = inner.what(); }
@@ -1851,8 +1851,8 @@ bool FindInstalledGame(bool quiet)
     }
     if (!quiet)
     {
-        std::wstring message = L"Minecraft " + Wide(selected.target.id) + Lang::T(L"の本体を自動検出できませんでした。", L": could not find the game automatically.");
-        if (checked) message += Lang::T(L"\r\n見つかった本体の確認結果: ", L"\r\nResults for the games found: ") + Wide(lastError);
+        std::wstring message = L"Minecraft " + Wide(selected.target.id) + Lang::T(L"が見つかりませんでした。", L": could not find the game automatically.");
+        if (checked) message += Lang::T(L"\r\n見つけた物を調べた結果: ", L"\r\nResults for the games found: ") + Wide(lastError);
         else message += Lang::T(L"\r\nXboxGamesフォルダーや起動中のMinecraftが見つかりません。「選択…」で指定してください。\r\n確認した場所:\r\n", L"\r\nNo XboxGames folder or running Minecraft was found. Set it with \"Select…\".\r\nPlaces checked:\r\n") +
                         (searchReport.empty() ? std::wstring(Lang::T(L"(なし)", L"(none)")) : searchReport);
         Status(message);
@@ -1880,7 +1880,7 @@ void SelectVersion()
     // the install that matches the selected version. A found install is validated for it.
     const bool detected = selected.available && !fs::is_regular_file(managed) && FindInstalledGame(true);
     if (!detected)
-        Status(selected.available ? Lang::T(L"選択した版の本体を準備して起動できます。OriginXは自動で取得して確認します。", L"You can prepare and launch the chosen version. OriginX is fetched and checked automatically.") : Wide(selected.reason));
+        Status(selected.available ? Lang::T(L"この版で起動できます。", L"This version is ready to launch.") : Wide(selected.reason));
 }
 
 void RefreshVersions(const std::string& preferred)
@@ -1943,7 +1943,7 @@ void ImportFolder()
             return;
         }
     Status(L"Minecraft " + Wide(id) + Lang::T(L"を追加しました:\r\n", L" added:\r\n") + game.wstring() +
-           Lang::T(L"\r\nOriginXはこの版にまだ対応していません。対応版が出ると一覧に追加されます。", L"\r\nOriginX does not support this version yet. It is added to the list once supported."));
+           Lang::T(L"\r\nOriginX はこの版でまだ使えません。使えるようになると一覧に出ます。", L"\r\nOriginX does not support this version yet. It is added to the list once supported."));
     Refresh();
 }
 
@@ -2255,7 +2255,7 @@ void StartSwitch(const std::string& id, bool launchAfter, bool confirmed)
         return item.target.id == id;
     });
     if (release == catalog.releases.end() || !ClientVersionSelectable(id, release->available))
-        throw std::runtime_error(Lang::T("この版はOriginX未対応のため、インストール・切替できません。対応済みの26.45以降を選んでください。", "OriginX does not support this version, so it cannot be installed or switched to. Choose a supported version, 26.45 or later."));
+        throw std::runtime_error(Lang::T("この版では OriginX がまだ使えないので、選べません。対応済みの26.45以降を選んでください。", "OriginX does not work on this version yet, so it cannot be chosen. Choose a supported version, 26.45 or later."));
     const auto links = versionLinks.find(id);
     Save(); // keep the previous selection until Windows confirms the requested version
     const auto folder = privateDirectory / "cache" / "game-switch";
@@ -2766,7 +2766,7 @@ void BuildUi()
             if (cached.sequence < catalog.sequence) { std::error_code ignored; fs::remove(privateDirectory / "catalog.json", ignored); }
             else { CheckAdvance(catalog, cached); catalog = std::move(cached); }
         }
-        catch (const std::exception& error) { Status(Lang::T(L"保存済み一覧を使用できません: ", L"Cannot use the saved list: ") + Wide(error.what())); }
+        catch (const std::exception& error) { Status(Lang::T(L"前に受け取った一覧を使えません: ", L"Cannot use the saved list: ") + Wide(error.what())); }
     }
     std::string preferred = "26.51.1";
     if (fs::exists(privateDirectory / "launcher.json"))
@@ -4193,7 +4193,7 @@ void DrawVersions(HDC dc)
     std::vector<std::string> unsupported;
     const auto list = VersionList(&unsupported);
     ClampVersionScroll(list.size());
-    if (list.empty()) Txt(dc, Lang::T(L"バージョン一覧を取得しています…", L"Fetching the version list…"), MR(332, 92, 700, 40), font, ColMuted);
+    if (list.empty()) Txt(dc, Lang::T(L"バージョンの一覧を読み込んでいます…", L"Loading the version list…"), MR(332, 92, 700, 40), font, ColMuted);
     std::string newest;
     for (const auto& row : list) if (newest.empty() || CompareVersionIds(row.id, newest) > 0) newest = row.id;
     const bool idle = state == State::Idle;
@@ -4265,7 +4265,7 @@ void DrawVersions(HDC dc)
     SmoothBox(dc, box, Sc(12), RGB(20, 25, 37), RGB(33, 41, 58), true);
     Txt(dc, Lang::T(L"通常起動も切り替える", L"Switch the normal launch too"), MR(350, 524, 640, 26), titleFont, ColText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     Txt(dc, syncNormal ? Lang::T(L"Launch と版の選択で、Windows の通常起動の版も合わせます。", L"Launch and choosing a version also change Windows' normal-launch version.")
-                       : Lang::T(L"Windows の通常起動の版は変えません（この PC に無い版だけ、確認のあと入れます）。", L"Windows' normal-launch version is not changed (only a missing version is installed, after asking)."),
+                       : Lang::T(L"いつもの Minecraft の版は変わりません。", L"Your usual Minecraft version stays as it is."),
         MR(350, 550, 660, 24), smallFont, ColMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     DrawSyncSwitch(dc);
 }
@@ -4323,7 +4323,7 @@ void DrawGeneral(HDC dc)
     Txt(dc, Lang::T(L"LeviLauncherなどで入れた版のフォルダーを追加すると、Version の一覧に出ます。", L"Add a version folder installed with LeviLauncher or similar to show it in the Version list."), MR(328, 228, 540, 44), smallFont, ColMuted, wrap);
     Divider(dc, 286);
     Txt(dc, L"Updates", MR(328, 306, 500, 28), boldFont, ColText);
-    Txt(dc, Lang::T(L"対応しているMinecraftの版とOriginXの更新を確認します（起動時にも自動で確認）。", L"Checks the supported Minecraft versions and OriginX updates (also checked at startup)."), MR(328, 336, 540, 44), smallFont, ColMuted, wrap);
+    Txt(dc, Lang::T(L"新しい版があるか調べます。ランチャーを開いた時にも調べています。", L"Looks for new versions. The launcher also does this when it opens."), MR(328, 336, 540, 44), smallFont, ColMuted, wrap);
     Divider(dc, 394);
     Txt(dc, L"Help", MR(328, 414, 500, 28), boldFont, ColText);
     Txt(dc, Lang::T(L"使い方と、ゲームに必要なWindowsの部品。", L"How to use it, and the Windows components the game needs."), MR(328, 444, 540, 44), smallFont, ColMuted, wrap);
@@ -4472,7 +4472,7 @@ void LaunchIfChecked()
     if (offerRunning || (held && offer != Offer::None && !offerDone))
     {
         launchClickAt = 0;
-        Status(Lang::T(L"アップデートがあるため、起動を止めました。更新してから起動してください。", L"Launch stopped: an update is available. Update first, then launch."));
+        Status(Lang::T(L"アップデートがあります。先に更新してください。", L"There is an update. Update first, then launch."));
         return;
     }
     if (!selected.available) throw std::runtime_error(selected.reason);
@@ -4577,8 +4577,8 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             Busy(State::Idle);
             if (result->error.empty()) { catalog = std::move(result->catalog); channelOnlyIds.clear(); replacedStable.clear(); MergeChannelVersions(); }
             RefreshVersions(selected.target.id);
-            Status(result->error.empty() ? Lang::T(L"更新一覧を確認しました。版を選んで起動してください。", L"Checked the update list. Choose a version and launch.") :
-                Lang::T(L"保存済み一覧を使用します。", L"Using the saved list.") + Wide(result->error));
+            Status(result->error.empty() ? Lang::T(L"版を選んで Launch を押してください。", L"Choose a version and press Launch.") :
+                Lang::T(L"つながらないので、前に受け取った一覧を使います。", L"Offline: using the list from last time.") + Wide(result->error));
             UpdateAnswer(UpdateCheck::List, result->error.empty());
             if (offerRunning && offer == Offer::Launcher && !readyLauncher.empty()) { InstallReadyLauncher(); return 0; }
             LaunchIfChecked();
@@ -4594,7 +4594,7 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
                 versionLinks = std::move(result->links);
                 versionDbNote = Lang::T(L"最新", L"up to date");
             }
-            else if (publishedVersions.empty()) versionDbNote = Lang::T(L"取得できません: ", L"Cannot get: ") + Wide(result->error);
+            else if (publishedVersions.empty()) versionDbNote = Lang::T(L"受け取れませんでした: ", L"Cannot get: ") + Wide(result->error);
             SyncVersionCards();
             return 0;
         }
@@ -4813,7 +4813,7 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
                         const auto row = versionFamilies[familyIndex].rows[static_cast<size_t>(choice)];
                         if (!ClientVersionSelectable(row.id, row.supported))
                         {
-                            Status(Lang::T(L"この版はOriginX未対応のため、インストール・切替できません。", L"OriginX does not support this version, so it cannot be installed or switched to."));
+                            Status(Lang::T(L"この版では OriginX がまだ使えないので、選べません。", L"OriginX does not work on this version yet, so it cannot be chosen."));
                             SendMessageW(control, CB_SETCURSEL, VersionCardChoice(versionFamilies[familyIndex]), 0);
                             Refresh();
                         }
@@ -5024,7 +5024,7 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
                     const VersionRow row = list[index];
                     if (row.id == selected.target.id || row.id == switchingId) return 0;
                     if (!ClientVersionSelectable(row.id, row.supported))
-                        Status(Lang::T(L"この版はOriginX未対応のため、インストール・切替できません。", L"OriginX does not support this version, so it cannot be installed or switched to."));
+                        Status(Lang::T(L"この版では OriginX がまだ使えないので、選べません。", L"OriginX does not work on this version yet, so it cannot be chosen."));
                     else
                     {
                         try { SelectUserVersion(row.id); }
@@ -5126,7 +5126,7 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             if (closeAfterLaunch && state != State::Idle) return 0;
             if (state == State::Installing || state == State::Preparing || state == State::Checking || state == State::Fetching)
             {
-                Status(Lang::T(L"ゲームとローダーの準備が終わるまで、この画面を開いたままにしてください。", L"Keep this window open until the game and loader are ready."));
+                Status(Lang::T(L"準備が終わるまで、この画面を閉じないでください。", L"Keep this window open until it is ready."));
                 return 0;
             }
             DestroyWindow(handle);
@@ -5152,7 +5152,7 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
     catch (const std::exception& error)
     {
         if (state != State::Installing && state != State::Switching) Busy(State::Idle);
-        Status(Lang::T(L"処理できませんでした:\r\n", L"Could not process it:\r\n") + Wide(error.what()) + Lang::T(L"\r\n初回の準備と選択したファイルを確認してください。", L"\r\nCheck the first-time setup and the chosen files."));
+        Status(Lang::T(L"うまくいきませんでした:\r\n", L"That did not work:\r\n") + Wide(error.what()) + Lang::T(L"\r\n選んだファイルが合っているか見てください。", L"\r\nSee if you chose the right files."));
     }
     return DefWindowProcW(handle, message, wParam, lParam);
 }

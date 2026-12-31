@@ -21,7 +21,7 @@ int main()
     assert(reapply.CanTry(100));
     reapply.Tried(100);
     assert(!reapply.CanTry(99)); // clock rollback cannot bypass the interval
-    for (unsigned cape = 0; cape <= 8; ++cape) {
+    for (unsigned cape = 0; cape <= 12; ++cape) {
         assert(KnownCape(cape));
         const std::string selection = "MyClient_12345678_slim" + (cape ? "_c" + std::to_string(cape) : "");
         assert(MatchesSelection(InstanceId(selection, 1957), selection));
@@ -29,7 +29,7 @@ int main()
         assert(SameSkinPicture(InstanceId(selection, 7), InstanceId(selection, 8)));
         assert(SameSkinPicture(InstanceId(selection, 7), InstanceId("MyClient_12345678_slim", 8)));
     }
-    assert(!KnownCape(9));
+    assert(!KnownCape(13));
     assert(!SameSkinPicture(InstanceId("MyClient_1_slim", 7), InstanceId("MyClient_2_slim_c2", 8)));
     assert(!SameSkinPicture(InstanceId("MyClient_1", 7), InstanceId("MyClient_1_slim", 8)));
     assert(!SameSkinPicture("", ""));
@@ -109,7 +109,7 @@ int main()
     assert(UsableRequest(appearance));
     appearance.capeId = 4;   // Creator (v3 capes: 1..4)
     assert(UsableRequest(appearance));
-    appearance.capeId = 9;
+    appearance.capeId = 13;
     assert(!UsableRequest(appearance));
     assert(KnownCape(6) && KnownCape(0) && KnownCape(7) && KnownCape(8));   // review C3: the chosen cape 3 / 4 is read back as it is
     assert(offsetof(Request, rgba) == 104); // legacy saved skin header remains readable

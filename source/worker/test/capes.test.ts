@@ -5,17 +5,17 @@ import { channelAccess } from "../src/status";
 describe("capesFor", () => {
   it("gives nothing to non-members, Standard to members, and one cape per cape role", () => {
     expect(capesFor({ verified: false, founder: true, supporterCape: true, creator: true })).toEqual([]);
-    expect(capesFor({ verified: true, founder: false, supporterCape: false, creator: false })).toEqual([2]);
-    expect(capesFor({ verified: true, founder: true, supporterCape: true, creator: true })).toEqual([1, 2, 3, 4]);
-    expect(capesFor({ verified: true, founder: false, supporterCape: true, creator: false })).toEqual([2, 3]);
-    expect(capesFor({ verified: true, founder: false, supporterCape: false, creator: false, moderator: true })).toEqual([2, 5, 6]);
+    expect(capesFor({ verified: true, founder: false, supporterCape: false, creator: false })).toEqual([2, 9, 10, 11, 12]);
+    expect(capesFor({ verified: true, founder: true, supporterCape: true, creator: true })).toEqual([1, 2, 3, 4, 9, 10, 11, 12]);
+    expect(capesFor({ verified: true, founder: false, supporterCape: true, creator: false })).toEqual([2, 3, 9, 10, 11, 12]);
+    expect(capesFor({ verified: true, founder: false, supporterCape: false, creator: false, moderator: true })).toEqual([2, 5, 6, 9, 10, 11, 12]);
     expect(capesFor({ verified: false, founder: false, supporterCape: false, creator: false, moderator: true })).toEqual([]);
   });
   it("gives Partner and Developer independently to members only", () => {
     const member = { verified: true, founder: false, supporterCape: false, creator: false };
-    expect(capesFor({ ...member, partner: true })).toEqual([2, 7]);
-    expect(capesFor({ ...member, developer: true })).toEqual([2, 8]);
-    expect(capesFor({ ...member, partner: true, developer: true })).toEqual([2, 7, 8]);
+    expect(capesFor({ ...member, partner: true })).toEqual([2, 7, 9, 10, 11, 12]);
+    expect(capesFor({ ...member, developer: true })).toEqual([2, 8, 9, 10, 11, 12]);
+    expect(capesFor({ ...member, partner: true, developer: true })).toEqual([2, 7, 8, 9, 10, 11, 12]);
     expect(capesFor({ ...member, verified: false, partner: true, developer: true })).toEqual([]);
   });
   it("lets creators who are members into early", () => {

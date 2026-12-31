@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <sstream>
 #include <functional>
+#include <memory>
 #include "launcher/PidOption.h"
 #include "SkinChannel.h"
 #include "SkinLibrary.h"
@@ -61,6 +62,7 @@
 #include "OverlayAlpha.h"
 #include "DeferredSave.h"
 #include "CardMotion.h"
+#include "CapeFan.h"
 #include "MenuMotion.h"
 #include "MenuPlace.h"
 #include "SmoothScroll.h"
@@ -606,7 +608,7 @@ bool replayBarMode = false;
 ReplayMouse::Latch replayMouse;
 int64_t replayScrubMs = -1;   // the progress line is held: the time under the mouse, -1 = not held
 int replayBarHot = -1;       // the button under the mouse, in the order of ReplayBarButtons
-uint64_t replayBarClickSeenAt = 0;   // the overlay got the bar click as a message (the polling fallback skips it)
+ReplayMouse::Clicks replayBarClicks;   // a press on the bar or in the editor counts once: as a message or by polling
 // A key the bar does not use, pressed while the bar had the keyboard (Esc, T, F5...): the game gets it back
 // (review 2026-11-12: from the eyes the game never saw Esc or the chat key). The bar steps aside for a moment.
 int replayBarForwardKey = 0;
@@ -8733,7 +8735,7 @@ int featureScrollRow = 0;
 // Smooth scrolling of the module list and the settings pages (2026-12-22, SmoothScroll.h): featureScrollRow /
 // glassRowScroll is the row the wheel asked for; what shows follows it by a spring. While it moves, the rows are
 // drawn once into a strip and only that is moved (DrawMenuScrollFrame). Anything else that sets the row jumps.
-enum class ScrollPage { None, List, Rows };
+enum class ScrollPage { None, List, Rows, Capes };   // Capes: the Cape tab's fan (DrawCapeFanFrame)
 struct MenuScroll
 {
     ScrollPage page = ScrollPage::None;
@@ -8746,6 +8748,9 @@ SmoothScroll::Wheel menuWheel;
 bool scrollStripDrawing = false;   // rows are being drawn for the strip: switches at rest
 void StopMenuScroll();
 bool MenuScrolling() { return menuScroll.page != ScrollPage::None; }
+// The Cape tab's fan (CapeFan.h): which place is in the middle, and which one it goes to (not wrapped round).
+double capeFanAt = 0, capeFanTarget = 0;
+double capeFanOpened = -1e9;   // ToastClockMs() when it began to unfold
 
 // The module's own line icon (ModuleIcons.h, from tools/module_icons.json).
 const ModuleIcons::Icon* ModuleIconOf(DetailFeature f)
@@ -9395,7 +9400,7 @@ void PollReplayJoin()
     {
         static ReplayLeave leave;
         const ReplayPlayer::Status st = ReplayPlayer::Get();
-        const bool showing = st.phase == ReplayPlayer::Phase::Playing || st.phase == ReplayPlayer::Phase::Finished;
+        const bool showing = st.inWorld && (st.phase == ReplayPlayer::Phase::Playing || st.phase == ReplayPlayer::Phase::Finished);   // not while it loads
         if (leave.Left(true, showing, st.rewinding, MinecraftDataProvider::IsInWorld(), MinecraftDataProvider::IsOutOfWorld(), title == 1, GetTickCount64()))
         {
             HomeReplayDiag("Replay: the game is out of the replay's world, stopped");
@@ -9526,7 +9531,7 @@ void DrawReplayTimeline(HDC hdc, int w, int h)
     button(l.time, clock, false);
     button(l.fwd5, L"+5", false); button(l.fwd15, L"+15", false);
     button(l.speed, ReplaySpeedText(st.speed), false);
-    button(l.camera, st.freeCamera ? L"Free cam" : L"Eyes view", false);
+    button(l.camera, st.freeCamera ? L"Eyes view" : L"Free cam", false);   // what a press leads to (author, 2026-12-30)
     button(l.edit, L"Edit", false);
     button(l.exit, L"Exit", true);
     DrawTextSimple(hdc, l.bar.left + 16, l.bar.bottom - 24,
@@ -10103,8 +10108,9 @@ void TickExport()
         const bool atStart = settled && (st.positionMs > part.startMs ? st.positionMs - part.startMs : part.startMs - st.positionMs) <= 1;
         if (!atStart) { exportRun.settledSince = 0; return; }
         if (!exportRun.settledSince) exportRun.settledSince = now;
-        // After a reconnect the world loads again: give it time before the first frame (review 2026-11-12).
-        if (now - exportRun.settledSince < (exportRun.sawRewind ? 3000u : 200u)) { exportRun.waitingSince = now; return; }
+        // After a reconnect the world loads again: give it time before the first frame (review 2026-11-12). Connected all along,
+        // the game still asks for ground it has let go of.
+        if (now - exportRun.settledSince < (exportRun.sawRewind ? 3000u : 1000u)) { exportRun.waitingSince = now; return; }
         if (s.dllExportId != exportRun.id || s.state != MyClientReplayVideo::Running) return;   // the DLL has not opened the file yet
     }
         exportRun.phase = Phase::Capturing;
@@ -15383,7 +15389,7 @@ std::vector<GlassSetting> GlassSettings()
     case DetailFeature::JavaChat:
         rows.push_back(InfoSetting(L"Status", []() {
             if (javaChatEnabled && MinecraftDataProvider::JavaChatAvailability() == 0)
-                return std::wstring(Lang::T(L"使用不可：この環境では利用できません。標準チャットを維持します。", L"Unavailable: cannot be used here. Keeping the standard chat."));
+                return std::wstring(Lang::T(L"ここでは使えません。いつものチャットのままです。", L"Cannot be used here. The chat stays as it is."));
             return !javaChatEnabled ? (MinecraftDataProvider::JavaChatReady() ? std::wstring(Lang::T(L"OFF要求済み・反映待ち", L"OFF requested, waiting for apply")) : std::wstring(L"Off")) : MinecraftDataProvider::JavaChatReady() ?
                 std::wstring(Lang::T(L"標準欄を置換", L"Replacing the standard box")) : std::wstring(Lang::T(L"準備待ち・標準表示を維持", L"Waiting, keeping the standard display"));
         }));
@@ -16840,10 +16846,18 @@ struct ScrollStrip
 } scrollStrip;
 
 int MenuScrollPageId() { return (int)selectedCategory << 16 | (int)detailFeature; }
-int MenuScrollTarget() { return menuScroll.page == ScrollPage::List ? featureScrollRow : glassRowScroll; }
+double MenuScrollTarget() { return menuScroll.page == ScrollPage::Capes ? capeFanTarget : menuScroll.page == ScrollPage::List ? featureScrollRow : glassRowScroll; }
+void ForgetCapeStage();
+bool CapeFanShown();
+bool DrawCapeFanFrame(int w, int h);
 
 void StopMenuScroll()
 {
+    if (menuScroll.page == ScrollPage::Capes)
+    {
+        capeFanAt = capeFanTarget = CapeFan::Slot(capeFanTarget, ClosetLayout::Capes);
+        ForgetCapeStage();
+    }
     menuScroll.page = ScrollPage::None;
     menuScroll.spring = {};
     scrollStrip = ScrollStrip{};
@@ -16858,6 +16872,12 @@ void MenuScrollFullFrame()
     scrollStrip.valid = false;
     menuScroll.spring.Step(MenuScrollTarget(), now - menuScroll.at);
     menuScroll.at = now;
+    if (menuScroll.page == ScrollPage::Capes)
+    {
+        ForgetCapeStage();
+        if (!CapeFanShown() || (!menuScroll.spring.moving && now - capeFanOpened >= CapeFan::SpreadMs)) StopMenuScroll();
+        return;
+    }
     if (menuScroll.page == ScrollPage::Rows || !menuScroll.spring.moving) StopMenuScroll();
 }
 
@@ -16994,73 +17014,86 @@ bool PrepareScrollStrip(const GlassLayout& g, int w, int h)
     return true;
 }
 
-// Draws row k of the page into the strip, finished like the whole menu's picture (round corners, text edges).
-void DrawScrollStripRow(const GlassLayout& g, const GlassColors& c, int k)
+// Draws with the menu's own code on a small picture (rows 0..height, as wide as the window) instead of the window's, and
+// finishes it like the whole menu's (round corners, text edges). The pixels stay until the next call; null = no memory.
+template <class Draw>
+const uint32_t* DrawAside(int width, int height, std::vector<OverlayAlpha::Kept>& kept, Draw draw)
 {
-    ScrollStrip& t = scrollStrip;
-    if (k < 0 || k >= (int)t.ready.size() || t.ready[k]) return;
-    t.ready[k] = 1;
     static HDC dc = nullptr;
     static HBITMAP bitmap = nullptr;
     static uint32_t* bits = nullptr;
     static int w = 0, h = 0;
-    const int height = t.drawH[k];
     if (!dc) dc = CreateCompatibleDC(nullptr);
-    if (!bitmap || w != t.viewW || h < height)
+    if (!bitmap || w != width || h < height)
     {
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = t.viewW;
+        info.bmiHeader.biWidth = width;
         info.bmiHeader.biHeight = -std::max(height, h);
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB;
         void* pixels = nullptr;
         HBITMAP made = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
-        if (!made) return;
+        if (!made) return nullptr;
         SelectObject(dc, made);
         if (bitmap) DeleteObject(bitmap);
         bitmap = made; bits = static_cast<uint32_t*>(pixels);
-        h = std::max(height, h); w = t.viewW;
+        h = std::max(height, h); w = width;
     }
-    // Drawn with the menu's own code, on this small picture instead of the window's.
     const HDC keepDc = smoothDc;
     uint32_t* const keepBits = smoothBits;
     const int keepW = smoothW, keepH = smoothH;
     std::vector<OverlayAlpha::Translucent> rects;
     std::vector<OverlayAlpha::Glass> shapes;
     std::vector<OverlayAlpha::Ink> inks;
-    std::vector<OverlayAlpha::Kept> kept;
+    kept.clear();
     rects.swap(translucentRects); shapes.swap(glassShapes); inks.swap(textInks); kept.swap(menuKept);
     smoothDc = dc; smoothBits = bits; smoothW = w; smoothH = height;
-    scrollStripDrawing = true;
-    GlassBox(dc, RECT{0, 0, w, height}, 0, c.panel, 255);
-    GlassLayout at = g;   // the row at the top of the small picture
-    at.y = 0;
-    if (menuScroll.page == ScrollPage::List)
-    {
-        const std::vector<DetailFeature> list = GlassFeatures();
-        const int pinned = ListPinnedCount();
-        for (int pos = 0; pos < (int)list.size(); pos++)
-            if (ListRowOf(pos, pinned) == k)
-                DrawModTile(dc, at, c, ListTileRectAt(at, pos, 0), list[pos], false);
-    }
-    else
-    {
-        const auto card = [&](int n) { return n >= 0 && n < (int)t.rows.size() && t.rows[n].kind != GlassRowKind::Header; };
-        const RECT row = at.R(glassMainX, 0, glassMainR - glassMainX, GlassRowPitch(t.rows[k]) - kGlassRowGap);
-        const bool side = glassSidePanel;
-        glassSidePanel = true;
-        DrawGlassRow(dc, at, c, t.rows[k], RECT{row.left, 0, row.right, height}, !card(k - 1), !card(k + 1));
-        glassSidePanel = side;
-    }
+    GlassBox(dc, RECT{0, 0, w, height}, 0, GlassTheme().panel, 255);
+    draw(dc);
     GdiFlush();
     OverlayAlpha::Convert(bits, w, height, translucentRects);
     OverlayAlpha::SoftenInk(bits, w, height, translucentRects, textInks);
     OverlayAlpha::SmoothGlass(bits, w, height, glassShapes);
-    scrollStripDrawing = false;
     smoothDc = keepDc; smoothBits = keepBits; smoothW = keepW; smoothH = keepH;
     rects.swap(translucentRects); shapes.swap(glassShapes); inks.swap(textInks); kept.swap(menuKept);
+    return bits;
+}
+
+// Draws row k of the page into the strip.
+void DrawScrollStripRow(const GlassLayout& g, const GlassColors& c, int k)
+{
+    ScrollStrip& t = scrollStrip;
+    if (k < 0 || k >= (int)t.ready.size() || t.ready[k]) return;
+    t.ready[k] = 1;
+    const int w = t.viewW, height = t.drawH[k];
+    std::vector<OverlayAlpha::Kept> kept;
+    const uint32_t* bits = DrawAside(w, height, kept, [&](HDC dc)
+    {
+        scrollStripDrawing = true;
+        GlassLayout at = g;   // the row at the top of the small picture
+        at.y = 0;
+        if (menuScroll.page == ScrollPage::List)
+        {
+            const std::vector<DetailFeature> list = GlassFeatures();
+            const int pinned = ListPinnedCount();
+            for (int pos = 0; pos < (int)list.size(); pos++)
+                if (ListRowOf(pos, pinned) == k)
+                    DrawModTile(dc, at, c, ListTileRectAt(at, pos, 0), list[pos], false);
+        }
+        else
+        {
+            const auto card = [&](int n) { return n >= 0 && n < (int)t.rows.size() && t.rows[n].kind != GlassRowKind::Header; };
+            const RECT row = at.R(glassMainX, 0, glassMainR - glassMainX, GlassRowPitch(t.rows[k]) - kGlassRowGap);
+            const bool side = glassSidePanel;
+            glassSidePanel = true;
+            DrawGlassRow(dc, at, c, t.rows[k], RECT{row.left, 0, row.right, height}, !card(k - 1), !card(k + 1));
+            glassSidePanel = side;
+        }
+        scrollStripDrawing = false;
+    });
+    if (!bits) return;
     for (auto& r : kept) { r.top += t.drawAt[k]; r.bottom += t.drawAt[k]; t.kept.push_back(r); }
     for (int y = 0; y < height && t.drawAt[k] + y < t.height; y++)
         std::copy_n(bits + (size_t)y * w + t.left, t.width, t.px.data() + (size_t)(t.drawAt[k] + y) * t.width);
@@ -17086,6 +17119,7 @@ int MenuScrollClickShift(const GlassLayout& g, int my)
 // One frame of the scroll, straight into the picture the game shows. False = a whole menu frame is needed.
 bool DrawMenuScrollFrame(int w, int h)
 {
+    if (menuScroll.page == ScrollPage::Capes) return DrawCapeFanFrame(w, h);
     ScrollStrip& t = scrollStrip;
     const double start = ToastClockMs();
     const GlassColors c = GlassTheme();
@@ -17531,17 +17565,18 @@ void OpenHomeItem(HomeItem item);   // defined with OpenMenu / OpenHudEditor bel
 std::vector<SkinLibrary::Entry> closetSkins;
 int closetTab = 0; // Independent Closet sections: skins / capes.
 bool closetAskingCape = false;
-const std::vector<uint8_t>& ClosetCapePixels(uint32_t id)
+// The picture the game gets; `face`: the outside alone, at the design's full size (CapeLibrary::FaceWidth x FaceHeight).
+const std::vector<uint8_t>& ClosetCapePixels(uint32_t id, bool face = false)
 {
-    static std::vector<uint8_t> images[CapeLibrary::MaxId + 1];
+    static std::vector<uint8_t> images[CapeLibrary::MaxId + 1], faces[CapeLibrary::MaxId + 1];
     static bool loaded[CapeLibrary::MaxId + 1] = {};
     static std::mutex loading;   // the Closet (UI thread) and CapeService (its own thread) both ask (review I4)
     std::lock_guard lock(loading);
     if (id > 0 && id <= CapeLibrary::MaxId && !loaded[id]) {
         loaded[id] = true;
-        CapeLibrary::Load(id, images[id]);
+        CapeLibrary::Load(id, images[id], faces[id]);
     }
-    return images[id <= CapeLibrary::MaxId ? id : 0];
+    return (face ? faces : images)[id <= CapeLibrary::MaxId ? id : 0];
 }
 
 // --- OriginX capes between OriginX users (docs/superpowers/specs/2026-11-12-capes-design.md) -----------------
@@ -17551,7 +17586,8 @@ const std::vector<uint8_t>& ClosetCapePixels(uint32_t id)
 // The cape pictures go to %LOCALAPPDATA%\MyClient\capes\<id>.rgba (MyClientSkin::CapeWidth x CapeHeight RGBA) for the DLL.
 namespace CapeService {
 std::mutex mutex;
-std::vector<uint32_t> owned{2};   // capes this account may wear (Standard until the Worker says more)
+const std::vector<uint32_t> everyones{2, 9, 10, 11, 12};   // the capes of every member
+std::vector<uint32_t> owned = everyones;   // capes this account may wear (these until the Worker says more)
 bool loggedIn = false;
 std::atomic<bool> marksDenied{false};   // the Worker said: not a member (or the login ended)
 
@@ -17617,7 +17653,7 @@ void Run()
         if (!CapeClient::EndsLogin(status)) return false;
         marksDenied.store(true);
         clearAnswer();
-        std::lock_guard g(mutex); owned = {2}; loggedIn = false; return true;
+        std::lock_guard g(mutex); owned = everyones; loggedIn = false; return true;
     };
     for (;;) {
         bool changed;
@@ -17635,9 +17671,9 @@ void Run()
             clearAnswer(); askedAt.clear(); registered.clear();
             statusAt = registerFailedAt = lookupFailedAt = 0;
             previousToken = token;
-            { std::lock_guard g(mutex); loggedIn = false; owned = {2}; }
+            { std::lock_guard g(mutex); loggedIn = false; owned = everyones; }
         }
-        if (token.empty()) { clearAnswer(); std::lock_guard g(mutex); owned = {2}; loggedIn = false; continue; }
+        if (token.empty()) { clearAnswer(); std::lock_guard g(mutex); owned = everyones; loggedIn = false; continue; }
         if (!statusAt || now - statusAt > 5 * 60 * 1000) {
             statusAt = now;
             int status = 0; std::string answer; std::vector<uint32_t> capes;
@@ -17649,8 +17685,8 @@ void Run()
                     profile["roles"].is_object() && profile["roles"].contains("verified") &&
                     profile["roles"]["verified"] == true;
                 if (status == 200 || status == 401) marksDenied.store(!verified);
-                if (status == 200 && CapeClient::ParseOwned(answer, capes)) owned = capes.empty() ? std::vector<uint32_t>{2} : capes;
-                if (status == 401) { owned = {2}; clearAnswer(); }
+                if (status == 200 && CapeClient::ParseOwned(answer, capes)) owned = capes.empty() ? everyones : capes;
+                if (status == 401) { owned = everyones; clearAnswer(); }
             }
         }
         if (!loggedIn) continue;
@@ -17774,10 +17810,9 @@ RECT ClosetRefreshRect(const GlassLayout& g) { return g.R(kClosetButtonsR - 110 
 RECT ClosetOwnRect(const GlassLayout& g) { return g.R(kClosetButtonsR - 110 - 8 - 84 - 8 - 96, kChipY, 96, 34); }
 RECT ClosetTabRect(const GlassLayout& g, int tab) { return g.R(kClosetX + tab * 94, 76, 86, 30); }
 // None (0, your own cape), Member (2), Founder (1), Patron (3), Creator (4), Moderator (5), Nebula (6), Partner (7),
-// Developer (8): everyone sees them all, with a padlock on those they do not have (author 2026-12-29).
+// Developer (8), Eclipse, Aurora, Royal, Crimson (9..12, every member's): everyone sees them all, with a padlock on those they do not have (author 2026-12-29).
 RECT ClosetRect(const GlassLayout& g, const ClosetLayout::Card& card) { return g.R(card.x, card.y, card.width, card.height); }
-ClosetLayout::Card ClosetCapeTile(int cape) { return ClosetLayout::CapeTile(kClosetX, kClosetR, ClosetLayout::CapeSlot(cape)); }
-RECT ClosetCapeRect(const GlassLayout& g, int cape) { return ClosetRect(g, ClosetCapeTile(cape)); }
+RECT ClosetCapeRect(const GlassLayout& g, int cape) { return ClosetRect(g, ClosetLayout::Thumb(kClosetX, kClosetR, ClosetLayout::CapeSlot(cape))); }
 RECT ClosetVisibilityRect(const GlassLayout& g, int row) { return ClosetRect(g, ClosetLayout::SwitchRow(kClosetX, kClosetR, row)); }
 void DrawClosetTabs(HDC hdc, const GlassLayout& g, const GlassColors& c)
 {
@@ -17899,13 +17934,16 @@ const std::vector<uint8_t>& DefaultSkin()
 }
 
 // `cape`: a cape picture (MyClientSkin::CapeWidth x CapeHeight RGBA) worn on the back, or none.
-void DrawSkin3D(HDC hdc, const RECT& area, const std::vector<uint8_t>& skin, uint32_t w, uint32_t h, bool slim,
-                float yawDeg, float pitchDeg, const std::vector<uint8_t>* cape = nullptr)
+// Colours the overlay treats specially: a picture must not have them (they would turn see-through).
+struct SkinTaboo { COLORREF border, panel, fill, accent; };
+SkinTaboo SkinTabooNow() { const GlassColors c = GlassTheme(); return {c.border, c.panel, c.fill, GlassAccent()}; }
+// Into width x height pixels (0x00RRGGBB); touches nothing else, so any thread may call it. Returns the solid runs.
+std::vector<RECT> TraceSkin3D(uint32_t* px, int width, int height, const RECT& area, const std::vector<uint8_t>& skin, uint32_t w, uint32_t h, bool slim,
+                              float yawDeg, float pitchDeg, const std::vector<uint8_t>* cape, const SkinTaboo& colors)
 {
+    std::vector<RECT> traced;
     if (cape && cape->size() != MyClientSkin::CapeBytes) cape = nullptr;
-    int width = 0, height = 0;
-    uint32_t* px = DibPixels(hdc, width, height);
-    if (!px || skin.empty() || w < 64 || w % 64 || (h != w && h != w / 2)) return;
+    if (!px || skin.empty() || w < 64 || w % 64 || (h != w && h != w / 2)) return traced;
     const std::vector<SkinModel::Box> boxes = SkinModel::Boxes(slim, h == w);
 
     const float yaw = yawDeg * 3.14159265f / 180, pitch = pitchDeg * 3.14159265f / 180;
@@ -17928,11 +17966,10 @@ void DrawSkin3D(HDC hdc, const RECT& area, const std::vector<uint8_t>& skin, uin
         return 0.58f + 0.42f * std::max(0.0f, wn[0] * L[0] + wn[1] * L[1] + wn[2] * L[2]);
     };
 
-    POINT o{0, 0};
-    LPtoDP(hdc, &o, 1);
+    constexpr POINT o{0, 0};
     const float areaW = (float)(area.right - area.left), areaH = (float)(area.bottom - area.top);
     const float unit = std::min(areaH / 36, areaW / 20);   // pixels per skin pixel, the same at every turn
-    if (unit < 1) return;
+    if (unit < 1) return traced;
     const float cx = area.left + o.x + areaW / 2, cy = area.top + o.y + areaH / 2;
 
     // Each box's screen box (its 8 corners turned), and all of them together.
@@ -17984,7 +18021,6 @@ void DrawSkin3D(HDC hdc, const RECT& area, const std::vector<uint8_t>& skin, uin
             toWorld(p[0], p[1], p[2], wn);
             capeLight[a][s] = 0.58f + 0.42f * std::max(0.0f, wn[0] * L[0] + wn[1] * L[1] + wn[2] * L[2]);
         }
-    const GlassColors colors = GlassTheme();
     constexpr int kSub = 2;
     // Every row stands alone: a few threads share them (the big player of the Cape tab, turned with the mouse). Each notes
     // its own solid runs; they go to KeepSolid below, on this thread.
@@ -18050,7 +18086,7 @@ void DrawSkin3D(HDC hdc, const RECT& area, const std::vector<uint8_t>& skin, uin
             if (hits * 2 < kSub * kSub) continue;   // less than half covered: leave the card
             COLORREF c = RGB(r / hits, gr / hits, bl / hits);
             // Never a colour the overlay treats specially (it would turn see-through).
-            if (c == RGB(255,0,255) || c == colors.border || c == colors.panel || c == colors.fill || c == GlassAccent() || c == kHudClear)
+            if (c == RGB(255,0,255) || c == colors.border || c == colors.panel || c == colors.fill || c == colors.accent || c == kHudClear)
                 c = RGB(GetRValue(c), GetGValue(c) ^ 1, GetBValue(c));
             px[(size_t)py * width + pxl] = ((uint32_t)GetRValue(c) << 16) | ((uint32_t)GetGValue(c) << 8) | GetBValue(c);
             if (!runs.empty() && runs.back().top == py && runs.back().right == pxl) runs.back().right++;
@@ -18066,7 +18102,17 @@ void DrawSkin3D(HDC hdc, const RECT& area, const std::vector<uint8_t>& skin, uin
     rows(0);
     for (std::thread& t : others) t.join();
     for (const std::vector<RECT>& runs : solid)
-        for (const RECT& run : runs) KeepSolid(run);
+        traced.insert(traced.end(), runs.begin(), runs.end());
+    return traced;
+}
+void DrawSkin3D(HDC hdc, const RECT& area, const std::vector<uint8_t>& skin, uint32_t w, uint32_t h, bool slim, float yawDeg, float pitchDeg)
+{
+    int width = 0, height = 0;
+    uint32_t* px = DibPixels(hdc, width, height);
+    POINT o{0, 0};
+    LPtoDP(hdc, &o, 1);
+    const RECT at{area.left + o.x, area.top + o.y, area.right + o.x, area.bottom + o.y};
+    for (const RECT& run : TraceSkin3D(px, width, height, at, skin, w, h, slim, yawDeg, pitchDeg, nullptr, SkinTabooNow())) KeepSolid(run);
 }
 
 RECT ClosetTurnCard(const GlassLayout& g) { return closetTab == 1 ? ClosetRect(g, ClosetLayout::DollCard(kClosetX)) : ClosetCardRect(g); }
@@ -18117,7 +18163,7 @@ bool FollowClosetAnswer()
     switch (state)
     {
     case State::Unsupported:
-        text = Lang::T(L"マントはクラシックスキンで試着できます。スキンを読み込んでから選び直してください。", L"Capes can be tried on with a classic skin. Load the skin, then choose again.");
+        text = Lang::T(L"マントはクラシックスキンの時だけ着られます。先にスキンを選んでください。", L"Capes only work with a classic skin. Choose a skin first.");
         closetAskedAt = 0;
         break;
     case State::Saved:
@@ -18144,10 +18190,10 @@ bool FollowClosetAnswer()
     default: closetAskedAt = 0; closetNext = nullptr; return false;   // the game is gone
     }
     if (closetAskingCape) {
-        if (state == State::Saved) text = Lang::T(L"マントの選択を保存しました。モデルの反映を待っています。", L"Saved the cape choice. Waiting for the model to update.");
-        else if (state == State::Sent) text = Lang::T(L"マントの変更を適用しました。サーバー側の設定により他の人からの見え方は異なります。", L"Applied the cape. How others see it depends on the server's settings.");
+        if (state == State::Saved) text = Lang::T(L"マントを保存しました。", L"Cape saved.");
+        else if (state == State::Sent) text = Lang::T(L"マントを変えました。", L"Cape changed.");
         else if (state == State::Failed) text = Lang::T(L"マントを変更できませんでした。", L"Could not change the cape.");
-        else if (state == State::Waiting) text = Lang::T(L"マントの反映を待っています…", L"Waiting for the cape to apply…");
+        else if (state == State::Waiting) text = Lang::T(L"マントを変えています…", L"Changing the cape…");
     }
     closetShown = state;
     if (text == closetStatus) return false;
@@ -18170,205 +18216,382 @@ bool WaitsForCloset(MinecraftDataProvider::SkinRequestState state, std::function
     return true;
 }
 
-// The outside of a cape (classic pixels x 1..10, y 1..16: the face seen from behind) at full detail, averaged
-// down to w x h. r58-test77 (author: the Closet's capes looked wrong): the card showed the inside (x 12..21), dark on
-// most capes, one sample per classic pixel. Kept per cape and size.
-void DrawClosetCapeFace(HDC hdc, uint32_t id, const std::vector<uint8_t>& pixels, int x, int y, int w, int h, bool locked)
-{
-    if (w <= 0 || h <= 0 || id > CapeLibrary::MaxId) return;
-    struct Cached { int w = 0, h = 0; bool locked = false; std::vector<uint32_t> bgra; };
-    static Cached cache[CapeLibrary::MaxId + 1];
-    Cached& c = cache[id];
-    const GlassColors theme = GlassTheme();
-    if (c.w != w || c.h != h || c.locked != locked || c.bgra.empty()) {
-        const uint32_t f = MyClientSkin::CapeWidth / MyClientSkin::ClassicCapeWidth;
-        const uint32_t sx0 = 1 * f, sy0 = 1 * f, sw = 10 * f, sh = 16 * f;
-        c.w = w; c.h = h; c.locked = locked;
-        c.bgra.assign(static_cast<size_t>(w) * h, 0);
-        for (int ty = 0; ty < h; ++ty)
-            for (int tx = 0; tx < w; ++tx) {
-                const uint32_t ax = sx0 + tx * sw / w, bx = std::max(ax + 1, sx0 + (tx + 1) * sw / w);
-                const uint32_t ay = sy0 + ty * sh / h, by = std::max(ay + 1, sy0 + (ty + 1) * sh / h);
-                uint64_t r = 0, g = 0, b = 0, a = 0, n = 0;
-                for (uint32_t yy = ay; yy < by; ++yy)
-                    for (uint32_t xx = ax; xx < bx; ++xx) {
-                        const uint8_t* p = &pixels[(static_cast<size_t>(yy) * MyClientSkin::CapeWidth + xx) * 4];
-                        r += p[0] * p[3]; g += p[1] * p[3]; b += p[2] * p[3]; a += p[3]; ++n;
-                    }
-                uint32_t v = 0;   // 0 = leave the card as it is
-                if (a * 2 >= n * 255) {
-                    COLORREF rgb = RGB(static_cast<BYTE>(r / a), static_cast<BYTE>(g / a), static_cast<BYTE>(b / a));
-                    if (locked) {   // one you do not have: dark and nearly grey, the padlock over it
-                        const int grey = (GetRValue(rgb) * 30 + GetGValue(rgb) * 59 + GetBValue(rgb) * 11) / 100;
-                        rgb = MixRgb(RGB(0,0,0), MixRgb(RGB(grey,grey,grey), rgb, 55), 38);
-                    }
-                    // The same colours DrawSkinDoll avoids (the overlay's key and the glass colours).
-                    if (rgb == RGB(255,0,255) || rgb == theme.border || rgb == theme.panel || rgb == theme.fill || rgb == GlassAccent())
-                        rgb = RGB(GetRValue(rgb), GetGValue(rgb) ^ 1, GetBValue(rgb));
-                    v = 0xff000000u | (uint32_t(GetRValue(rgb)) << 16) | (uint32_t(GetGValue(rgb)) << 8) | GetBValue(rgb);
-                }
-                c.bgra[static_cast<size_t>(ty) * w + tx] = v;
-            }
-    }
-    // Opaque runs only, so transparent parts keep the card behind them.
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(info.bmiHeader);
-    info.bmiHeader.biWidth = w;
-    info.bmiHeader.biHeight = -h;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    for (int ty = 0; ty < h; ++ty)
-        for (int tx = 0; tx < w;) {
-            if (!(c.bgra[static_cast<size_t>(ty) * w + tx] >> 24)) { ++tx; continue; }
-            int run = 1;
-            while (tx + run < w && (c.bgra[static_cast<size_t>(ty) * w + tx + run] >> 24)) ++run;
-            info.bmiHeader.biWidth = run;
-            info.bmiHeader.biHeight = -1;
-            SetDIBitsToDevice(hdc, x + tx, y + ty, run, 1, 0, 0, 0, 1, &c.bgra[static_cast<size_t>(ty) * w + tx], &info, DIB_RGB_COLORS);
-            KeepSolid(RECT{x + tx, y + ty, x + tx + run, y + ty + 1});
-            tx += run;
-        }
-}
-
 void DrawClosetChrome(HDC hdc, const GlassLayout& g, const GlassColors& c);
 
-// The cape under the mouse is tried on by the player at the left; a click wears it. -1 = none. Forgotten when the menu
-// opens again (it may open with the mouse somewhere else).
-int closetCapeHover = -1;
-ULONGLONG closetCapeHoverIn = 0;
-int ClosetCapeAt(int mx, int my)
+// The Cape tab (author 2026-12-31, look D): a fan with the chosen cape large in the middle, small ones under it in two groups.
+// A small one under the mouse, the wheel or a click brings its cape to the middle, and the player at the left tries it on; a
+// click wears it. All that moves is drawn at the monitor's rate by DrawCapeFanFrame; a whole menu frame is far too slow.
+bool CapeFanShown() { return menuOpen && GlassClosetShown() && closetTab == 1; }
+double CapeFanX() { return menuScroll.page == ScrollPage::Capes ? menuScroll.spring.x : capeFanAt; }
+int closetCapeHover = -1;   // the small one under the mouse
+double capePageSeen = -1e9; // ToastClockMs() when the tab was last drawn
+ULONGLONG capePageFor = 0;
+
+void MoveCapeFan(double target)
+{
+    if (!menuAnimation) { StopMenuScroll(); capeFanAt = capeFanTarget = CapeFan::Slot(target, ClosetLayout::Capes); fullPaintWanted = true; return; }
+    if (menuScroll.page != ScrollPage::Capes)
+    {
+        StopMenuScroll();
+        menuScroll.page = ScrollPage::Capes;
+        menuScroll.spring.Rest(capeFanAt);
+        menuScroll.spring.rate = CapeFan::SpringRate;
+        menuScroll.at = menuScroll.next = ToastClockMs();
+        menuScroll.period = MonitorFrameMs();
+    }
+    capeFanTarget = target;
+    menuScroll.spring.moving = true;
+}
+void ShowCapeSlot(int slot) { MoveCapeFan(std::round(CapeFan::Toward(CapeFanX(), slot, ClosetLayout::Capes))); }
+
+// Which cape is at a window point: a small one, or one of the fan (the nearest to the middle lies on top). -1 = none.
+int ClosetCapeThumbAt(int mx, int my)
 {
     const GlassLayout g = GetGlassLayout();
-    for (uint32_t id = 0; id <= CapeLibrary::MaxId; ++id)
-        if (ContainsPoint(ClosetCapeRect(g, id), mx, my)) return static_cast<int>(id);
+    for (int id = 0; id < ClosetLayout::Capes; ++id)
+        if (ContainsPoint(ClosetCapeRect(g, id), mx, my)) return id;
     return -1;
 }
-// True = another cape than before (repaint).
+int ClosetCapeAt(int mx, int my)
+{
+    if (const int thumb = ClosetCapeThumbAt(mx, my); thumb >= 0) return thumb;
+    const GlassLayout g = GetGlassLayout();
+    const double x = CapeFanX();
+    const int middle = static_cast<int>(std::lround(x));
+    for (int step = 0; step <= 8; ++step) {
+        const int place = middle + (step % 2 ? 1 : -1) * ((step + 1) / 2);
+        const CapeFan::Place at = CapeFan::At(place - x);
+        const float w = at.width * std::cos(at.turn), h = at.width * 1.6f;
+        const ClosetLayout::Card card{ClosetLayout::FanMiddle(kClosetX, kClosetR) + at.x - w / 2, ClosetLayout::FanCentre - h / 2, w, h};
+        if (ContainsPoint(ClosetRect(g, card), mx, my)) return ClosetLayout::SlotCape(CapeFan::Slot(place, ClosetLayout::Capes));
+    }
+    return -1;
+}
+// True = the menu must be drawn again (the fan draws itself).
 bool UpdateClosetHover(int mx, int my)
 {
-    const int hit = closetTab == 1 ? ClosetCapeAt(mx, my) : -1;
-    const bool same = hit == closetCapeHover && closetCapeHoverIn == menuOpenedAt;
+    const int hit = closetTab == 1 ? ClosetCapeThumbAt(mx, my) : -1;
+    if (hit == closetCapeHover) return false;
     closetCapeHover = hit;
-    closetCapeHoverIn = menuOpenedAt;
-    return !same;
+    if (hit < 0 || ClosetLayout::CapeSlot(hit) == CapeFan::Slot(capeFanTarget, ClosetLayout::Capes)) return false;
+    ShowCapeSlot(ClosetLayout::CapeSlot(hit));
+    return !MenuScrolling();
 }
 
 // A soft light behind the player, so dark skins stand out from the card. On a see-through menu the game shows through it
 // a little less where it is brighter (OverlayAlpha::Veil).
-void DrawClosetGlow(HDC hdc, const RECT& area, COLORREF base)
+void PaintClosetGlow(uint32_t* px, int width, int height, COLORREF base, COLORREF light)
 {
-    int width = 0, height = 0;
-    uint32_t* px = DibPixels(hdc, width, height);
-    if (!px) return;
-    POINT o{0, 0};
-    LPtoDP(hdc, &o, 1);
-    const float cx = (area.left + area.right) / 2.0f + o.x, cy = (area.top + area.bottom) / 2.0f + o.y;
-    const float rx = (area.right - area.left) * 0.58f, ry = (area.bottom - area.top) * 0.55f;
-    const COLORREF light = ClosetGlowLight(base);
-    for (int y = std::max(0, static_cast<int>(area.top + o.y)); y < std::min(height, static_cast<int>(area.bottom + o.y)); ++y)
-        for (int x = std::max(0, static_cast<int>(area.left + o.x)); x < std::min(width, static_cast<int>(area.right + o.x)); ++x)
+    const float cx = width / 2.0f, cy = height / 2.0f, rx = width * 0.58f, ry = height * 0.55f;
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
         {
             const float dx = (x + 0.5f - cx) / rx, dy = (y + 0.5f - cy) / ry, d = dx * dx + dy * dy;
             if (d >= 1) continue;
             const float k = (1 - d) * (1 - d);
             const float grain = ((x * 5 + y * 3) & 7) / 8.0f;   // no rings of one colour
             const auto mix = [&](int a, int b) { return static_cast<uint32_t>(a + (b - a) * k + grain); };
-            const uint32_t v = (mix(GetRValue(base), GetRValue(light)) << 16) | (mix(GetGValue(base), GetGValue(light)) << 8) | mix(GetBValue(base), GetBValue(light));
-            px[static_cast<size_t>(y) * width + x] = v;
+            px[static_cast<size_t>(y) * width + x] = (mix(GetRValue(base), GetRValue(light)) << 16) | (mix(GetGValue(base), GetGValue(light)) << 8) | mix(GetBValue(base), GetBValue(light));
         }
 }
 
-// A small padlock, `size` high, centred at (x, y), on a dark disc.
-void DrawPadlock(HDC hdc, float x, float y, float size, COLORREF ink)
+// The player on the Cape tab with a cape on and the light behind it. Tracing it takes several frames' time, so the picture
+// is kept, and while the fan moves another thread makes the next one.
+struct DollLook
 {
-    DrawLineSmooth(hdc, x, y, x, y, size * 1.8f, RGB(11,16,30));
-    const float t = std::max(1.5f, size * 0.12f), w = size * 0.36f, top = y - size * 0.02f, bottom = y + size * 0.44f;
-    DrawLineSmooth(hdc, x - w, top, x + w, top, t, ink);
-    DrawLineSmooth(hdc, x - w, bottom, x + w, bottom, t, ink);
-    DrawLineSmooth(hdc, x - w, top, x - w, bottom, t, ink);
-    DrawLineSmooth(hdc, x + w, top, x + w, bottom, t, ink);
-    const float r = size * 0.23f, arch = y - size * 0.24f;
-    DrawLineSmooth(hdc, x - r, top, x - r, arch, t, ink);
-    DrawLineSmooth(hdc, x + r, top, x + r, arch, t, ink);
-    for (int i = 0; i < 8; ++i) {
-        const float a = 3.14159265f * i / 8, b = 3.14159265f * (i + 1) / 8;
-        DrawLineSmooth(hdc, x - r * std::cos(a), arch - r * std::sin(a), x - r * std::cos(b), arch - r * std::sin(b), t, ink);
+    uint32_t cape = 0, skin = 0;   // skin: counts the player's skins
+    int width = 0, height = 0;
+    float yaw = 0, pitch = 0;
+    SkinTaboo colors{};
+    bool operator==(const DollLook& o) const
+    {
+        return cape == o.cape && skin == o.skin && width == o.width && height == o.height && yaw == o.yaw && pitch == o.pitch &&
+               colors.border == o.colors.border && colors.panel == o.colors.panel && colors.fill == o.colors.fill && colors.accent == o.colors.accent;
+    }
+};
+struct DollPicture { DollLook look; std::vector<uint32_t> px; std::vector<RECT> solid; };
+struct DollSkin { std::vector<uint8_t> rgba; uint32_t w = 64, h = 64, version = 0; bool slim = false; };
+const DollSkin& CapeDollSkin()
+{
+    static DollSkin kept;
+    uint32_t w = 0, h = 0;
+    const std::vector<uint8_t>& now = CurrentSkin(w, h);
+    const std::vector<uint8_t>& skin = now.empty() ? DefaultSkin() : now;
+    if (!kept.version || kept.rgba != skin)
+        kept = {skin, now.empty() ? 64 : w, now.empty() ? 64 : h, kept.version + 1, !now.empty() && MyClientSkin::LooksSlim(skin.data(), w, h)};
+    return kept;
+}
+std::shared_ptr<DollPicture> TraceDoll(const DollLook& look, const DollSkin& skin, const std::vector<uint8_t>* cape, COLORREF light)
+{
+    auto made = std::make_shared<DollPicture>();
+    made->look = look;
+    const COLORREF base = look.colors.fill;
+    made->px.assign((size_t)look.width * look.height, (uint32_t)GetRValue(base) << 16 | (uint32_t)GetGValue(base) << 8 | GetBValue(base));
+    PaintClosetGlow(made->px.data(), look.width, look.height, base, light);
+    made->solid = TraceSkin3D(made->px.data(), look.width, look.height, RECT{0, 0, look.width, look.height}, skin.rgba, skin.w, skin.h, skin.slim, look.yaw, look.pitch, cape, look.colors);
+    return made;
+}
+struct DollJob { std::atomic<bool> done{false}; std::shared_ptr<DollPicture> made; };
+std::shared_ptr<DollPicture> dollPictures[CapeLibrary::MaxId + 1];   // the last one of each cape
+std::shared_ptr<DollJob> dollJob;
+void TakeDollJob()
+{
+    if (!dollJob || !dollJob->done.load(std::memory_order_acquire)) return;
+    if (dollJob->made) dollPictures[dollJob->made->look.cape] = dollJob->made;
+    dollJob.reset();
+}
+// `wait`: made now if it is not there; otherwise null until the other thread has it.
+std::shared_ptr<DollPicture> CapeDollPicture(uint32_t cape, int width, int height, bool wait)
+{
+    const DollSkin& skin = CapeDollSkin();
+    const DollLook look{cape, skin.version, width, height, closetCapeYaw, closetCapePitch, SkinTabooNow()};
+    TakeDollJob();
+    std::shared_ptr<DollPicture>& kept = dollPictures[cape];
+    if (kept && kept->look == look) return kept;
+    const std::vector<uint8_t>* image = cape ? &ClosetCapePixels(cape) : nullptr;   // stays where it is
+    const COLORREF light = ClosetGlowLight(look.colors.fill);
+    if (wait) return kept = TraceDoll(look, skin, image, light);
+    if (dollJob) return nullptr;
+    auto job = std::make_shared<DollJob>();
+    try
+    {
+        std::thread([job, look, copy = skin, image, light] {
+            try { job->made = TraceDoll(look, copy, image, light); } catch (const std::exception&) {}
+            job->done.store(true, std::memory_order_release);
+        }).detach();
+        dollJob = job;
+    }
+    catch (const std::system_error&) { return kept = TraceDoll(look, skin, image, light); }
+    return nullptr;
+}
+
+// The outside of a cape as the fan and the small pictures show it; made once per cape, again when it becomes yours.
+const CapeFan::Picture& CapePicture(uint32_t id)
+{
+    static CapeFan::Picture pictures[CapeLibrary::MaxId + 1];
+    static int made[CapeLibrary::MaxId + 1] = {};   // 1 = yours, 2 = locked
+    static uint32_t cloth = 0;
+    const auto rgb = [](COLORREF v) { return (uint32_t)GetRValue(v) << 16 | (uint32_t)GetGValue(v) << 8 | GetBValue(v); };
+    const GlassColors c = GlassTheme();
+    if (id > CapeLibrary::MaxId) id = 0;
+    const int want = CapeService::Owns(id) ? 1 : 2;
+    if (made[id] == want && (id || cloth == rgb(c.fill))) return pictures[id];
+    made[id] = want;
+    const auto& face = ClosetCapePixels(id, true);
+    if (!id || face.empty()) { cloth = rgb(c.fill); pictures[id] = CapeFan::Nothing(rgb(c.fill), rgb(c.muted)); }
+    else pictures[id] = CapeFan::Make(face.data(), CapeLibrary::FaceWidth, CapeLibrary::FaceHeight, want == 2);
+    return pictures[id];
+}
+
+// What a drawing step made solid, as KeepSolid rectangles (rows with the same runs are one).
+void KeepCapeMask(std::vector<uint8_t>& mask, int stride, const CapeFan::Clip& area, std::vector<OverlayAlpha::Kept>& kept)
+{
+    std::vector<OverlayAlpha::Kept> open, row;
+    for (int y = area.top; y <= area.bottom; y++) {
+        row.clear();
+        if (y < area.bottom)
+            for (int x = area.left; x < area.right; x++) {
+                if (!mask[(size_t)y * stride + x]) continue;
+                const int from = x;
+                while (x < area.right && mask[(size_t)y * stride + x]) mask[(size_t)y * stride + x++] = 0;
+                row.push_back({from, y, x, y + 1});
+            }
+        const bool same = row.size() == open.size() && std::equal(row.begin(), row.end(), open.begin(),
+            [](const OverlayAlpha::Kept& a, const OverlayAlpha::Kept& b) { return a.left == b.left && a.right == b.right; });
+        if (same) { for (auto& k : open) k.bottom = y + 1; continue; }
+        kept.insert(kept.end(), open.begin(), open.end());
+        open = row;
+    }
+}
+std::vector<uint8_t>& CapeMask(size_t size)
+{
+    static std::vector<uint8_t> mask;
+    if (mask.size() < size) mask.assign(size, 0);
+    return mask;
+}
+RECT CapeFanArea(const GlassLayout& g)   // everything that moves: the fan, the name and the small ones
+{
+    return RECT{g.x + g.L(kClosetX + ClosetLayout::DollWidth + 6), g.y + g.L(ClosetLayout::Top - 12), g.x + g.L(kClosetR + 10), g.y + g.L(ClosetLayout::ThumbBottom + 4)};
+}
+
+// The part that stands still: the headings of the small capes.
+void DrawCapeShelf(HDC hdc, const GlassLayout& g, const GlassColors& c)
+{
+    using namespace ClosetLayout;
+    for (int group = 0; group < 2; ++group) {
+        const RECT r = ClosetRect(g, GroupTitle(kClosetX, kClosetR, group));
+        FontStyle style(FW_BOLD);
+        DrawTextSimple(hdc, r.left, r.top, group ? Lang::T(L"ロールのマント", L"Role capes") : Lang::T(L"みんなのマント", L"For everyone"), c.muted, std::max(11, g.L(12)));
     }
 }
 
-void DrawClosetCapes(HDC hdc)
+// A cape's name, as how much of its ink covers each pixel of the name's row.
+struct CapeName { int width = 0, height = 0; std::vector<uint8_t> ink; };
+const CapeName& CapeNamePicture(const GlassLayout& g, const GlassColors& c, int slot)
+{
+    static CapeName names[ClosetLayout::Capes];
+    static float scale = 0;
+    static bool english = false;
+    if (scale != g.s || english != Lang::English()) { for (CapeName& n : names) n = {}; scale = g.s; english = Lang::English(); }
+    CapeName& n = names[slot];
+    const RECT r = ClosetRect(g, ClosetLayout::FanName(kClosetX, kClosetR));
+    if (n.width) return n;
+    n.width = r.right - r.left; n.height = r.bottom - r.top;
+    n.ink.assign((size_t)n.width * n.height, 0);
+    const uint32_t id = (uint32_t)ClosetLayout::SlotCape(slot);
+    std::vector<OverlayAlpha::Kept> kept;
+    const uint32_t* bits = DrawAside(n.width, n.height, kept, [&](HDC dc) {
+        FontStyle style(FW_BOLD);
+        DrawTextCentered(dc, 0, 0, n.width, n.height, id ? CapeLibrary::Name(id) : Lang::T(L"なし", L"None"), RGB(255,255,255), std::max(13, g.L(18)));
+    });
+    const int floor = GetGValue(c.panel);
+    for (size_t i = 0; bits && i < n.ink.size(); i++) n.ink[i] = (uint8_t)std::clamp(((int)(bits[i] >> 8 & 255) - floor) * 255 / std::max(1, 255 - floor), 0, 255);
+    return n;
+}
+
+// The part that moves, straight into a picture whose rows are `stride` wide: the light, the fan, the name, the small capes.
+void DrawCapeFan(uint32_t* px, int stride, const CapeFan::Clip& clip, const GlassLayout& g, const GlassColors& c, double x, float spread, std::vector<uint8_t>& mask)
 {
     using namespace ClosetLayout;
-    const GlassLayout g = GetGlassLayout();
-    const GlassColors c = GlassTheme();
-    DrawClosetChrome(hdc, g, c);
-    DrawClosetTabs(hdc, g, c);
-    const uint32_t worn = MinecraftDataProvider::CapeChoice();
-    const int hover = closetCapeHoverIn == menuOpenedAt && !closetSpinning ? closetCapeHover : -1;
+    const auto rgb = [](COLORREF v) { return (uint32_t)GetRValue(v) << 16 | (uint32_t)GetGValue(v) << 8 | GetBValue(v); };
+    const auto cape = [](int place) { return (uint32_t)SlotCape(CapeFan::Slot(place, Capes)); };
+    const float cx = g.x + FanMiddle(kClosetX, kClosetR) * g.s, cy = g.y + FanCentre * g.s;
+    const int first = (int)std::floor(x);
+    const float part = (float)(x - first);
+
+    // The light behind them, in the colours of the cape in the middle.
+    const uint32_t base = rgb(c.panel), glow = CapeFan::Mix(CapePicture(cape(first)).glow, CapePicture(cape(first + 1)).glow, part);
+    const uint32_t light = CapeFan::Mix(rgb(ClosetGlowLight(c.fill)), glow, 0.45f);
+    const float rx = 296 * g.s, ry = 138 * g.s;
+    for (int y = clip.top; y < clip.bottom; y++) {
+        const float dy = (y + 0.5f - cy) / ry;
+        if (dy * dy >= 1) continue;
+        for (int i = std::max(clip.left, (int)(cx - rx)); i < std::min(clip.right, (int)(cx + rx)); i++) {
+            const float dx = (i + 0.5f - cx) / rx, d = dx * dx + dy * dy;
+            if (d >= 1) continue;
+            uint32_t& p = px[(size_t)y * stride + i];
+            if ((p & 0xFFFFFF) != base) continue;
+            const float k = (1 - d) * (1 - d) * 0.62f * spread, grain = ((i * 5 + y * 3) & 7) / 8.0f;
+            const auto mix = [&](int shift) { const float a = (float)(base >> shift & 255), b = (float)(light >> shift & 255); return (uint32_t)(a + (b - a) * k + grain) << shift; };
+            p = mix(16) | mix(8) | mix(0);
+        }
+    }
+
+    // The fan, from the outside in.
+    const int middle = (int)std::lround(x);
+    int order[11];
+    for (int i = 0; i < 11; i++) order[i] = middle + i - 5;
+    std::sort(order, order + 11, [&](int a, int b) { return std::fabs(a - x) > std::fabs(b - x); });
+    for (const int place : order) {
+        const double d = place - x;
+        const CapeFan::Place at = CapeFan::At(d);
+        const float away = (float)std::min(1.0, std::fabs(d));
+        CapeFan::Card card;
+        card.cx = cx + at.x * spread * g.s; card.cy = cy;
+        card.width = at.width * (0.9f + 0.1f * spread) * g.s; card.height = card.width * 1.6f;
+        card.turn = at.turn * spread; card.light = at.light;
+        card.alpha = at.alpha * (away + (1 - away) * 1.0f) * std::min(1.0f, spread * 3);
+        card.shadow = (10 + 8 * (1 - away)) * g.s; card.rim = 0.10f + 0.16f * (1 - away);
+        CapeFan::Draw(px, stride, clip, card, CapePicture(cape(place)), mask.data());
+    }
+
+    // Its name: the old one goes as it leaves the middle, the new one comes with its cape.
+    const float shown = std::clamp((float)(1 - 2.4 * std::fabs(x - middle)), 0.0f, 1.0f) * spread;
+    if (shown > 0) {
+        const CapeName& n = CapeNamePicture(g, c, CapeFan::Slot(middle, Capes));
+        const RECT r = ClosetRect(g, FanName(kClosetX, kClosetR));
+        const uint32_t ink = rgb(c.text);
+        for (int y = 0; y < n.height; y++)
+            for (int i = 0; i < n.width; i++)
+                if (const uint8_t a = n.ink[(size_t)y * n.width + i]; a && r.left + i >= clip.left && r.left + i < clip.right && r.top + y >= clip.top && r.top + y < clip.bottom) {
+                    uint32_t& p = px[(size_t)(r.top + y) * stride + r.left + i];
+                    p = CapeFan::Mix(p & 0xFFFFFF, ink, a / 255.0f * shown);
+                }
+    }
+
+    // The small capes, the ones in front last.
+    int small[Capes];
+    float raised[Capes];
+    for (int slot = 0; slot < Capes; slot++) { small[slot] = slot; raised[slot] = CapeFan::Raised(x, slot, Capes); }
+    std::stable_sort(small, small + Capes, [&](int a, int b) { return raised[a] < raised[b]; });
+    for (const int slot : small) {
+        const Card t = Thumb(kClosetX, kClosetR, slot);
+        const float up = raised[slot], size = 1 + (CapeFan::RaisedSize - 1) * up;
+        const uint32_t id = (uint32_t)SlotCape(slot);
+        CapeFan::Card card;
+        card.cx = g.x + (t.x + t.width / 2) * g.s; card.cy = g.y + (t.y + t.height / 2 - CapeFan::RaisedUp * up) * g.s;
+        card.width = t.width * size * g.s; card.height = t.height * size * g.s;
+        card.light = CapeFan::SmallLight(up, !CapeService::Owns(id)); card.shadow = 6 * up * g.s;
+        CapeFan::Draw(px, stride, clip, card, CapePicture(id), mask.data());
+    }
+}
+
+// The card at the left: the player with the cape in the middle of the fan on, seen from behind.
+int capeDollShown = -1;   // the cape on it in the picture on screen
+void DrawCapeDoll(HDC hdc, const GlassLayout& g, const GlassColors& c, uint32_t shown, bool model)
+{
+    using namespace ClosetLayout;
     const wchar_t* const none = Lang::T(L"なし", L"None");
     const auto text = [&](const Card& at, const std::wstring& what, COLORREF ink, float size, int weight) {
         const RECT r = ClosetRect(g, at);
         FontStyle style(weight);
         DrawTextCentered(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, what, ink, std::max(11, g.L(size)));
     };
-
-    // The player, wearing the cape under the mouse or else the chosen one.
+    const uint32_t worn = MinecraftDataProvider::CapeChoice();
+    GlassRingBox(hdc, ClosetRect(g, DollCard(kClosetX)), g.L(kCardCut), c.fill, c.fillA, c.line, 255, std::max(1, g.L(1)));
+    if (model)
     {
-        const uint32_t shown = hover >= 0 ? static_cast<uint32_t>(hover) : worn;
-        const RECT card = ClosetRect(g, DollCard(kClosetX));
-        const int line = std::max(1, g.L(1));
-        GlassRingBox(hdc, card, g.L(kCardCut), c.fill, c.fillA, c.line, 255, line);
-        const RECT model = ClosetRect(g, DollModel(kClosetX));
-        DrawClosetGlow(hdc, model, c.fill);
-        uint32_t w = 0, h = 0;
-        const std::vector<uint8_t>& skin = CurrentSkin(w, h);
-        static std::vector<uint8_t> slimOf;   // LooksSlim reads the arms: once per skin
-        static bool slim = false;
-        if (!skin.empty() && slimOf != skin) { slimOf = skin; slim = MyClientSkin::LooksSlim(skin.data(), w, h); }
-        DrawSkin3D(hdc, model, skin.empty() ? DefaultSkin() : skin, skin.empty() ? 64 : w, skin.empty() ? 64 : h,
-                   !skin.empty() && slim, closetCapeYaw, closetCapePitch, shown ? &ClosetCapePixels(shown) : nullptr);
-        text(DollHint(kClosetX), Lang::T(L"ドラッグで回せます", L"Drag to turn"), c.muted, 10.5f, FW_SEMIBOLD);
-        text(DollName(kClosetX), shown ? CapeLibrary::Name(shown) : none, c.text, 19, FW_BOLD);
-        const bool mine = CapeService::Owns(shown);
-        text(DollState(kClosetX), shown == worn ? (shown ? Lang::T(L"着用中", L"Wearing") : Lang::T(L"選択中", L"Selected"))
-                                  : !mine ? Lang::T(L"未所持", L"Not owned") : Lang::T(L"クリックで着る", L"Click to wear"),
-             shown == worn ? GlassAccent() : c.muted, 12, FW_BOLD);
+        const RECT at = ClosetRect(g, DollModel(kClosetX));
+        GdiFlush();
+        int width = 0, height = 0;
+        const auto doll = CapeDollPicture(shown, at.right - at.left, at.bottom - at.top, true);
+        if (uint32_t* px = DibPixels(hdc, width, height); px && at.left >= 0 && at.right <= width)
+        {
+            for (int y = std::max(0, (int)-at.top); y < doll->look.height && at.top + y < height; y++)
+                std::copy_n(doll->px.data() + (size_t)y * doll->look.width, doll->look.width, px + (size_t)(at.top + y) * width + at.left);
+            for (RECT run : doll->solid) { OffsetRect(&run, at.left, at.top); KeepSolid(run); }
+        }
+        capeDollShown = (int)shown;
+    }
+    text(DollHint(kClosetX), Lang::T(L"ドラッグで回せます", L"Drag to turn"), c.muted, 10.5f, FW_SEMIBOLD);
+    text(DollName(kClosetX), shown ? CapeLibrary::Name(shown) : none, c.text, 19, FW_BOLD);
+    const bool mine = CapeService::Owns(shown);
+    text(DollState(kClosetX), shown == worn ? (shown ? Lang::T(L"着用中", L"Wearing") : Lang::T(L"選択中", L"Selected"))
+                              : !mine ? Lang::T(L"未所持", L"Not owned") : Lang::T(L"クリックで着る", L"Click to wear"),
+         shown == worn ? GlassAccent() : c.muted, 12, FW_BOLD);
+}
+
+void DrawClosetCapes(HDC hdc)
+{
+    const GlassLayout g = GetGlassLayout();
+    const GlassColors c = GlassTheme();
+    const double now = ToastClockMs();
+    if (capePageFor != menuOpenedAt || now - capePageSeen > 700)   // the tab was just opened: the fan unfolds round the cape you wear
+    {
+        StopMenuScroll();
+        capeFanAt = capeFanTarget = ClosetLayout::CapeSlot((int)std::min(MinecraftDataProvider::CapeChoice(), CapeLibrary::MaxId));
+        capePageFor = menuOpenedAt;
+        closetCapeHover = -1;
+        POINT cursor{};   // a small one that happens to be under the mouse waits until the mouse moves to another
+        if (GetCursorPos(&cursor) && ScreenToClient(overlayWindow, &cursor)) closetCapeHover = ClosetCapeThumbAt(cursor.x, cursor.y);
+        if (menuAnimation) { capeFanOpened = now + std::max(0.0, (double)MenuMotion::kOpenMs - MenuOpenMs()); MoveCapeFan(capeFanAt); }
+    }
+    capePageSeen = now;
+    DrawClosetChrome(hdc, g, c);
+    DrawClosetTabs(hdc, g, c);
+    DrawCapeDoll(hdc, g, c, (uint32_t)ClosetLayout::SlotCape(CapeFan::Slot(capeFanTarget, ClosetLayout::Capes)), true);
+    DrawCapeShelf(hdc, g, c);
+    GdiFlush();
+    int width = 0, height = 0;
+    if (uint32_t* px = DibPixels(hdc, width, height)) {
+        const RECT r = CapeFanArea(g);
+        const CapeFan::Clip clip{std::max(0, (int)r.left), std::max(0, (int)r.top), std::min(width, (int)r.right), std::min(height, (int)r.bottom)};
+        std::vector<uint8_t>& mask = CapeMask((size_t)width * height);
+        DrawCapeFan(px, width, clip, g, c, CapeFanX(), CapeFan::Spread(now - capeFanOpened), mask);
+        KeepCapeMask(mask, width, clip, menuKept);
     }
 
-    for (uint32_t id = 0; id <= CapeLibrary::MaxId; ++id) {
-        const Card tile = ClosetCapeTile(id);
-        const RECT r = ClosetRect(g, tile), face = ClosetRect(g, CapeFace(tile));
-        const bool locked = !CapeService::Owns(id), selected = id == worn, lit = hover == static_cast<int>(id);
-        GlassRingBox(hdc, r, g.L(12), c.fill, c.fillA, selected ? GlassAccent() : lit ? c.muted : c.line,
-            selected ? kGlassAccentAlpha : 255, std::max(1, g.L(selected ? 1.5f : 1)));
-        const int w = face.right - face.left, h = face.bottom - face.top;
-        if (!id) {
-            // "None": no OriginX cape (your account's own one, if it has one): an empty place in a cape's shape.
-            const COLORREF ink = selected ? GlassAccent() : c.muted;
-            LOGBRUSH plain{BS_SOLID, ink, 0};
-            const DWORD dash[2] = {static_cast<DWORD>(std::max(3, g.L(5))), static_cast<DWORD>(std::max(3, g.L(4)))};
-            HPEN pen = ExtCreatePen(PS_GEOMETRIC | PS_USERSTYLE | PS_ENDCAP_FLAT, std::max(1, g.L(1)), &plain, 2, dash);
-            HGDIOBJ oldPen = SelectObject(hdc, pen), oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            Rectangle(hdc, face.left, face.top, face.right, face.bottom);
-            SelectObject(hdc, oldBrush);
-            SelectObject(hdc, oldPen);
-            DeleteObject(pen);
-            const float cx = (face.left + face.right) / 2.0f, cy = (face.top + face.bottom) / 2.0f, d = g.L(11);
-            DrawLineSmooth(hdc, cx - d, cy + d, cx + d, cy - d, std::max(1.5f, g.s * 2), ink);
-        }
-        else if (const auto& pixels = ClosetCapePixels(id); pixels.size() == MyClientSkin::CapeBytes) {
-            DrawClosetCapeFace(hdc, id, pixels, face.left, face.top, w, h, locked);
-            if (locked) DrawPadlock(hdc, (face.left + face.right) / 2.0f, (face.top + face.bottom) / 2.0f, 15 * g.s, RGB(224,230,247));
-        }
-        else DrawTextCentered(hdc, r.left, face.top, r.right - r.left, h, Lang::T(L"画像を読み込めませんでした", L"Could not load the image"), c.muted, std::max(11, g.L(10)));
-        text(TileName(tile), id ? CapeLibrary::Name(id) : none, locked ? c.muted : c.text, 13, FW_BOLD);
-        if (selected || locked)
-            text(TileState(tile), locked ? Lang::T(L"未所持", L"Not owned") : id ? Lang::T(L"着用中", L"Wearing") : Lang::T(L"選択中", L"Selected"),
-                 locked ? c.muted : GlassAccent(), 10.5f, FW_SEMIBOLD);
-    }
-
-    const wchar_t* labels[] = { Lang::T(L"自分のマントを見せない", L"Hide my cape"), Lang::T(L"自分のアイコンを見せない", L"Hide my icon"), Lang::T(L"他の人のアイコンを表示", L"Show others' icons") };
+    const wchar_t* labels[] = { Lang::T(L"自分のマントを見せない", L"Hide my cape"), Lang::T(L"自分のアイコンを見せない", L"Hide my icon"), Lang::T(L"他の人のアイコンを表示", L"Show other players' icons") };
     const uint32_t visibility = capeVisibility.load();
     const int size = std::max(12, g.L(12.5f));
     for (int i = 0; i < 3; ++i) {
@@ -18380,6 +18603,131 @@ void DrawClosetCapes(HDC hdc)
     }
 }
 
+// Runs `part(top, bottom, i)` for four bands of the rows at once; they must not touch each other's rows.
+constexpr int kCapeBands = 4;
+template <class Part>
+void InCapeBands(int top, int bottom, Part part)
+{
+    std::vector<std::thread> others;
+    const auto at = [&](int i) { return top + (bottom - top) * i / kCapeBands; };
+    for (int i = 1; i < kCapeBands; i++)
+    {
+        try { others.emplace_back([&, i] { part(at(i), at(i + 1), i); }); }
+        catch (const std::system_error&) { part(at(i), at(i + 1), i); }
+    }
+    part(at(0), at(1), 0);
+    for (std::thread& t : others) t.join();
+}
+
+// What a moving fan's own frames are made from (DrawCapeFanFrame).
+struct CapeStage
+{
+    bool valid = false;
+    int w = 0, h = 0;
+    CapeFan::Clip area{};
+    std::vector<uint32_t> still, solid, out;     // the area without what moves; the menu while solid; the picture the game shows
+    std::vector<OverlayAlpha::Kept> shelf;       // the headings
+} capeStage;
+void ForgetCapeStage() { capeStage.valid = false; }
+
+bool PrepareCapeStage(const GlassLayout& g, const GlassColors& c, int w, int h)
+{
+    CapeStage& t = capeStage;
+    const RECT r = CapeFanArea(g);
+    t.area = {std::max(0, (int)r.left), std::max(0, (int)r.top), std::min(w, (int)r.right), std::min(h, (int)r.bottom)};
+    if (t.area.right <= t.area.left || t.area.bottom <= t.area.top) return false;
+    const uint32_t* now = MyClientHudFrame::Pixels(hudFrame.Data());   // only the HUD writes it
+    if (MenuVeiled() && menuSolid.size() != (size_t)w * h) return false;
+    t.out.assign(now, now + (size_t)w * h);
+    t.solid = MenuVeiled() ? menuSolid : t.out;
+    GlassLayout at = g;
+    at.y -= t.area.top;
+    const int wide = t.area.right - t.area.left, high = t.area.bottom - t.area.top;
+    const uint32_t* bits = DrawAside(w, high, t.shelf, [&](HDC dc) { DrawCapeShelf(dc, at, c); });
+    if (!bits) return false;
+    t.still.resize((size_t)wide * high);
+    for (int y = 0; y < high; y++) std::copy_n(bits + (size_t)y * w + t.area.left, wide, t.still.data() + (size_t)y * wide);
+    for (auto& k : t.shelf) { k.top += t.area.top; k.bottom += t.area.top; }
+    t.w = w; t.h = h;
+    for (int slot = 0; slot < ClosetLayout::Capes; slot++) { CapePicture((uint32_t)ClosetLayout::SlotCape(slot)); CapeNamePicture(g, c, slot); }   // the bands only read them
+    t.valid = true;
+    return true;
+}
+
+// One frame of the moving fan, straight into the picture the game shows. False = a whole menu frame is needed.
+bool DrawCapeFanFrame(int w, int h)
+{
+    CapeStage& t = capeStage;
+    const double start = ToastClockMs();
+    const GlassColors c = GlassTheme();
+    if (c.panelA != 255 || !CapeFanShown() || closetSpinning || MenuOpenMs() < MenuMotion::kOpenMs || MenuPageT(160) < 1) return false;
+    const GlassLayout g = GetGlassLayout();
+    const bool fresh = !t.valid || t.w != w || t.h != h;
+    if (fresh && !PrepareCapeStage(g, c, w, h)) return false;
+    // The time spent making ready is not part of the motion.
+    menuScroll.spring.Step(capeFanTarget, fresh ? std::min(start - menuScroll.at, menuScroll.period) : start - menuScroll.at);
+    menuScroll.at = fresh ? ToastClockMs() : start;
+    capePageSeen = start;
+    const double x = menuScroll.spring.x;
+
+    int top = t.area.top, bottom = t.area.bottom;
+    const int wide = t.area.right - t.area.left;
+    const std::vector<OverlayAlpha::Surface> surfaces = MenuSurfaces();
+    const bool see = MenuVeiled();
+    const uint8_t dim = MenuBackdropDim();
+    const auto show = [&](const CapeFan::Clip& r, const std::vector<OverlayAlpha::Kept>& kept) {
+        for (int y = r.top; y < r.bottom; y++) std::copy_n(t.solid.data() + (size_t)y * w + r.left, r.right - r.left, t.out.data() + (size_t)y * w + r.left);
+        if (see) OverlayAlpha::Veil(t.out.data(), w, h, r.left, r.top, r.right, r.bottom, surfaces, dim, kept);
+    };
+    // The player tries on the cape the fan goes to, as soon as its picture is there.
+    if (const int cape = ClosetLayout::SlotCape(CapeFan::Slot(capeFanTarget, ClosetLayout::Capes)); cape != capeDollShown)
+    {
+        const RECT model = ClosetRect(g, ClosetLayout::DollModel(kClosetX));
+        const auto doll = model.left >= 0 && model.top >= 0 && model.right <= w && model.bottom <= h
+                              ? CapeDollPicture((uint32_t)cape, model.right - model.left, model.bottom - model.top, false) : nullptr;
+        if (doll)
+        {
+            capeDollShown = cape;
+            for (int y = 0; y < doll->look.height; y++)
+                for (int i = 0; i < doll->look.width; i++)
+                    t.solid[(size_t)(model.top + y) * w + model.left + i] = doll->px[(size_t)y * doll->look.width + i] | 0xFF000000u;
+            std::vector<OverlayAlpha::Kept> kept;
+            for (const RECT& run : doll->solid) kept.push_back({(int)run.left + model.left, (int)run.top + model.top, (int)run.right + model.left, (int)run.bottom + model.top});
+            show({model.left, model.top, model.right, model.bottom}, kept);
+            // The name and what a click does, under it.
+            const RECT names = ClosetRect(g, ClosetLayout::DollName(kClosetX)), state = ClosetRect(g, ClosetLayout::DollState(kClosetX));
+            const CapeFan::Clip strip{std::max(0, (int)names.left), std::max(0, (int)names.top), std::min(w, (int)names.right), std::min(h, (int)state.bottom)};
+            GlassLayout at = g;
+            at.y -= strip.top;
+            if (const uint32_t* bits = DrawAside(w, strip.bottom - strip.top, kept, [&](HDC dc) { DrawCapeDoll(dc, at, c, (uint32_t)cape, false); }))
+            {
+                for (int y = strip.top; y < strip.bottom; y++)
+                    std::copy_n(bits + (size_t)(y - strip.top) * w + strip.left, strip.right - strip.left, t.solid.data() + (size_t)y * w + strip.left);
+                show(strip, {});
+            }
+            top = std::min({top, (int)model.top, strip.top}); bottom = std::max({bottom, (int)model.bottom, strip.bottom});
+        }
+    }
+
+    std::vector<uint8_t>& mask = CapeMask((size_t)w * h);
+    const float spread = CapeFan::Spread(start - capeFanOpened);
+    InCapeBands(t.area.top, t.area.bottom, [&](int from, int to, int) {
+        const CapeFan::Clip band{t.area.left, from, t.area.right, to};
+        for (int y = from; y < to; y++)
+            std::copy_n(t.still.data() + (size_t)(y - t.area.top) * wide, wide, t.solid.data() + (size_t)y * w + t.area.left);
+        DrawCapeFan(t.solid.data(), w, band, g, c, x, spread, mask);
+        for (int y = from; y < to; y++)
+            for (int i = t.area.left; i < t.area.right; i++) t.solid[(size_t)y * w + i] |= 0xFF000000u;
+        std::vector<OverlayAlpha::Kept> kept = t.shelf;
+        KeepCapeMask(mask, w, band, kept);
+        show(band, kept);
+    });
+    MyClientHudFrame::Write(hudFrame.Data(), t.out.data(), (uint32_t)w, (uint32_t)h, (uint32_t)top, (uint32_t)bottom, GetTickCount64());
+    // It ends when the player wears the cape in the middle too.
+    if (!menuScroll.spring.moving && start - capeFanOpened >= CapeFan::SpreadMs && capeDollShown == ClosetLayout::SlotCape(CapeFan::Slot(capeFanTarget, ClosetLayout::Capes))) StopMenuScroll();   // the menu's own frame draws it at rest
+    return true;
+}
+
 // The Skins page's window: the module list's frame, "/ SKINS" after the mark, the bottom bar.
 void DrawClosetChrome(HDC hdc, const GlassLayout& g, const GlassColors& c)
 {
@@ -18389,6 +18737,14 @@ void DrawClosetChrome(HDC hdc, const GlassLayout& g, const GlassColors& c)
 
 void DrawCloset(HDC hdc)
 {
+    // The capes' pictures are read (about 0.3 s for all) on another thread before the Cape tab is opened.
+    static bool reading = false;
+    if (!reading)
+    {
+        reading = true;
+        try { std::thread([] { for (uint32_t id = 1; id <= CapeLibrary::MaxId; ++id) ClosetCapePixels(id); }).detach(); }
+        catch (const std::system_error&) {}   // then the tab reads them
+    }
     if (closetTab == 1) { DrawClosetCapes(hdc); return; }
     if (!closetScanned) ScanClosetSkins();
     const GlassLayout g = GetGlassLayout();
@@ -18537,7 +18893,7 @@ void HandleClosetClick(int mx, int my)
     const GlassLayout g = GetGlassLayout();
     if (HandleListBarClick(g, mx, my)) return;   // no sidebar any more (2026-12-16)
     for (int tab = 0; tab < 2; ++tab)
-        if (ContainsPoint(ClosetTabRect(g, tab), mx, my)) { closetTab = tab; closetStatus.clear(); UpdateClosetHover(mx, my); return; }
+        if (ContainsPoint(ClosetTabRect(g, tab), mx, my)) { StopMenuScroll(); if (closetTab != tab) capePageSeen = -1e9; closetTab = tab; closetStatus.clear(); return; }
     if (closetTab == 1) {
         for (int row = 0; row < 3; ++row) {
             if (!ContainsPoint(ClosetVisibilityRect(g, row), mx, my)) continue;
@@ -18547,7 +18903,12 @@ void HandleClosetClick(int mx, int my)
             return;
         }
         const uint32_t cape = static_cast<uint32_t>(ClosetCapeAt(mx, my));   // nothing clicked: past MaxId
-        if (cape >= 7 && cape <= CapeLibrary::MaxId && !CapeService::Owns(cape)) {   // given by hand, nothing to buy: no page
+        if (cape <= CapeLibrary::MaxId) ShowCapeSlot(ClosetLayout::CapeSlot(static_cast<int>(cape)));
+        if (cape >= 9 && cape <= CapeLibrary::MaxId && !CapeService::Owns(cape)) {   // every member's: the login is missing or old
+            closetStatus = Lang::T(L"このマントは、OriginX のメンバーなら全員使えます。", L"Every OriginX member can wear this cape.");
+            return;
+        }
+        if (cape >= 7 && cape <= 8 && !CapeService::Owns(cape)) {   // given by hand, nothing to buy: no page
             closetStatus = cape == 7 ? Lang::T(L"Partner のマントは、パートナーの人だけのマントです。", L"The Partner cape is for partners only.") :
                 Lang::T(L"Developer のマントは、開発やテストをする人だけのマントです。", L"The Developer cape is for developers and testers only.");
             return;
@@ -20366,9 +20727,10 @@ LRESULT CALLBACK WindowProc(
         if(MinimapHud::open)return 0;   // dragging is read in PollWorldMap
 
     {
+        const bool firstNotice = replayBarClicks.Message(static_cast<uint32_t>(GetMessageTime()));   // the menu's presses too: one that closes it is not for the bar
         if (!menuOpen)
         {
-            replayBarClickSeenAt = GetTickCount64();
+            if (!firstNotice) return 0;
             if (replayBarMode && replayEditorOpen)
             {
                 HandleEditorClickAt(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
@@ -20584,7 +20946,7 @@ LRESULT CALLBACK WindowProc(
             InvalidateRect(hwnd, nullptr, FALSE);
         }
 
-        if (menuOpen && GlassClosetShown() && !closetSpinning && UpdateClosetHover((short)LOWORD(lParam), (short)HIWORD(lParam)))
+        if (menuOpen && GlassClosetShown() && !closetSpinning && UpdateClosetHover((short)LOWORD(lParam), (short)HIWORD(lParam)))   // a drag of the player: no
         {
             fullPaintWanted = true;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -20731,6 +21093,14 @@ LRESULT CALLBACK WindowProc(
             }
             if (ScrollMenu(ScrollPage::Rows, menuWheel.Rows(GET_WHEEL_DELTA_WPARAM(wParam))))
                 fullPaintWanted = fullPaintBefore;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        if (CapeFanShown())
+        {
+            if (const int by = menuWheel.Rows(GET_WHEEL_DELTA_WPARAM(wParam))) MoveCapeFan(std::round(capeFanTarget) + by);
+            if (MenuScrolling()) fullPaintWanted = fullPaintBefore;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -21488,12 +21858,8 @@ int WINAPI WinMain(
             // Replay bar: when the click message never reaches the overlay (the game kept the mouse: r57-test8, the
             // bar's buttons did nothing while the keys worked), the button state read here does the same on release.
             {
-                static bool barPressed = false;
-                static uint64_t barPressedAt = 0;
-                const bool barLeft = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-                if (barLeft && !barPressed) barPressedAt = GetTickCount64();
-                if (!barLeft && barPressed && replayBarMode && !menuOpen && overlayWindow &&
-                    replayBarClickSeenAt < barPressedAt)
+                const bool missed = replayBarClicks.Poll((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0, GetTickCount());
+                if (missed && replayBarMode && !menuOpen && overlayWindow)
                 {
                     POINT cursor;
                     if (GetCursorPos(&cursor) && ScreenToClient(overlayWindow, &cursor))
@@ -21503,7 +21869,6 @@ int WINAPI WinMain(
                         InvalidateRect(overlayWindow, nullptr, FALSE);
                     }
                 }
-                barPressed = barLeft;
             }
 
             // Home screen: the top-left "Replays" button opens the Replays panel when the button is let go.

@@ -137,6 +137,7 @@ void Run()
         last.packsRequested = session->PacksRequested();
         last.freeCamera = session->FreeCamera();
         last.rewinding = session->Rewinding();
+        last.inWorld = session->InWorld();
         if (session->GetState() == State::Closed) break;
     }
     std::lock_guard guard(mutex);
@@ -278,7 +279,7 @@ void SeekTo(uint64_t positionMs)
 void SetFreeCamera(bool on)
 {
     std::lock_guard guard(mutex);
-    if (session) session->SwitchCamera(on, Now());
+    if (session) session->SwitchCamera(on);
 }
 
 // Video export: one frame of the paused clock (ReplayServer.h Session::Step).

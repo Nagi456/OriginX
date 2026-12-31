@@ -17,13 +17,14 @@ namespace SmoothScroll {
 struct Spring {
     static constexpr double kPerSecond = 26;   // settles in about 0.3 s
     double x = 0, v = 0;                       // rows, rows per second
+    double rate = kPerSecond;                  // the Cape tab's fan is slower
     bool moving = false;
     void Rest(double at) { x = at; v = 0; moving = true; }
     void Step(double target, double ms) {
         const double dt = std::max(0.0, ms) / 1000, side = x - target;
-        const double j = v + kPerSecond * side, e = std::exp(-kPerSecond * dt);
+        const double j = v + rate * side, e = std::exp(-rate * dt);
         const double left = (side + j * dt) * e;
-        v = (v - kPerSecond * j * dt) * e;
+        v = (v - rate * j * dt) * e;
         x = target + left;
         moving = true;
         // Landed, or a wheel turned back carried it past the end it is going to.

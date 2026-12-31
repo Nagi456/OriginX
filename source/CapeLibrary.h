@@ -6,12 +6,18 @@
 
 // Embedded 2048x1024 atlases are decoded and scaled to the skin channel size on first use.
 namespace CapeLibrary {
-inline constexpr uint32_t MaxId = static_cast<uint32_t>(MyClientSkin::Cape::Developer);
+inline constexpr uint32_t MaxId = static_cast<uint32_t>(MyClientSkin::Cape::Last);
 inline const wchar_t* Name(uint32_t id) {
-    return id == 1 ? L"Founder" : id == 2 ? L"Member" : id == 3 ? L"Patron" : id == 4 ? L"Creator" : id == 5 ? L"Moderator" : id == 6 ? L"Nebula" : id == 7 ? L"Partner" : id == 8 ? L"Developer" : L"なし";   // id 2 (blue) is free for everyone: named after the roles (2026-11-13)
+    constexpr const wchar_t* names[] = {L"なし", L"Founder", L"Member", L"Patron", L"Creator", L"Moderator", L"Nebula", L"Partner", L"Developer",
+        L"Eclipse", L"Aurora", L"Royal", L"Crimson"};
+    static_assert(sizeof(names) / sizeof(names[0]) == MaxId + 1);
+    return names[id <= MaxId ? id : 0];
 }
-inline bool Load(uint32_t id, std::vector<uint8_t>& rgba) {
+// `face`: the outside of the cape alone (seen from behind), RGBA at the design's own size.
+inline constexpr uint32_t FaceWidth = 320, FaceHeight = 512;
+inline bool Load(uint32_t id, std::vector<uint8_t>& rgba, std::vector<uint8_t>& face) {
     rgba.clear();
+    face.clear();
     if (id < 1 || id > MaxId) return false;
     const HMODULE module = GetModuleHandleW(nullptr);
     if (!module) return false;
@@ -41,9 +47,14 @@ inline bool Load(uint32_t id, std::vector<uint8_t>& rgba) {
             SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppRGBA, scaler.Get(), converted.Put())) && converted.Get()) {
             rgba.resize(MyClientSkin::CapeBytes);
             ok = SUCCEEDED(converted->CopyPixels(nullptr, MyClientSkin::CapeWidth * 4, MyClientSkin::CapeBytes, rgba.data()));
+            MyClientLifetime::ReleasePtr<IWICBitmapSource> whole;
+            const WICRect outside{32, 32, static_cast<INT>(FaceWidth), static_cast<INT>(FaceHeight)};
+            face.resize(FaceWidth * FaceHeight * 4);
+            ok = ok && SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppRGBA, frame.Get(), whole.Put())) && whole.Get() &&
+                SUCCEEDED(whole->CopyPixels(&outside, FaceWidth * 4, static_cast<UINT>(face.size()), face.data()));
         }
     }
-    if (!ok) rgba.clear();
+    if (!ok) { rgba.clear(); face.clear(); }
     return ok;
 }
 } // namespace CapeLibrary

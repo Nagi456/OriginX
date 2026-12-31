@@ -286,7 +286,8 @@ inline void UpscaleCape(const uint8_t* small, uint32_t smallWidth, uint8_t* out)
             for (int c = 0; c < 4; ++c) out[(y * CapeWidth + x) * 4 + c] = small[((y / f) * smallWidth + x / f) * 4 + c];
 }
 inline void UpscaleClassicCape(const uint8_t* classic, uint8_t* out) { UpscaleCape(classic, ClassicCapeWidth, out); }
-enum class Cape : uint32_t { Account = 0, Founding = 1, Supporter = 2 /* shown as Standard */, Silver = 3, Creator = 4, Moderator = 5, Nebula = 6, Partner = 7, Developer = 8 };
+enum class Cape : uint32_t { Account = 0, Founding = 1, Supporter = 2 /* shown as Standard */, Silver = 3, Creator = 4, Moderator = 5, Nebula = 6, Partner = 7, Developer = 8,
+    Eclipse = 9, Aurora = 10, Royal = 11, Crimson = 12 /* 9..12: every member, like 2 */, Last = Crimson };
 enum class Operation : uint32_t { Skin = 0, Cape = 1 };
 enum class Result : uint32_t { None = 0, Sent = 1, NoPlayer = 2, Failed = 3, Saved = 4, Unsupported = 5 };
 struct Request {
@@ -309,7 +310,7 @@ inline bool Valid(const Request& data, uint32_t pid) {
 }
 
 // A cape id this build knows (0 = your own, 1..8 OriginX capes).
-inline bool KnownCape(uint32_t id) { return id <= static_cast<uint32_t>(Cape::Developer); }
+inline bool KnownCape(uint32_t id) { return id <= static_cast<uint32_t>(Cape::Last); }
 
 // The skin of a request, checked: the size must be a classic skin shape and the bytes must fit.
 inline bool UsableRequest(const Request& r) {

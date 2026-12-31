@@ -39,5 +39,18 @@ int main()
     assert(ReplayMouse::TrackMs(100, 100, 300, 40000) == 0 && ReplayMouse::TrackMs(200, 100, 300, 40000) == 20000);
     assert(ReplayMouse::TrackMs(-50, 100, 300, 40000) == 0 && ReplayMouse::TrackMs(999, 100, 300, 40000) == 40000);
     assert(ReplayMouse::TrackMs(200, 300, 300, 40000) == 0 && ReplayMouse::TrackMs(200, 100, 300, 0) == 0);
+    // 2026-12-30 author report: "Edit" jumped back in time. The press opened the editor, and its release was then taken for a
+    // second press, on the timeline that now lay under the mouse. One press counts once, whichever way it is noticed.
+    {
+        ReplayMouse::Clicks c;
+        assert(!c.Poll(false, 100));
+        assert(c.Message(1000) && !c.Poll(true, 1031) && !c.Poll(false, 1100));    // the message first, the poll sees it later
+        assert(!c.Poll(true, 2000) && c.Message(2000) && !c.Poll(false, 2090));    // the poll first
+        assert(!c.Poll(true, 3000) && c.Poll(false, 3080) && !c.Message(2995));    // no message until after the release
+        assert(c.Message(3150) && !c.Poll(true, 3160) && !c.Poll(false, 3200));    // the next press right after it
+        assert(c.Message(4000) && !c.Poll(false, 4010));                           // let go of before the poll looked
+        assert(!c.Poll(true, 6000) && c.Poll(false, 6100));                        // and that one does not eat a later press
+        assert(!c.Poll(true, 0xFFFFFFF0u) && c.Poll(false, 5) && !c.Message(0xFFFFFFF1u) && c.Message(9));   // the clock wraps
+    }
     std::puts("replay mouse ok");
 }

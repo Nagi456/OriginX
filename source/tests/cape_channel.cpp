@@ -41,7 +41,7 @@ int main()
     r.capeId = 6; assert(MyClientSkin::UsableRequest(r));
     r.capeId = 7; assert(MyClientSkin::UsableRequest(r));
     r.capeId = 8; assert(MyClientSkin::UsableRequest(r));
-    r.capeId = 9; assert(!MyClientSkin::UsableRequest(r));
+    r.capeId = 13; assert(!MyClientSkin::UsableRequest(r));
     std::puts("cape channel ok");
     return 0;
 }

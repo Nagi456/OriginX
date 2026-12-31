@@ -64,7 +64,8 @@ struct Client {
         for (const auto& m : messages) {
             if (m.empty() || static_cast<uint8_t>(m[0]) != Msg::Game) continue;
             std::vector<std::string> packets;
-            if (!ReadBatch(m, false, packets)) { packets.clear(); assert(ReadBatch(m, true, packets)); }
+            const bool prefix = m.size() > 1 && m[1] == '\xff';   // no compression, said in front of the batch (a first packet of 127 bytes would look the same)
+            if (!ReadBatch(m, prefix, packets)) { packets.clear(); assert(ReadBatch(m, !prefix, packets)); }
             for (auto& p : packets) all.push_back(p);
         }
         return all;
@@ -251,6 +252,7 @@ int main()
     c.Send(Batch({Packet(Id::RequestNetworkSettings, std::string("\x00\x00\x03\x20", 4))}, false));
     c.Pump(1);
     assert(s.GetState() == State::Login && c.Games().back() == UncompressedSettings(settings));   // threshold 65535: answers come uncompressed
+    const std::string me = [] { Out o; o.VarU64(FreeCam::ViewerRuntimeId); return o.b; }();   // the viewer is the recorded player
     std::string login = "\xfe\x00" + std::string(5000, 'L');   // zlib-compressed batch
     c.SendSplit(login, 1000);
     c.Pump(1);
@@ -267,7 +269,8 @@ int main()
     {
         // Before the mark: everything at once, without the recorded setup packets.
         auto g = c.Games();
-        assert(g.size() == 7 && g[4] == startGame && g[5] == chunk && g[6] == PlayStatus(3));
+        FreeCam::Start own; assert(FreeCam::ReadStart(startGame, own) || own.runtimeId == 7);
+        assert(g.size() == 7 && g[4] == FreeCam::ViewerStartGame(startGame, nullptr, s.Rec().start.gameMode) && g[5] == chunk && g[6] == PlayStatus(3));
     }
     // The game is still loading the world (2026-12-01, user report: the recording ran on while Replay connected):
     // the clock waits for SetLocalPlayerAsInitialized (113), the game's own "I am in the world".
@@ -282,7 +285,7 @@ int main()
         auto g = c.Games();
         assert(g.size() == 8 && GameId(g[7]) == Id::MovePlayer);
         In m = Body(g[7]);
-        assert(m.VarU64() == 7);
+        assert(m.VarU64() == FreeCam::ViewerRuntimeId);
         const float x = m.F32le(), y = m.F32le(), z = m.F32le(), pitch = m.F32le(), yaw = m.F32le(), head = m.F32le();
         assert(x == 1.5f && std::fabs(y - 65.62f) < 1e-4 && z == -3.f && pitch == 10.f && yaw == 90.f && head == 91.f);
         assert(m.U8() == 2);
@@ -297,7 +300,7 @@ int main()
         auto g = c.Games();
         if (g.size() <= at || GameId(g[at]) != Id::MovePlayer) return false;
         In m = Body(g[at]);
-        if (m.VarU64() != 7) return false;
+        if (m.VarU64() != FreeCam::ViewerRuntimeId) return false;
         const float x = m.F32le(), y = m.F32le(), z = m.F32le(), pitch = m.F32le(), yaw = m.F32le();
         return x == 1.5f && std::fabs(y - 65.62f) < 1e-4 && z == -3.f && pitch == 10.f && yaw == 90.f;
     };
@@ -333,7 +336,7 @@ int main()
     c.Pump(800);                     // 800 ms at x2 passes the chat line
     {
         auto g = c.Games();
-        assert(g.size() == 14 && g[10] == swing && g[11] == held && g[12] == sound && g[13] == text);
+        assert(g.size() == 14 && g[10] == Packet(FreeCam::Animate, "\x02" + me) && g[11] == Packet(FreeCam::MobEquipment, me + "item") && g[12] == sound && g[13] == text);
     }
     c.Pump(10);
     assert(s.GetState() == State::Finished && s.PositionMs() == 2000);
@@ -702,11 +705,14 @@ int main()
             assert(count(FreeCam::ContainerClose, std::string("\1\xff\0", 3)) == 1);
             c.Send(Batch({Packet(FreeCam::Interact, std::string("\6\1\0", 3))}, true)); c.Pump(1);
             assert(count(FreeCam::ContainerOpen, later) == 1);
-            t.SeekTo(500, c.now);
-            Client again{t, c.now + 10, 0, 0, 0, {}, {}, {}, false};
-            enter(again);
-            Placed p = placed(again);
-            assert(p.start && at(p.at, 210, 90, 310) && p.moved == 1);
+            // 2026-12-30 author request: no loading again. The game stays connected, and the viewer where it is.
+            const auto told = [&](uint32_t id) { int n = 0; for (const auto& p : c.Games()) n += GameId(p) == id; return n; };
+            const int moved = placed(c).moved;
+            t.SeekTo(500, c.now); c.Pump(1);
+            assert(t.GetState() == State::Playing && t.PositionMs() >= 500 && t.PositionMs() < 600 && !t.Rewinding());
+            assert(told(Id::Transfer) == 0 && told(Id::StartGame) == 1 && placed(c).moved == moved);
+            Client& again = c;
+            Placed p;
             // On to behind the portal, then back in front of it: the viewer's place is in the other world, so it starts
             // where the recorded player is at that time.
             t.SeekTo(5000, again.now);
@@ -714,19 +720,27 @@ int main()
             Out n; n.F32le(5.f); n.F32le(30.f); n.F32le(26.f); n.F32le(45.f); n.F32le(36.f); n.F32le(0); n.F32le(0); n.F32le(30.f); n.Raw("more");
             again.Send(Batch({Packet(Id::PlayerAuthInput, n.b)}, true)); again.Pump(1);
             t.SeekTo(1000, again.now);
+            again.Collect();   // the word to connect again is for the old connection
             Client front{t, again.now + 10, 0, 0, 0, {}, {}, {}, false};
             enter(front);
             p = placed(front);
             assert(p.start && at(p.at, 200, 80, 301));
             // From its eyes and back to the free camera behind the portal: near it there, not inside its head or at the
-            // place before.
+            // place before; and still the same connection.
             t.SeekTo(5000, front.now); front.Pump(5);
             front.Send(Batch({Packet(Id::PlayerAuthInput, n.b)}, true)); front.Pump(1);
-            t.SwitchCamera(true, front.now);
-            Client other{t, front.now + 10, 0, 0, 0, {}, {}, {}, false};
-            enter(other);
-            p = placed(other);
-            assert(p.start && at(p.at, 28, 40, 37) && std::fabs(p.portalX - 28.f) < 0.01f && std::fabs(p.portalY - 40.f) < 0.01f);
+            t.SwitchCamera(false); front.Pump(1);
+            const auto viewer = [&] {   // the last pose the viewer was put at
+                Pose at{};
+                for (const auto& packet : front.Games())
+                    if (GameId(packet) == Id::MovePlayer) { In in = Body(packet); if (in.VarU64() == FreeCam::ViewerRuntimeId) { at.x = in.F32le(); at.y = in.F32le(); at.z = in.F32le(); } }
+                return at;
+            };
+            assert(!t.FreeCamera() && std::fabs(viewer().x - 28.f) < 0.01f && std::fabs(viewer().z - 37.f) < 0.01f);
+            t.SwitchCamera(true); front.Pump(1);
+            assert(t.FreeCamera() && std::fabs(viewer().x - 28.f) < 0.01f && std::fabs(viewer().y - 40.f) < 0.01f);
+            int types = 0; for (const auto& packet : front.Games()) { types += GameId(packet) == FreeCam::SetPlayerGameType; assert(GameId(packet) != Id::Transfer); }
+            assert(types == 2 && t.GetState() == State::Playing);
         }
         write(true);
         {   // a portal before the mark leaves the viewer where the recording begins; its own place in the portal is not used
@@ -742,6 +756,98 @@ int main()
             enter(c);
             const Placed p = placed(c);
             assert(at(p.at, 1000, 32769.62f, 1000) && p.portalX == 50.f);
+        }
+        // 2026-12-30 author reports: seen from the player's eyes, the inventory it opened stayed open until the viewer closed it
+        // (the recorded answer says "you closed it yourself", which a viewer did not); and after a jump the game was gone.
+        {
+            MyClientReplay::Writer w;
+            assert(w.Open(path, 1700000000000ull, 0, "26.51.1"));
+            const auto put = [&](const std::string& packet, uint64_t when, bool sent = false) { assert(w.Append(packet.data(), packet.size(), when, sent)); };
+            put(settings, 0); put(info, 0); put(stack, 0); put(joined, 0); put(PlayStatus(3), 10); put(input(5, 70, 5, 0), 100, true);
+            assert(w.Mark(1000));
+            const std::string where("\0\0\0\1", 4);
+            put(Packet(FreeCam::ContainerOpen, std::string("\2\xff", 2) + where), 2000);
+            put(Packet(FreeCam::ContainerClose, std::string("\2\xf7\0", 3)), 2500, true);
+            put(Packet(FreeCam::ContainerClose, std::string("\2\xf7\0", 3)), 2540);
+            put(Packet(FreeCam::ContainerOpen, std::string("\3\xff", 2) + where), 3000);
+            put(Packet(FreeCam::ContainerClose, std::string("\3\xf7\0", 3)), 4000, true);
+            put(Packet(FreeCam::ContainerClose, std::string("\3\xf7\0", 3)), 4040);
+            put(Packet(FreeCam::ContainerOpen, std::string("\4\0", 2) + where), 5000);     // a chest the server closes
+            put(Packet(FreeCam::ContainerClose, std::string("\4\0\1", 3)), 5500);
+            put(Packet(FreeCam::ModalForm, "form"), 6000);
+            put(Packet(101, "answer"), 6500, true);
+            for (int i = 0; i < 6; ++i) put(Packet(Id::MovePlayer, std::string(1u << 20, 'x')), 9000);
+            put(text, 9900);
+            w.Close();
+            const auto closes = [](Client& c, const std::string& body) { int n = 0; for (const auto& p : c.Games()) n += p == Packet(FreeCam::ContainerClose, body); return n; };
+            const auto all = [](Client& c, uint32_t id) { int n = 0; for (const auto& p : c.Games()) n += GameId(p) == id; return n; };
+            {
+                Session t; t.SetFreeCamera(false); assert(t.Open(std::fopen(path, "rb")));
+                Client c{t, 1000, 0, 0, 0, {}, {}, {}, false};
+                enter(c);
+                assert(t.InWorld());
+                c.Pump(1100);
+                assert(all(c, FreeCam::ContainerOpen) == 1 && all(c, FreeCam::ContainerClose) == 0);
+                c.Pump(450);
+                assert(closes(c, std::string("\2\xff\1", 3)) == 1);          // the server closes it, when the player did
+                c.Send(Batch({Packet(FreeCam::ContainerClose, std::string("\2\xff\1", 3))}, true));   // the game says it did: no echo
+                c.Pump(100);
+                assert(all(c, FreeCam::ContainerClose) == 1);
+                // the viewer closes the second one by hand: answered at once, and nothing more when the player closes it
+                c.Pump(500);
+                assert(all(c, FreeCam::ContainerOpen) == 2);
+                c.Send(Batch({Packet(FreeCam::ContainerClose, std::string("\3\xff\0", 3))}, true)); c.Pump(1);
+                assert(closes(c, std::string("\3\xff\0", 3)) == 1);
+                c.Pump(1500);
+                assert(all(c, FreeCam::ContainerClose) == 2);
+                c.Pump(1000);
+                assert(closes(c, std::string("\4\0\1", 3)) == 1 && all(c, FreeCam::ContainerClose) == 3);
+                c.Pump(500);
+                assert(all(c, FreeCam::ModalForm) == 1 && all(c, FreeCam::CloseForm) == 0);
+                c.Pump(600);
+                assert(all(c, FreeCam::CloseForm) == 1);
+                // A jump back while megabytes are still on the way goes behind them, on the same connection.
+                c.Pump(2600);
+                assert(t.Backlog() > (1u << 20));
+                t.SeekTo(500, c.now);
+                assert(t.GetState() == State::Playing && t.PositionMs() == 500 && t.InWorld());
+                for (int i = 0; i < 20; ++i) c.Pump(5);
+                assert(all(c, Id::Transfer) == 0 && t.Backlog() < (1u << 20));
+            }
+            // Into another dimension the game does connect again: that word must not be dropped with what is queued.
+            {
+                MyClientReplay::Writer far;
+                assert(far.Open(path, 1700000000000ull, 0, "26.51.1"));
+                const auto add = [&](const std::string& packet, uint64_t when, bool sent = false) { assert(far.Append(packet.data(), packet.size(), when, sent)); };
+                add(settings, 0); add(info, 0); add(stack, 0); add(joined, 0); add(PlayStatus(3), 10); add(input(5, 70, 5, 0), 100, true);
+                assert(far.Mark(1000));
+                add(portal(1, 25, 40, 37), 3000);
+                for (int i = 0; i < 6; ++i) add(Packet(Id::MovePlayer, std::string(1u << 20, 'x')), 4000);
+                add(text, 9900);
+                far.Close();
+                Session t; assert(t.Open(std::fopen(path, "rb")));
+                Client c{t, 1000, 0, 0, 0, {}, {}, {}, false};
+                enter(c);
+                c.Pump(3100);
+                assert(t.Backlog() > (1u << 20));
+                t.SeekTo(500, c.now);
+                assert(t.GetState() == State::Waiting && !t.InWorld());
+                int found = 0;
+                for (const auto& d : t.out) {
+                    In in(d); in.U8(); in.U24le();
+                    std::vector<Frame> frames; assert(ReadFrames(in, frames));
+                    for (const auto& f : frames) if (f.body == Batch({FreeCam::TransferHere(t.port)}, true)) { ++found; assert(f.reliability == 2); }
+                }
+                assert(found == 1);
+            }
+            write(true);
+            {   // the free camera shows none of the recorded screens
+                Session t; assert(t.Open(std::fopen(path, "rb")));
+                Client c{t, 1000, 0, 0, 0, {}, {}, {}, false};
+                enter(c);
+                c.Pump(6000);
+                assert(all(c, FreeCam::ContainerOpen) == 0 && all(c, FreeCam::ContainerClose) == 0 && all(c, FreeCam::CloseForm) == 0);
+            }
         }
     }
 

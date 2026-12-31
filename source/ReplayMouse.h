@@ -33,6 +33,35 @@ private:
     uint64_t since_ = 0;
 };
 
+// One press of the left button counts once. It comes as a window message, or, when the game keeps the mouse, only as the
+// button's state read every tick (r57-test8). Times: the message's own and GetTickCount, both 32 bits of the same clock.
+class Clicks
+{
+public:
+    // The message of a press made at `at`. False = it was already done as a release seen by Poll.
+    bool Message(uint32_t at)
+    {
+        if (polled_ && static_cast<int32_t>(at - polledAt_) <= 0) return false;
+        taken_ = true; takenAt_ = at;
+        return true;
+    }
+    // Every tick. True = the button was let go and no message came for that press.
+    bool Poll(bool down, uint32_t now)
+    {
+        if (down && !was_ && taken_ && now - takenAt_ > 500) taken_ = false;   // that message's press was too short to be seen here
+        const bool released = !down && was_;
+        was_ = down;
+        if (!released) return false;
+        if (taken_) { taken_ = false; return false; }
+        polled_ = true; polledAt_ = now;
+        return true;
+    }
+
+private:
+    bool was_ = false, taken_ = false, polled_ = false;
+    uint32_t takenAt_ = 0, polledAt_ = 0;
+};
+
 // The time under x on the progress line from left to right.
 inline uint64_t TrackMs(int x, int left, int right, uint64_t lengthMs)
 {

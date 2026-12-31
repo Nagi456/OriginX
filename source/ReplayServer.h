@@ -16,6 +16,7 @@
 // No sockets here: Session takes datagrams in and hands datagrams out, so the whole exchange is unit-tested on the
 // host (tests/replay_server.cpp). ReplayPlayer.h runs it on a Windows UDP socket.
 #include "ReplayChunks.h"
+#include "ReplayWorld.h"
 #include "ReplayArmor.h"
 #include "ReplayFormat.h"
 #include "ReplayPoseTrack.h"
@@ -202,7 +203,7 @@ namespace FreeCam {
 constexpr uint32_t LevelEvent = 25, PlaySound = 86, SpawnParticle = 118, LevelSoundEvent = 123, LevelEventGeneric = 124;
 constexpr uint32_t PlayerList = 63, PlayerSkin = 93, AddPlayer = 12, SetPlayerGameType = 62, Respawn = 45, MobEquipment = 31, Animate = 44,
                    CorrectPrediction = 161, UpdateAbilities = 187, SetTime = 10, ChangeDimension = 61,
-                   Interact = 33, ContainerOpen = 46, ContainerClose = 47, ModalForm = 100, OpenSign = 303;
+                   Interact = 33, ContainerOpen = 46, ContainerClose = 47, ModalForm = 100, ModalFormResponse = 101, OpenSign = 303, CloseForm = 310;
 constexpr uint64_t ViewerRuntimeId = 0x7FFFFFF0u;   // far above any id a server hands out, and within 32 bits (some fields are read as 32-bit varints)
 constexpr int64_t ViewerUniqueId = int64_t(1) << 40;
 constexpr int32_t Spectator = 6;
@@ -221,11 +222,11 @@ inline bool ReadStart(const std::string& packet, Start& s) {
 }
 // The same StartGame for the viewer: its own ids, spectator, and `at` as its place (null: the recorded one, where the
 // recorded player had joined - 32769 blocks up when that was a first join); everything else unchanged.
-inline std::string ViewerStartGame(const std::string& packet, const Pose* at = nullptr) {
+inline std::string ViewerStartGame(const std::string& packet, const Pose* at = nullptr, int32_t gameMode = Spectator) {
     In in = Body(packet);
     in.VarU64(); in.VarU64(); in.VarU64();
     if (!in.ok) return packet;
-    Out o; o.Raw(Header(Id::StartGame)); o.VarU64(ZigZag(ViewerUniqueId)); o.VarU64(ViewerRuntimeId); o.VarU64(ZigZag(Spectator));
+    Out o; o.Raw(Header(Id::StartGame)); o.VarU64(ZigZag(ViewerUniqueId)); o.VarU64(ViewerRuntimeId); o.VarU64(ZigZag(gameMode));
     if (at && in.Left() >= 20) {
         o.F32le(at->x); o.F32le(at->y); o.F32le(at->z); o.F32le(at->pitch); o.F32le(at->yaw);
         in.at += 20;
@@ -233,6 +234,42 @@ inline std::string ViewerStartGame(const std::string& packet, const Pose* at = n
     o.Raw(packet.data() + in.at, packet.size() - in.at);
     return o.b;
 }
+// Seen from the recorded player's eyes the viewer is that player: a packet about it, under the viewer's ids. The game keeps
+// the ids it was given at the start, so the view can change without connecting again. Other packets come back as they are.
+inline std::string AsViewer(uint32_t id, const std::string& packet, const Start& self) {
+    In in = Body(packet);
+    const auto runtime = [&](size_t before) -> std::string {   // the runtime id stands `before` bytes behind the header
+        in.Skip(before);
+        const size_t from = in.at;
+        if (in.VarU64() != self.runtimeId || !in.ok) return packet;
+        Out o; o.Raw(packet.data(), from); o.VarU64(ViewerRuntimeId); o.Raw(packet.data() + in.at, packet.size() - in.at);
+        return o.b;
+    };
+    const auto unique = [&](int skip) -> std::string {   // one of its varints is the unique id
+        for (int i = 0; i < skip; ++i) in.VarU64();
+        const size_t from = in.at;
+        if (UnZigZag(in.VarU64()) != self.uniqueId || !in.ok) return packet;
+        Out o; o.Raw(packet.data(), from); o.VarU64(ZigZag(ViewerUniqueId)); o.Raw(packet.data() + in.at, packet.size() - in.at);
+        return o.b;
+    };
+    switch (id) {
+    case 18: case 19: case 27: case 28: case 29: case 31: case 32: case 39: case 40: case 111: case 138: case 318: return runtime(0);
+    case Animate: return runtime(1);
+    case Respawn: return runtime(13);
+    case 17: in.VarU64(); return runtime(0);              // the taker of an item
+    case 41: case 151: return unique(1);                  // the rider; UpdatePlayerGameType
+    case UpdateAbilities: {
+        uint64_t u = in.U32le(); u |= static_cast<uint64_t>(in.U32le()) << 32;
+        if (!in.ok || static_cast<int64_t>(u) != self.uniqueId) return packet;
+        Out o; o.Raw(Header(id)); o.U32le(static_cast<uint32_t>(ViewerUniqueId)); o.U32le(static_cast<uint32_t>(static_cast<uint64_t>(ViewerUniqueId) >> 32));
+        o.Raw(packet.data() + in.at, packet.size() - in.at);
+        return o.b;
+    }
+    default: return packet;
+    }
+}
+inline std::string GameTypePacket(int32_t gameMode) { Out o; o.Raw(Header(SetPlayerGameType)); o.VarU64(ZigZag(gameMode)); return o.b; }
+inline std::string RemoveActor(int64_t uniqueId) { Out o; o.Raw(Header(14)); o.VarU64(ZigZag(uniqueId)); return o.b; }
 // ChangeDimension (dimension, position, ...) that puts the viewer at `at`.
 inline std::string ViewerChangeDimension(const std::string& packet, const Pose& at) {
     In in = Body(packet);
@@ -388,13 +425,14 @@ inline std::string AddRecordedPlayer(const Player& p, const Start& s) {
     return o.b;
 }
 // The viewer may fly through everything (the spectator mode asks for it; this says it outright).
-inline std::string ViewerAbilities() {
+constexpr uint32_t Flies = (1u << 8) | (1u << 9) | (1u << 10) | (1u << 17), Walks = 0x3F;   // invulnerable, flying, may fly, no clip; build ... attack
+inline std::string ViewerAbilities(uint32_t enabled = Flies) {
     Out o; o.Raw(Header(UpdateAbilities));
     o.U32le(static_cast<uint32_t>(ViewerUniqueId)); o.U32le(static_cast<uint32_t>(static_cast<uint64_t>(ViewerUniqueId) >> 32));
     o.U8(1); o.U8(0); o.U8(1);
     o.U16le(1);                                                      // base layer
     o.U32le(0xFFFFFu);                                               // every ability is set by this layer
-    o.U32le((1u << 8) | (1u << 9) | (1u << 10) | (1u << 17));        // invulnerable, flying, may fly, no clip
+    o.U32le(enabled);
     o.F32le(0.05f); o.F32le(1.f); o.F32le(0.1f);
     return o.b;
 }
@@ -649,29 +687,40 @@ public:
     // under ids other than StartGame's (999), so the entry was never found and the free camera was turned off.
     // Now the viewer flies either way; without the entry the recorded player is just not shown.
     void SetFreeCamera(bool on) { freeCamera_ = on; }
-    bool FreeCamera() const { return freeCamera_; }
+    bool FreeCamera() const { return freeCamera_ != cameraLater_; }   // what was asked for last
 
     // Jumps to `ms` (from the record mark). Forward: the records up to there go out at once (without their sounds and
-    // particles). Back: the game is sent to this same server again (Transfer, the world kept on screen) and the
-    // recording is played from its start up to there; the viewer's camera is put back where it was.
+    // particles). Back: the recording is read from its start up to there without sending, and the game, still connected, is
+    // told only what is different (Rewind). Into another dimension it connects again (Transfer to this same server): a new
+    // world has to be loaded anyway.
     void SeekTo(uint64_t ms, uint64_t now) {
         if (ms > rec_.LengthMs()) ms = rec_.LengthMs();
+        back_ = -1;
         if (state_ != State::Playing && state_ != State::Finished) { seekTo_ = static_cast<double>(ms); return; }
         if (static_cast<double>(ms) >= playMs_) { seekTo_ = static_cast<double>(ms); if (state_ == State::Finished) state_ = State::Playing; return; }
-        SendGame({FreeCam::TransferHere(port)});
-        Flush(now);
-        Restart(static_cast<double>(ms));
+        if (WorldOf(static_cast<double>(ms)) != WorldOf(playMs_)) { SendBack(now); Restart(static_cast<double>(ms)); return; }
+        if (!Settled()) { back_ = static_cast<double>(ms); seekTo_ = -1; return; }   // it still loads: right after (Play)
+        Rewind(static_cast<double>(ms), now);
     }
     bool Rewinding() const { return rewinding_; }
-    // The camera changed while playing: the game connects again and the playback goes on from the same time.
-    void SwitchCamera(bool free, uint64_t now) {
+    // The game has finished loading the replay's world (again, after a jump into another dimension).
+    bool InWorld() const { return inWorld_; }
+    size_t Backlog() const { return queuedBytes_ + unacked_.size() * mtu_; }
+    // The camera changed: the viewer becomes the recorded player, or steps out of it, in the same world and at the same time.
+    void SwitchCamera(bool free) {
+        cameraLater_ = false;
+        if (free == freeCamera_) return;
+        if (state_ != State::Playing && state_ != State::Finished) { freeCamera_ = free; return; }
+        if (!Settled()) { cameraLater_ = true; return; }
+        std::vector<std::string> batch;
+        LeaveSelf(batch);
         freeCamera_ = free;
-        if (state_ != State::Playing && state_ != State::Finished) return;
-        const double at = playMs_;
-        SendGame({FreeCam::TransferHere(port)});
-        Flush(now);
-        Restart(at);
-        if (free) haveViewerPose_ = false;   // it was in the recorded player's head: starts behind it
+        if (free) {
+            haveViewerPose_ = haveLastRecorded_;
+            if (haveLastRecorded_) viewerPose_ = rec_.HasSelf() ? FreeCam::Behind(lastRecorded_) : lastRecorded_;
+        }
+        EnterSelf(batch, true);
+        SendGame(batch);
     }
     bool HasViewerPose() const { return haveViewerPose_; }
     uint16_t port = 0;   // our port (shown in the ping answer)
@@ -701,7 +750,7 @@ public:
         if (!diag_.refused.empty()) text += "; the game could not read packet" + diag_.refused;
         text += "; from the game:";
         for (const auto& [id, count] : diag_.fromGame) text += " " + std::to_string(id) + "x" + std::to_string(count);
-        text += "; ground: asked for " + std::to_string(chunks_.asked) + ", given " + std::to_string(chunks_.given) + ", not recorded yet " +
+        text += "; jumps back while connected " + std::to_string(diag_.rewinds) + "; ground: asked for " + std::to_string(chunks_.asked) + ", given " + std::to_string(chunks_.given) + ", not recorded yet " +
                 std::to_string(chunks_.unknown);
         text += "; blob misses " + std::to_string(diag_.blobMisses) + ", hits " + std::to_string(diag_.blobHits) +
                 "; unreadable batches " + std::to_string(diag_.unreadable) + "; last from the game: " + ids(diag_.lastFromGame) +
@@ -776,7 +825,6 @@ public:
         Flush(now);
     }
 
-    size_t Backlog() const { return queuedBytes_ + unacked_.size() * mtu_; }
 
 private:
     struct Sent { std::vector<Frame> frames; uint64_t sentAt; };
@@ -800,6 +848,7 @@ private:
     bool compression_ = false;   // every batch now carries the compression byte (after NetworkSettings, unless the Login came without one)
     bool packsRequested_ = false;
     // playback
+    ReplayWorld world_;          // who and what is there, and the recorded player's own state
     ReplayChunks chunks_;        // the blocks known at this moment of the recording, for the game's requests
     Record pending_; bool hasPending_ = false, ended_ = false;
     uint64_t fileMs_ = 0;        // time of the last record taken from the file
@@ -809,6 +858,7 @@ private:
     int32_t timeOverride_ = -1; uint64_t timeSentAt_ = 0; bool spawned_ = false;
     double stepMs_ = 0;   // Step while paused, added by the next Play
     uint32_t window_ = 1;    // the viewer's next inventory window
+    int screen_ = -1; uint32_t screenType_ = 0xFF;   // first person: the recorded player's window that is open now (-1: none)
     ReplayArmor armor_;
     std::string selfSkin_;   // the recorded player's skin since it changed it, for its stand-in
     bool inWorld_ = false;   // the game finished loading the world: the clock runs
@@ -816,6 +866,7 @@ private:
     static constexpr uint64_t kInWorldWaitMs = 30000;
     uint64_t tick_ = 0;
     bool freeCamera_ = true, selfShown_ = false, viewerReady_ = false;
+    double back_ = -1; bool cameraLater_ = false;   // a jump back and a change of the view asked for while the game was loading
     double seekTo_ = -1;            // a jump forward still to make (ms after the mark); -1 = none
     double skipUntil_ = -1;         // records up to here are a jump's: no sounds and particles
     bool rewinding_ = false, haveViewerPose_ = false;
@@ -828,7 +879,7 @@ private:
     // Diagnostics(): kept over a jump back (Restart).
     struct Diag {
         std::map<uint32_t, uint32_t> fromGame;   // game packets the game sent, by id
-        uint32_t unreadable = 0, connections = 0;
+        uint32_t unreadable = 0, connections = 0, rewinds = 0;
         uint64_t blobMisses = 0, blobHits = 0, playingAt = 0, endAt = 0;
         std::deque<uint32_t> lastFromGame, lastToGame;
         std::string gameDisconnect, end, refused;
@@ -882,19 +933,128 @@ private:
     double smoothStart_ = 0, smoothLen_ = 0, smoothDone_ = -1, lastPoseAt_ = -1;
     uint64_t lastSmoothAt_ = 0;
 
-    // Back to waiting for the game, the recording from its start (a jump back; see SeekTo).
+    // Tells the game to connect again. Restart drops everything still queued, and the word was dropped with it when megabytes of
+    // the recording were on the way: the game waited for a server that had begun anew. So then it goes ahead of all that,
+    // unordered (reliability 2), as the packets before it never come.
+    void SendBack(uint64_t now) {
+        if (queue_.empty() && unacked_.size() < 1024) { SendGame({FreeCam::TransferHere(port)}); Flush(now); return; }
+        Keep(diag_.lastToGame, Id::Transfer);
+        Frame f; f.reliability = 2; f.reliableIndex = reliableIndex_++; f.body = Batch({FreeCam::TransferHere(port)}, compression_);
+        Emit({f}, now);
+    }
+
+    // In the replay's world and told about it: it can be changed from now on.
+    bool Settled() const { return inWorld_ && spawned_; }
+    size_t WorldOf(double ms) const { return rec_.WorldAt(rec_.markMs + static_cast<uint64_t>(ms)); }
+    std::string Mine(const std::string& packet) const { return FreeCam::AsViewer(GameId(packet), packet, rec_.start); }
+
+    // The recorded player goes off the viewer's screen: the player it is seen as, or what the viewer has of it.
+    void LeaveSelf(std::vector<std::string>& batch) {
+        if (freeCamera_) {
+            if (selfShown_) batch.push_back(FreeCam::RemoveActor(rec_.start.uniqueId));
+            selfShown_ = false;
+            return;
+        }
+        if (screen_ >= 0) { Out o; o.Raw(Header(FreeCam::ContainerClose)); o.U8(static_cast<uint32_t>(screen_)); o.U8(screenType_); o.U8(1); batch.push_back(o.b); screen_ = -1; }
+        for (const auto& p : world_.LeaveSelf()) batch.push_back(Mine(p));
+    }
+    // And comes back as it is at this moment. `turned`: the view changed (the viewer's own place and way of moving too).
+    void EnterSelf(std::vector<std::string>& batch, bool turned) {
+        track_.Clear(); haveShown_ = smoothing_ = false; lastPoseAt_ = -1;
+        const std::string link = world_.SelfLink();
+        if (!freeCamera_) {
+            bool mode = false, abilities = false;
+            for (const auto& [key, p] : world_.Self()) { mode = mode || key == "62"; abilities = abilities || key == "187"; }
+            if (!mode) batch.push_back(FreeCam::GameTypePacket(rec_.start.gameMode));
+            if (!abilities) batch.push_back(FreeCam::ViewerAbilities(FreeCam::Walks));
+            for (const auto& [key, p] : world_.Self()) batch.push_back(Mine(p));
+            if (haveLastRecorded_) {
+                const Pose& r = lastRecorded_;
+                batch.push_back(MovePlayer(FreeCam::ViewerRuntimeId, r.x, r.y, r.z, r.pitch, r.yaw, r.headYaw, ++tick_));
+                shown_ = r; haveShown_ = true;
+            }
+            if (!link.empty()) batch.push_back(Mine(link));
+            return;
+        }
+        if (turned) {
+            batch.push_back(FreeCam::GameTypePacket(FreeCam::Spectator));
+            batch.push_back(FreeCam::ViewerAbilities());
+            if (haveViewerPose_) batch.push_back(FreeCam::MoveViewer(viewerPose_, ++tick_));
+        }
+        if (!rec_.HasSelf()) return;
+        selfShown_ = true;
+        FreeCam::Start at = rec_.start;
+        if (haveLastRecorded_) { at.x = lastRecorded_.x; at.y = lastRecorded_.y; at.z = lastRecorded_.z; at.pitch = lastRecorded_.pitch; at.yaw = lastRecorded_.yaw; }
+        batch.push_back(FreeCam::ReplayedPlayerList(rec_.self));
+        batch.push_back(FreeCam::AddRecordedPlayer(rec_.self, at));
+        if (!selfSkin_.empty()) batch.push_back(selfSkin_);
+        if (const std::string worn = armor_.Packet(rec_.runtimeId); !worn.empty()) batch.push_back(worn);
+        for (const auto& [key, p] : world_.Self())   // what others see of it
+            if (const uint32_t id = GameId(p); id == 28 || id == 31 || id == 39) batch.push_back(p);
+        if (haveLastRecorded_) { trackShown_ = ValuesOf(lastRecorded_); lastTracked_ = lastRecorded_; batch.push_back(MoveTo(trackShown_)); }
+        if (!link.empty()) batch.push_back(link);
+    }
+
+    // What a record means for the state of the world (the viewer is told elsewhere).
+    void Know(const Record& r) {
+        const uint32_t id = GameId(r.data);
+        Pose pose;
+        if (r.sent) {
+            if (id == Id::PlayerAuthInput && ReadPose(r.data, pose)) { lastRecorded_ = pose; haveLastRecorded_ = true; }
+            else if (id == FreeCam::MobEquipment) world_.RecordHand(r.data);
+        }
+        else if (Replayed(r.data)) {
+            chunks_.Record(id, r.data);
+            world_.Record(id, r.data);
+            if (rec_.HasSelf()) {
+                armor_.Record(r.data);
+                if (id == FreeCam::PlayerSkin) if (const std::string skin = FreeCam::ReplayedPlayerSkin(r.data, rec_.self); !skin.empty()) selfSkin_ = skin;
+            }
+        }
+    }
+    // Back in time within the same world, the game stays connected: it is told what is different there.
+    void Rewind(double target, uint64_t now) {
+        std::vector<std::string> batch;
+        LeaveSelf(batch);
+        for (auto& p : world_.Leave()) batch.push_back(std::move(p));
+        const ReplayWorld world = std::move(world_);
+        const ReplayChunks chunks = std::move(chunks_);
+        world_.Begin(rec_.start.uniqueId, rec_.runtimeId); chunks_.Clear(); armor_.Clear(); selfSkin_.clear();
+        rec_.Rewind();
+        hasPending_ = ended_ = haveLastRecorded_ = false; fileMs_ = 0;
+        while (rec_.Next(pending_)) {
+            const uint64_t at = fileMs_ + pending_.delta;
+            if (at >= rec_.markMs && static_cast<double>(at - rec_.markMs) > target) { hasPending_ = true; break; }
+            fileMs_ = at;
+            if (!pending_.mark && !pending_.data.empty()) Know(pending_);
+        }
+        for (auto& p : ReplayWorld::Columns(world, world_)) batch.push_back(std::move(p));
+        for (auto& p : ReplayChunks::Back(chunks, chunks_)) batch.push_back(std::move(p));
+        for (auto& p : world_.Enter()) batch.push_back(std::move(p));
+        EnterSelf(batch, false);
+        std::vector<std::string> part; size_t bytes = 0;
+        for (auto& p : batch) {
+            bytes += p.size(); part.push_back(std::move(p));
+            if (bytes > (256u << 10)) { SendGame(part); part.clear(); bytes = 0; }
+        }
+        if (!part.empty()) SendGame(part);
+        playMs_ = skipUntil_ = target; seekTo_ = back_ = -1; stepMs_ = 0; timeSentAt_ = 0;
+        lastPlayAt_ = now; state_ = State::Playing; ++diag_.rewinds;
+    }
+
+    // Back to waiting for the game, the recording from its start (a jump back into another dimension; see SeekTo).
     void Restart(double target) {
         // The viewer's place counts only in the world it was in.
         if (rec_.WorldAt(rec_.markMs + static_cast<uint64_t>(target)) != rec_.WorldAt(rec_.markMs + static_cast<uint64_t>(playMs_)))
             haveViewerPose_ = false;
-        state_ = State::Waiting; stateAt_ = 0; lastHeard_ = 0; clientIp_ = 0; clientPort_ = 0;
+        state_ = State::Waiting; stateAt_ = 0; lastHeard_ = 0; inWorld_ = false; screen_ = -1; clientIp_ = 0; clientPort_ = 0;
         datagramSeq_ = reliableIndex_ = orderIndex_ = 0; splitId_ = 0;
         queue_.clear(); queuedBytes_ = 0; unacked_.clear(); acks_.clear(); seenReliable_.clear(); splits_.clear();
         compression_ = false;
-        chunks_.Clear(); selfSkin_.clear(); track_.Clear(); armor_.Clear();
+        chunks_.Clear(); world_.Clear(); selfSkin_.clear(); track_.Clear(); armor_.Clear();
         rec_.Rewind();
         hasPending_ = ended_ = false; fileMs_ = 0; playMs_ = 0; selfShown_ = false; viewerReady_ = false;
-        seekTo_ = target; rewinding_ = true;
+        seekTo_ = target; back_ = -1; rewinding_ = true;
         haveShown_ = smoothing_ = false; lastPoseAt_ = -1;
     }
 
@@ -917,7 +1077,7 @@ private:
         const bool jump = !haveShown_ || !reachedMark || poseAt <= skipUntil_ || lastPoseAt_ < 0 || poseAt < lastPoseAt_ ||
                           far(shown_.x, pose.x) || far(shown_.y, pose.y) || far(shown_.z, pose.z);
         if (jump) {
-            batch.push_back(MovePlayer(rec_.runtimeId, pose.x, pose.y, pose.z, pose.pitch, pose.yaw, pose.headYaw, ++tick_));
+            batch.push_back(MovePlayer(FreeCam::ViewerRuntimeId, pose.x, pose.y, pose.z, pose.pitch, pose.yaw, pose.headYaw, ++tick_));
             shown_ = pose; haveShown_ = true; smoothing_ = false;
         } else {
             smoothFrom_ = shown_; smoothTo_ = pose; smoothStart_ = poseAt;
@@ -943,7 +1103,7 @@ private:
         lastTracked_ = pose;
     }
     void TrackStep(uint64_t now, std::vector<std::string>& batch) {
-        if (!FreeCamera() || now - trackAt_ < 12) return;
+        if (!freeCamera_ || now - trackAt_ < 12) return;
         ReplayPoseTrack::Values v;
         if (!track_.At(playMs_, v) || v == trackShown_) return;
         trackShown_ = v; trackAt_ = now;
@@ -951,11 +1111,11 @@ private:
     }
     // The pose in between, about every 8 ms of real time while the playback clock moves (never twice the same).
     void SmoothStep(uint64_t now, std::vector<std::string>& batch) {
-        if (!smoothing_ || FreeCamera()) return;
+        if (!smoothing_ || freeCamera_) return;
         const double t = std::min(1.0, std::max(0.0, (playMs_ - smoothStart_) / smoothLen_));
         if (t <= smoothDone_ || (t < 1.0 && now - lastSmoothAt_ < 8)) return;
         shown_ = Lerp(smoothFrom_, smoothTo_, static_cast<float>(t));
-        batch.push_back(MovePlayer(rec_.runtimeId, shown_.x, shown_.y, shown_.z, shown_.pitch, shown_.yaw, shown_.headYaw, ++tick_));
+        batch.push_back(MovePlayer(FreeCam::ViewerRuntimeId, shown_.x, shown_.y, shown_.z, shown_.pitch, shown_.yaw, shown_.headYaw, ++tick_));
         smoothDone_ = t; lastSmoothAt_ = now;
         if (t >= 1.0) smoothing_ = false;
     }
@@ -1075,7 +1235,7 @@ private:
         if (state_ == State::Playing || state_ == State::Finished) {
             std::vector<std::string> ground;
             size_t groundBytes = 0;
-            if (FreeCamera())
+            if (freeCamera_)
                 for (const auto& p : packets) {
                     if (GameId(p) == FreeCam::Interact) {
                         const std::string answer = FreeCam::InventoryAnswer(p, haveViewerPose_ ? viewerPose_ : viewerStart_, window_);
@@ -1083,6 +1243,9 @@ private:
                     }
                     else if (GameId(p) == FreeCam::ContainerClose) ground.push_back(p);   // the server says it back, then it is closed
                 }
+            else   // the viewer closes the recorded player's window by hand: the game waits for the answer
+                for (const auto& p : packets)
+                    if (GameId(p) == FreeCam::ContainerClose && screen_ >= 0 && Body(p).U8() == static_cast<uint32_t>(screen_)) { ground.push_back(p); screen_ = -1; }
             for (const auto& p : packets) {
                 Pose pose;
                 if (GameId(p) == kSetLocalPlayerAsInitialized || GameId(p) == Id::PlayerAuthInput) inWorld_ = true;
@@ -1118,16 +1281,17 @@ private:
         return far(a.x, b.x, 0.05f) || far(a.y, b.y, 0.05f) || far(a.z, b.z, 0.05f) || far(a.pitch, b.pitch, 0.5f) || far(a.yaw, b.yaw, 0.5f);
     }
     void HoldAtRecordedPose(const Pose& viewer) {
-        if (FreeCamera() || !haveLastRecorded_ || !(paused_ || state_ == State::Finished)) return;
+        if (freeCamera_ || !haveLastRecorded_ || !(paused_ || state_ == State::Finished)) return;
         if (!PoseMoved(viewer, lastRecorded_)) return;
         const Pose& r = lastRecorded_;
-        SendGame({MovePlayer(rec_.runtimeId, r.x, r.y, r.z, r.pitch, r.yaw, r.headYaw, ++tick_)});
+        SendGame({MovePlayer(FreeCam::ViewerRuntimeId, r.x, r.y, r.z, r.pitch, r.yaw, r.headYaw, ++tick_)});
         shown_ = r; smoothing_ = false;   // held at the recorded pose, not in between
     }
 
     void SendStack(uint64_t now) { SendGame({rec_.packStack}); state_ = State::Stack; stateAt_ = now; }
     void StartPlaying(uint64_t now) {
         if (!diag_.playingAt) diag_.playingAt = now;
+        world_.Begin(rec_.start.uniqueId, rec_.runtimeId);
         state_ = State::Playing; stateAt_ = now; lastPlayAt_ = now; playMs_ = 0; spawned_ = false; inWorld_ = false;
         // The free camera: where the viewer was before a jump back, else behind the recorded player at the time shown
         // first (from its eyes when it is not in the recording's player list and so not shown).
@@ -1138,6 +1302,16 @@ private:
             haveViewerStart_ = true;
             viewerStart_ = rec_.HasSelf() ? FreeCam::Behind(*recorded) : *recorded;
         }
+    }
+
+    // The recorded player closed a window, or its server did. The recorded answer to its own closing says "you closed it"
+    // (last byte 0), and the viewer's game, which did not, left the screen open (author, 2026-12-30): here the server closes it.
+    void CloseScreen(const std::string& close, std::vector<std::string>& batch) {
+        const uint32_t window = Body(close).U8();
+        if (screen_ < 0 || window != static_cast<uint32_t>(screen_)) return;
+        screen_ = -1;
+        Out o; o.Raw(Header(FreeCam::ContainerClose)); o.U8(window); o.U8(screenType_); o.U8(1);
+        batch.push_back(o.b);
     }
 
     // Takes the records that are due. Before the mark everything goes at once; after it, by the recorded clock.
@@ -1152,6 +1326,8 @@ private:
         // recording ran on during the connecting screen). The game says so with SetLocalPlayerAsInitialized (or its
         // first PlayerAuthInput); after 30 s without either it starts anyway.
         if (!inWorld_ && now - stateAt_ >= kInWorldWaitMs) inWorld_ = true;
+        if (Settled() && cameraLater_) SwitchCamera(!freeCamera_);
+        if (Settled() && back_ >= 0) Rewind(back_, now);
         if (reachedMark && !paused_ && inWorld_) playMs_ += static_cast<double>(step) * speed_;
         if (paused_ && stepMs_ > 0) playMs_ += stepMs_;
         stepMs_ = 0;
@@ -1171,11 +1347,13 @@ private:
             fileMs_ = at;
             hasPending_ = false;
             if (pending_.mark || pending_.data.empty()) continue;   // a mark, or a FormerMark
-            const bool free = FreeCamera();
+            const bool free = freeCamera_;
             const uint32_t id = GameId(pending_.data);
+            if (!pending_.sent && Replayed(pending_.data)) world_.Record(id, pending_.data);
             if (reachedMark && static_cast<double>(at - rec_.markMs) <= skipUntil_ && FreeCam::Transient(id)) continue;
             const size_t previousBatchSize = batch.size();
             if (pending_.sent) {
+                if (id == FreeCam::MobEquipment) world_.RecordHand(pending_.data);
                 Pose pose;
                 if (id == Id::PlayerAuthInput && ReadPose(pending_.data, pose)) {
                     lastRecorded_ = pose; haveLastRecorded_ = true;
@@ -1188,9 +1366,12 @@ private:
                 // first item (a snowball while mining) and its sounds were missing. Free camera: for the others to see.
                 else if ((!free || selfShown_) &&
                          (id == FreeCam::Animate || id == FreeCam::MobEquipment || id == FreeCam::LevelSoundEvent))
-                    batch.push_back(std::move(pending_.data));
+                    batch.push_back(free ? pending_.data : Mine(pending_.data));
+                else if (!free && id == FreeCam::ContainerClose) CloseScreen(pending_.data, batch);
+                else if (!free && id == FreeCam::ModalFormResponse) batch.push_back(Header(FreeCam::CloseForm));
             }
             else if (free && FreeCam::RecordedScreen(id)) {}
+            else if (id == FreeCam::ContainerClose) CloseScreen(pending_.data, batch);
             else if (free && (id == FreeCam::SetPlayerGameType || id == FreeCam::CorrectPrediction || id == FreeCam::Respawn)) {
                 // about the local player, who is the viewer now: they would take its free camera away
             }
@@ -1206,11 +1387,14 @@ private:
                         if (free && selfShown_) batch.push_back(skin);
                     }
                 }
+                if (id == FreeCam::ContainerOpen) { In in = Body(pending_.data); screen_ = static_cast<int>(in.U8()); screenType_ = in.U8(); }
                 const bool spawn = id == Id::PlayStatus;
                 if (spawn) spawned_ = true;
                 batch.push_back(free && id == Id::StartGame ? FreeCam::ViewerStartGame(pending_.data, haveViewerStart_ ? &viewerStart_ : nullptr)
                                 : free && id == FreeCam::ChangeDimension && placing_ && haveViewerStart_ ? FreeCam::ViewerChangeDimension(pending_.data, viewerStart_)
-                                : std::move(pending_.data));
+                                : free ? std::move(pending_.data)
+                                : id == Id::StartGame ? FreeCam::ViewerStartGame(pending_.data, nullptr, rec_.start.gameMode) : Mine(pending_.data));
+                if (!free && spawn) viewerReady_ = true;
                 if (free && spawn && !viewerReady_) {
                     viewerReady_ = true;
                     if (rec_.HasSelf()) {

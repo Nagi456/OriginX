@@ -164,11 +164,11 @@ describe("cape roles in the status answer", () => {
     const body = (await res.json()) as any;
     expect(body.roles.creator).toBe(true);
     expect(body.roles.founder).toBe(false);
-    expect(body.roles.capes).toEqual([2, 4]);
+    expect(body.roles.capes).toEqual([2, 4, 9, 10, 11, 12]);
     expect(body.channels.early).not.toBeNull();
     const { body: plain } = await ask(member(["200", ""]));
     expect(plain.roles.creator).toBe(false);
-    expect(plain.roles.capes).toEqual([2]);
+    expect(plain.roles.capes).toEqual([2, 9, 10, 11, 12]);
   });
 });
 

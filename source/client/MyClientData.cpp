@@ -1933,7 +1933,7 @@ const Level* capesLevel = nullptr;
 
 const std::vector<uint8_t>* CapePicture(uint32_t id)
 {
-    static std::vector<uint8_t> pictures[static_cast<uint32_t>(MyClientSkin::Cape::Developer) + 1];
+    static std::vector<uint8_t> pictures[static_cast<uint32_t>(MyClientSkin::Cape::Last) + 1];
     if (id == 0 || !MyClientSkin::KnownCape(id)) return nullptr;
     auto& picture = pictures[id];
     if (picture.size() != MyClientSkin::CapeBytes) {

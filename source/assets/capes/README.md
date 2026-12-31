@@ -10,3 +10,4 @@ Published in r53 for 26.51.1 and 26.60.5 (2026-11-08): Closet has independent Sk
 Product decision explicitly requested by the user: capes should become purchasable in the future. This trial does not implement payment, a shop, account entitlements or purchase enforcement. Add those after equipment works; do not mistake a local selection for proof of ownership. Server/client policies may affect how other players see a custom cape.
 
 2026-11-23: cape_art.py enlarged the Founder, Patron, Creator and Moderator emblems and frames, and generated the Partner and Developer atlases.
+2026-12-31: cape_designs.py draws Eclipse, Aurora, Royal and Crimson (109..112, every member). Original art, no game pictures.

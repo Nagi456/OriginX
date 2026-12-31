@@ -3,9 +3,10 @@ import type { Env } from "./env";
 import { getMember } from "./discord";
 import { readToken } from "./token";
 // 1 = Founding (founder role), 2 = Standard (every member), 3 = Supporter (supporter cape role), 4 = Creator,
-// 5 = Moderator and 6 = Nebula (moderator role), 7 = Partner and 8 = Developer.
+// 5 = Moderator and 6 = Nebula (moderator role), 7 = Partner and 8 = Developer, 9..12 = Eclipse, Aurora, Royal and
+// Crimson (every member, like Standard).
 
-export type CapeId = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+export type CapeId = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
 export interface CapeRoles { verified: boolean; founder: boolean; supporterCape: boolean; creator: boolean; moderator?: boolean; supporter?: boolean; partner?: boolean; developer?: boolean }
 
 export function markTier(roles: CapeRoles): number {
@@ -29,6 +30,7 @@ export function capesFor(roles: CapeRoles): CapeId[] {
   if (roles.moderator) out.push(5, 6);   // Moderator and Nebula: moderators only
   if (roles.partner) out.push(7);
   if (roles.developer) out.push(8);
+  out.push(9, 10, 11, 12);
   return out;
 }
 
