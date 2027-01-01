@@ -287,7 +287,7 @@ def build(args):
     subprocess.run([args.linker, "/nologo", "/dll", "/machine:x64", "/subsystem:windows",
                     "/dynamicbase", "/nxcompat", "/opt:ref", "/opt:icf", "/errorlimit:0",
                     "/out:" + str(dll), "/implib:" + str(output / "MyClientData.lib"), "/map:" + str(output / "MyClientData.map"),
-                    *linkflags, *objects, *([] if standalone else [str(library)]), "kernel32.lib", "user32.lib"], check=True)
+                    *linkflags, *objects, *([] if standalone else [str(library)]), "kernel32.lib", "user32.lib", "advapi32.lib"], check=True)
     if standalone:
         imports = subprocess.check_output([args.readobj, "--coff-imports", str(dll)], text=True)
         libraries = re.findall(r"^\s*Name: (\S+\.dll)\s*$", imports, re.MULTILINE | re.IGNORECASE)

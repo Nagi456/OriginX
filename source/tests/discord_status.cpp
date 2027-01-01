@@ -24,13 +24,17 @@ int main()
     const json ja = json::parse(SetActivity(s, 7));
     assert(ja["cmd"] == "SET_ACTIVITY" && ja["nonce"] == "7" && ja["args"]["pid"] == 4321);
     const json& a = ja["args"]["activity"];
-    assert(a["details"] == "サーバーで遊んでいます" && a["state"] == "Minecraft 1.26.71");
+    assert(a["details"] == "サーバー" && a["state"] == "Minecraft 1.26.71");
     assert(a["timestamps"]["start"] == 1767250000);
     assert(a["assets"]["large_image"].get<std::string>().rfind("https://", 0) == 0 && a["assets"]["large_text"] == "OriginX");
     s.english = true;
-    assert(json::parse(SetActivity(s, 8))["args"]["activity"]["details"] == "Playing on a server");
+    assert(json::parse(SetActivity(s, 8))["args"]["activity"]["details"] == "Server");
     s.place = Place::Menu;
-    assert(json::parse(SetActivity(s, 9))["args"]["activity"]["details"] == "In the menus");
+    assert(json::parse(SetActivity(s, 9))["args"]["activity"]["details"] == "Title screen");
+    s.english = false;
+    assert(json::parse(SetActivity(s, 9))["args"]["activity"]["details"] == "タイトル画面");
+    s.place = Place::World;   // short: Discord itself writes "Playing" above it
+    assert(json::parse(SetActivity(s, 9))["args"]["activity"]["details"] == "ワールド");
     s.version.clear();   // not known: no half line
     assert(json::parse(SetActivity(s, 9))["args"]["activity"]["state"] == "Minecraft");
     // nothing shown: the activity is taken away

@@ -45,7 +45,7 @@ inline std::string Hello() { return nlohmann::json{{"v", 1}, {"client_id", AppId
 inline std::string SetActivity(const Shown& s, uint64_t nonce)
 {
     const char* const words[3][2] = {
-        {"メニューを見ています", "In the menus"}, {"ワールドで遊んでいます", "Playing in a world"}, {"サーバーで遊んでいます", "Playing on a server"}};
+        {"タイトル画面", "Title screen"}, {"ワールド", "World"}, {"サーバー", "Server"}};
     const nlohmann::json activity = {
         {"type", 0},
         {"details", words[static_cast<int>(s.place)][s.english ? 1 : 0]},

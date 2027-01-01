@@ -27,6 +27,7 @@
 #include "FrameGen.h"
 #include "FrameGenPacing.h"
 #include "FrameSampler.h"
+#include "GraphicsReport.h"
 #include "FeatureData.h"
 #include "PresentPolicy.h"
 #include "../CapturePresent.h"
@@ -3140,6 +3141,7 @@ bool FindTargets(std::string& why) {
     ComPtr<ID3D12Device> dummyDevice;
     if (const HRESULT hr = create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dummyDevice)); FAILED(hr)) {
         why = "D3D12CreateDevice failed (" + Hex(hr) + ")";
+        MyClientGraphicsReport::Report([](const std::string& line) { Warn(line); });
         return false;
     }
     D3D12_COMMAND_QUEUE_DESC qd{};
@@ -3464,7 +3466,10 @@ void HookFromGameChain(IUnknown* chain, IUnknown* device) {
     ComPtr<IDXGISwapChain3> swap;
     ComPtr<ID3D12CommandQueue> queue;
     if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&swap))) || !swap) return;
-    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || !queue) return;   // a D3D11 swap chain
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || !queue) {   // a D3D11 swap chain
+        MyClientGraphicsReport::NotTwelve(device, [](const std::string& line) { Warn(line); });
+        return;
+    }
     {   // a chain made at the address of an old one gets its own latency objects (test256)
         std::lock_guard guard(latencyMutex);
         if (latencyChain == static_cast<IDXGISwapChain*>(swap.Get())) { latencyChain = nullptr; gameTookLatency = false; }

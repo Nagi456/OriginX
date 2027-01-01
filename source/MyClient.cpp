@@ -14726,7 +14726,7 @@ std::vector<GlassSetting> GlassSettings()
         rows.push_back(ChoiceSetting(L"Language", {L"日本語", L"English"},
                                      []() { return Lang::English() ? 1 : 0; },
                                      [](int i) { Lang::Current() = i ? Lang::Id::En : Lang::Id::Ja; Lang::Save(Lang::Current()); }));
-        if (HudRelease::kDiscordStatus) rows.push_back(SwitchSetting(L"Discord status", discordStatus));
+        rows.push_back(SwitchSetting(L"Discord status", discordStatus));
         PaletteWithPicker(rows, L"Accent color", kGlassAccents, kGlassAccentCount, glassAccentIndex, 0);
         PaletteWithPicker(rows, L"Menu color", kGlassDarkTints, kGlassDarkCount, glassDarkIndex, 2);
         PaletteWithPicker(rows, L"Text color", std::vector<COLORREF>(kGlassTexts, kGlassTexts + kGlassTextCount),
@@ -19300,11 +19300,12 @@ void NoteMenuPlace() { menuPlace.Note(menuOpen, hudEditMode, replaysOpen, select
 void TickDiscordStatus(DWORD gamePid)
 {
     static DiscordStatus::Shown shown;
+    static int versionTries = 0;
     static uint64_t next = 0;
     const uint64_t now = GetTickCount64();
     if (now < next) return;
     next = now + 500;
-    if (!HudRelease::kDiscordStatus || !discordStatus || !gamePid)
+    if (!discordStatus || !gamePid)
     {
         DiscordStatusWin::Want({});
         return;
@@ -19312,9 +19313,13 @@ void TickDiscordStatus(DWORD gamePid)
     if (shown.pid != gamePid)
     {
         shown.pid = gamePid;
-        shown.version = DiscordStatus::ShortVersion(RunningGameVersion(gamePid));
+        shown.version.clear();
         shown.start = static_cast<int64_t>(std::time(nullptr));
+        versionTries = 0;
     }
+    // A game that has just started cannot be read yet: once more every 5 s, for a minute.
+    if (shown.version.empty() && versionTries < 120 && versionTries++ % 10 == 0)
+        shown.version = DiscordStatus::ShortVersion(RunningGameVersion(gamePid));
     std::string host;
     int port = 0;
     const bool known = MinecraftDataProvider::GetPingTarget(host, port);
