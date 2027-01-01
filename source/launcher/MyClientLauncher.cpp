@@ -779,12 +779,12 @@ void NoteAccountStatus(const AccountStatus& status)
         PushLog(Wide(SignatureFailedMessage()), true, false);
     }
     StoredAccount stored = LoadAccount(privateDirectory);
-    if (!status.token.empty()) stored.token = status.token;
+    stored.token = !status.token.empty() ? status.token : LoginKey(storedAccount.token, stored.token);
     if (status.verified) stored.verifiedAt = static_cast<long long>(std::time(nullptr));
     stored.name = status.name;
     stored.avatarUrl = status.avatarUrl;
     storedAccount = stored;
-    try { if (!stored.token.empty()) SaveAccount(privateDirectory, stored); } catch (const std::exception&) { /* the old key still works */ }
+    try { if (!stored.token.empty()) SaveAccount(privateDirectory, stored); } catch (const std::exception& problem) { PushLog(Wide(problem.what()), true, false); }   // this run keeps the key in memory
 }
 
 // Versions only the chosen test/early channel has (e.g. 26.45 before it reaches stable, 2026-11-14) are added to the
@@ -2558,8 +2558,7 @@ void FetchAndApply(bool movePc)
     Status(Lang::T(L"OriginXを準備しています…", L"Preparing OriginX…"));
     const auto release = selected;
     const Channel wanted = wantedChannel;
-    const StoredAccount account = LoadAccount(privateDirectory);
-    const std::string token = account.token;
+    const std::string token = LoginKey(storedAccount.token, LoadAccount(privateDirectory).token);
     const unsigned epoch = accountEpoch.Now();
     // launcher 61: the status read when the launcher opened is used if it is under 5 minutes old (one less request)
     std::optional<AccountStatus> fresh;

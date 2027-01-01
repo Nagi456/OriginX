@@ -256,6 +256,9 @@ template <class Open> inline StoredAccount ParseAccount(const std::string& text,
 }
 inline StoredAccount ParseAccount(const std::string& text) { return ParseAccount(text, KeyBox::Open); }
 
+// The key Launch and Update use: the one of the login the home screen shows, also when account.json could not be written.
+inline const std::string& LoginKey(const std::string& inMemory, const std::string& saved) { return inMemory.empty() ? saved : inMemory; }
+
 // Who may start the game (2026-11-12 policy): someone logged in with Discord who has the member role of the
 // OriginX server, the same role the site's download needs. When the server cannot be asked right now (no network,
 // an outage), a member check that succeeded within the last MemberGraceSeconds is enough; an expired login is not.

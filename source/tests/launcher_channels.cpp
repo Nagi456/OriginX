@@ -280,6 +280,9 @@ int main()
         StoredAccount account{"v1.payload.sig", "Nagi", "https://cdn.discordapp.com/avatars/42/" + hash + ".png?size=64"};
         const auto back = ParseAccount(SerializeAccount(account));
         assert(back.token == account.token && back.name == account.name && back.avatarUrl == account.avatarUrl);
+        // 2027-01-01 (a user, logged in on the home screen): the file could not be written, so Update said "log in".
+        assert(LoginKey("in memory", "") == "in memory" && LoginKey("in memory", "old file") == "in memory");
+        assert(LoginKey("", "saved") == "saved" && LoginKey("", "").empty());
         assert(ParseAccount("").token.empty() && ParseAccount("{").token.empty() && ParseAccount("[1]").token.empty());
         assert(ParseAccount("{\"token\": 5}").token.empty());
         assert(SerializeAccount(account).find("v1.payload.sig") != std::string::npos);   // Windows could not encrypt it: kept as before

@@ -34,7 +34,8 @@ inline void SaveAccount(const fs::path& dir, const StoredAccount& account)
 {
     std::error_code ec;
     fs::create_directories(dir, ec);
-    const auto temporary = AccountFile(dir).string() + ".new";
+    auto temporary = AccountFile(dir);
+    temporary += L".new";   // not through string(): a folder name outside the PC's own letters makes that throw
     {
         std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
         out << SerializeAccount(account);
@@ -128,7 +129,8 @@ inline bool FetchAvatar(const std::string& url, const fs::path& dest)
         const auto answer = HttpsGet(url, "", MaxAvatarBytes, 10000);
         if (answer.status != 200 || !LooksLikePng(answer.body)) { fs::remove(dest, ec); return false; }
         fs::create_directories(dest.parent_path(), ec);
-        const auto temporary = dest.string() + ".new";
+        auto temporary = dest;
+        temporary += L".new";
         {
             std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
             out.write(answer.body.data(), static_cast<std::streamsize>(answer.body.size()));
