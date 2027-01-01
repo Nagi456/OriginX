@@ -22,6 +22,7 @@
 #include "Install.h"
 #include "RuntimeWin.h"
 #include "DownloadWin.h"
+#include "FirstVersion.h"
 #include "GameVersions.h"
 #include "ClientOffer.h"
 #include "UpdateCheck.h"
@@ -104,6 +105,7 @@ struct PackageResult { fs::path root; std::optional<Target> target; bool local =
 Json imports = Json::array();
 std::string xboxSeen;   // the Xbox app install's version when the launcher last looked (launcher.json)
 std::map<std::string, fs::path> installedGames;   // version id -> Minecraft.Windows.exe
+bool versionUnchosen = true;   // nothing saved and nothing picked yet: FirstVersion.h decides
 std::vector<std::string> publishedVersions;
 std::map<std::string, std::vector<std::string>> versionLinks;   // version id -> Microsoft's package links
 std::wstring versionDbNote = Lang::T(L"未取得", L"not fetched");
@@ -1883,6 +1885,17 @@ void SelectVersion()
         Status(selected.available ? Lang::T(L"この版で起動できます。", L"This version is ready to launch.") : Wide(selected.reason));
 }
 
+// The version to stand on when the list or Windows' answer arrives: the player's own choice, or the one a first start finds.
+std::string VersionToShow()
+{
+    if (!versionUnchosen) return selected.target.id;
+    std::vector<std::string> supported, installed;
+    for (const auto& release : catalog.releases) if (release.available) supported.push_back(release.target.id);
+    for (const auto& entry : installedGames) installed.push_back(entry.first);
+    const auto first = FirstVersion(supported, normalVersionId, installed);
+    return first.empty() ? selected.target.id : first;
+}
+
 void RefreshVersions(const std::string& preferred)
 {
     SendDlgItemMessageW(window, Version, CB_RESETCONTENT, 0, 0);
@@ -2250,6 +2263,7 @@ void SwitchGame(const std::string& id, const std::vector<std::string>& urls, con
 
 void StartSwitch(const std::string& id, bool launchAfter, bool confirmed)
 {
+    versionUnchosen = false;
     if (state != State::Idle) return;
     const auto release = std::find_if(catalog.releases.begin(), catalog.releases.end(), [&](const Release& item) {
         return item.target.id == id;
@@ -2307,6 +2321,7 @@ void StartSwitch(const std::string& id, bool launchAfter, bool confirmed)
 // follows (StartSwitch: no download when Windows already has it); off, Windows is not touched (user, 2026-11-09).
 void SelectUserVersion(const std::string& id)
 {
+    versionUnchosen = false;
     if (syncNormal) { StartSwitch(id); return; }   // failures keep the OriginX choice: see SwitchedMessage
     const auto release = std::find_if(catalog.releases.begin(), catalog.releases.end(), [&](const Release& item) {
         return item.target.id == id;
@@ -2754,7 +2769,9 @@ void BuildUi()
         }
     }
     catch (const std::exception&) { /* read again, with its errors shown, below */ }
-    if (fs::is_regular_file(bundle / "catalog.json")) bundledCatalog = ParseCatalog(ReadJson(bundle / "catalog.json"));
+    // Only a local build reads a list beside it. A launcher people download stands in Downloads or on the desktop, where
+    // any file of that name would be taken for the bundle's, unsigned (author, 2027-01-01: the list kept for signing).
+    if (LauncherBuild == 0 && fs::is_regular_file(bundle / "catalog.json")) bundledCatalog = ParseCatalog(ReadJson(bundle / "catalog.json"));
     catalog = bundledCatalog;
     if (fs::exists(privateDirectory / "catalog.json"))
     {
@@ -2776,7 +2793,7 @@ void BuildUi()
         {
             sources = config.at("sources");
             if (!sources.is_object()) throw std::runtime_error(Lang::T("保存した本体一覧が不正です。", "The saved game list is invalid."));
-            preferred = config.value("selectedVersion", preferred);
+            if (const auto saved = config.value("selectedVersion", std::string{}); !saved.empty()) { preferred = saved; versionUnchosen = false; }
             if (config.contains("imports") && config.at("imports").is_array()) imports = config.at("imports");
             if (config.contains("xboxSeen") && config.at("xboxSeen").is_string()) xboxSeen = config.at("xboxSeen").get<std::string>();
             if (config.contains("channel") && config.at("channel").is_string()) wantedChannel = ParseChannel(config.at("channel").get<std::string>());
@@ -2788,7 +2805,7 @@ void BuildUi()
                 if (config.contains(mark) && config.at(mark).is_number_unsigned())
                     NoteSigningKey(static_cast<uint32_t>(std::min<uint64_t>(config.at(mark).get<uint64_t>(), 0xFFFF)));
         }
-        else sources["26.51.1"] = config.value("game", std::string{});
+        else { sources["26.51.1"] = config.value("game", std::string{}); versionUnchosen = false; }
     }
     if (fs::exists(privateDirectory / "versions_db.json"))
     {
@@ -2806,6 +2823,7 @@ void BuildUi()
         xboxSeen = id;
     }
     RefreshVersions(preferred);
+    if (const auto first = VersionToShow(); first != selected.target.id) RefreshVersions(first);
     FetchVersionDb();
     QueryNormalVersion();
     LoadSavedRemoteStop();
@@ -4030,7 +4048,7 @@ void DrawHome(HDC dc, int width, int height)
     }
     else if (state == State::Waiting || state == State::Attaching) { title = L"Starting Minecraft"; sub = L"Waiting for the game to connect..."; }
     else if (!selected.available) sub = L"Minecraft " + id + L" is waiting for OriginX support.";
-    else if (!found) sub = L"Minecraft " + id + L" was not found. Start the game once, or set it in Settings.";
+    else if (!found) sub = L"Minecraft " + id + Lang::T(L" がこの PC に見つかりません。Versions で入っている版を選んでください。", L" is not on this PC. Pick your version in Versions.");
     Txt(dc, title, MR(132, 200, 900, 70), greetBigFont ? greetBigFont : greetFont, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     if (!sub.empty()) Txt(dc, sub, MR(132, 272, 900, 28), font, RGB(200, 207, 219), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
@@ -4576,7 +4594,7 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
             if (preparation.joinable()) preparation.join();
             Busy(State::Idle);
             if (result->error.empty()) { catalog = std::move(result->catalog); channelOnlyIds.clear(); replacedStable.clear(); MergeChannelVersions(); }
-            RefreshVersions(selected.target.id);
+            RefreshVersions(VersionToShow());
             Status(result->error.empty() ? Lang::T(L"版を選んで Launch を押してください。", L"Choose a version and press Launch.") :
                 Lang::T(L"つながらないので、前に受け取った一覧を使います。", L"Offline: using the list from last time.") + Wide(result->error));
             UpdateAnswer(UpdateCheck::List, result->error.empty());
@@ -4680,7 +4698,10 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
         {
             std::unique_ptr<NormalQueryResult> result(reinterpret_cast<NormalQueryResult*>(lParam));
             if (normalQueryThread.joinable()) normalQueryThread.join();
-            if (result && !result->id.empty()) { normalVersionId = result->id; normalRead = NormalRead::Known; normalReadNote.clear(); }
+            if (result && !result->id.empty()) { normalVersionId = result->id; normalRead = NormalRead::Known; normalReadNote.clear();
+                // first start: the list came before this answer (the other order is in UpdatedMessage)
+                if (const auto first = VersionToShow(); state == State::Idle && first != selected.target.id) RefreshVersions(first);
+            }
             else
             {
                 normalVersionId.clear();
