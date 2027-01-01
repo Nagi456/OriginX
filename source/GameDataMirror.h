@@ -12,6 +12,9 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <utility>
 #include <string_view>
 #include <limits>
@@ -147,6 +150,18 @@ inline bool Priority(const std::string& rel)
            rel == "textures/terrain_texture.json" || rel == "blocks.json" || EffectArt(rel) || PanoramaArt(rel);
 }
 
+// game-data\running.txt, "<process id>|<key of its copy>", written by the DLL. The HUD's own guess (MirrorKey of the folder
+// it sees) is not enough: an install of the Xbox app can have one folder name inside the game and another outside, and then
+// no picture of the game was ever found (Armor HUD empty, other letters, author 2027-01-01).
+inline std::string RunningText(unsigned long pid, const std::string& key) { return std::to_string(pid) + "|" + key; }
+inline std::string RunningKey(const std::string& text, unsigned long pid)
+{
+    const std::string start = std::to_string(pid) + "|";
+    if (!pid || text.size() != start.size() + 16 || text.compare(0, start.size(), start) != 0) return {};
+    const std::string key = text.substr(start.size());
+    return key.find_first_not_of("0123456789abcdef") == key.npos ? key : std::string();
+}
+
 inline std::string MirrorKey(std::wstring gameDir)
 {
     const auto end = gameDir.find_last_not_of(L"\\/");
@@ -178,12 +193,58 @@ inline std::string MirrorKey(std::wstring gameDir)
     return key;
 }
 
+// What the title screen needs, taken out before everything else: its background pictures and the game's letters. The whole
+// copy walks through some 75 packs and takes up to half a minute (two of the author's logs: 25 and 29 s to its first part);
+// these few are looked for by name. from/to: resource_packs in the game's folder and in the copy. Returns how many came.
+inline size_t CopyFirst(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+    namespace fs = std::filesystem;
+    size_t copied = 0;
+    std::error_code ec;
+    for (fs::directory_iterator pack(from, ec), end; !ec && pack != end; pack.increment(ec)) {
+        const fs::path name = pack->path().filename();
+        if (name.native().compare(0, 7, fs::path("vanilla").native()) != 0) continue;
+        const auto put = [&](const std::string& rel, const char* data, size_t size) {
+            const fs::path target = to / name / fs::path(rel);
+            std::error_code error;
+            if (fs::exists(target, error)) return;
+            fs::create_directories(target.parent_path(), error);
+            std::ofstream out(target, std::ios::binary);
+            out.write(data, static_cast<std::streamsize>(size));
+            out.close();
+            if (out) ++copied; else fs::remove(target, error);
+        };
+        const auto bytes = [](const fs::path& file) {
+            std::error_code error;
+            const auto size = fs::file_size(file, error);
+            std::string text;
+            if (error || size > 64ull * 1024 * 1024) return text;
+            std::ifstream in(file, std::ios::binary);
+            text.assign(std::istreambuf_iterator<char>(in), {});
+            if (text.size() != size) text.clear();
+            return text;
+        };
+        for (const std::string dir : {"textures/ui", "font"}) {
+            std::vector<std::string> wanted;
+            if (dir == "font") wanted = {"default8.png"};
+            else for (char i = '0'; i <= '5'; ++i) wanted.push_back(std::string("panorama_") + i + ".png");
+            for (const auto& file : wanted)   // loose files first: they win, as in the whole copy
+                if (const std::string data = bytes(pack->path() / fs::path(dir) / file); !data.empty()) put(dir + "/" + file, data.data(), data.size());
+            const std::string archive = bytes(pack->path() / "__brarchive" / fs::path(dir + ".brarchive"));
+            std::vector<BrEntry> entries;
+            size_t start = 0;
+            if (!ParseBrArchive(reinterpret_cast<const uint8_t*>(archive.data()), archive.size(), entries, start)) continue;
+            for (const auto& entry : entries)
+                for (const auto& file : wanted)
+                    if (entry.name == file) put(dir + "/" + file, archive.data() + start + entry.offset, entry.size);
+        }
+    }
+    return copied;
+}
+
 }  // namespace MyClientGameData
 
 #ifdef _WIN32
-#include <filesystem>
-#include <fstream>
-#include <iterator>
 
 namespace MyClientGameData {
 namespace fs = std::filesystem;
@@ -202,6 +263,31 @@ inline fs::path MirrorRoot(const std::wstring& gameDir)
     const auto key = MirrorKey(gameDir);
     const auto base = MirrorBase();
     return key.empty() || base.empty() ? fs::path{} : base / key;
+}
+
+// The copy of the running game `pid` as its DLL wrote it down; empty when it did not (an older DLL).
+inline fs::path RunningRoot(unsigned long pid)
+{
+    const auto base = MirrorBase();
+    if (base.empty() || !pid) return {};
+    std::ifstream in(base / L"running.txt", std::ios::binary);
+    const std::string key = RunningKey(std::string(std::istreambuf_iterator<char>(in), {}), pid);
+    return key.empty() ? fs::path{} : base / key;
+}
+
+inline bool WriteRunning(const fs::path& root, unsigned long pid)
+{
+    std::error_code error;
+    const auto base = root.parent_path();
+    fs::create_directories(base, error);
+    const auto temp = base / L"running.tmp";
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        out << RunningText(pid, root.filename().string());
+        out.close();
+        if (!out) return false;
+    }
+    return MoveFileExW(temp.c_str(), (base / L"running.txt").c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
 }
 
 inline std::string ReadStamp(const fs::path& root)

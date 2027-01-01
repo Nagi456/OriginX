@@ -3835,6 +3835,8 @@ void StartGameDataMirror()
             return;
         }
         const fs::path mirrors = root.parent_path();
+        if (!MyClientGameData::WriteRunning(root, GetCurrentProcessId()))
+            MyClientLog::Get().warn("Game textures for the HUD: running.txt cannot be written ({}).", GetLastError());
         const auto removeMirror = [](const fs::path& path) {
             std::error_code error;
             fs::remove_all(path, error);
@@ -3996,6 +3998,9 @@ void StartGameDataMirror()
             const auto writeStamp = [&](const char* suffix) {
                 return MyClientGameData::WriteStamp(root, stamp + suffix);
             };
+            // "|partial" here, "|early" after the next part: the HUD looks again each time the stamp changes.
+            if (const size_t first = MyClientGameData::CopyFirst(from, to); first && writeStamp("|partial"))
+                MyClientLog::Get().info("Game textures for the HUD: {} pictures for the title screen first.", first);
             copy(true);
             if (files && writeStamp("|early"))
                 MyClientLog::Get().info("Game textures for the HUD: early copy {} files.", files);

@@ -2,6 +2,9 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <vector>
 #include <cstdint>
@@ -58,6 +61,38 @@ static void ParserTests() {
  b=Archive();b[16]=247;std::memset(b.data()+17,'x',247);
  assert(ParseBrArchive(b.data(),b.size(),entries,start) && entries[0].name.size()==247);
 }
+// The six pictures and the letters the title screen needs come before everything else: the whole copy takes up to half a
+// minute, and until then the home screen had a sharp background and its Replays button other letters (author, 2027-01-01).
+static void FirstTests() {
+ namespace fs = std::filesystem;
+ const fs::path base=fs::temp_directory_path()/"originx_mirror_first",from=base/"game",to=base/"copy";
+ fs::remove_all(base);
+ const auto put=[](const fs::path& f,const std::string& text){fs::create_directories(f.parent_path());std::ofstream(f,std::ios::binary)<<text;};
+ const auto read=[](const fs::path& f){std::ifstream in(f,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+ const auto archive=[](const std::vector<std::pair<std::string,std::string>>& files){
+  std::vector<uint8_t> b(16+files.size()*256,0);const uint8_t magic[]={0x7d,0x27,0x25,0xb1,0xa0,0x52,0x70,0x26};
+  std::memcpy(b.data(),magic,8);U32(b,8,uint32_t(files.size()));U32(b,12,1);
+  uint32_t offset=0;std::string body;
+  for(size_t i=0;i<files.size();++i){const size_t at=16+i*256;b[at]=uint8_t(files[i].first.size());std::memcpy(b.data()+at+1,files[i].first.data(),files[i].first.size());
+   U32(b,at+248,offset);U32(b,at+252,uint32_t(files[i].second.size()));offset+=uint32_t(files[i].second.size());body+=files[i].second;}
+  return std::string(b.begin(),b.end())+body;};
+ std::vector<std::pair<std::string,std::string>> ui{{"heart.png","heart"}};
+ for(int i=0;i<6;++i) ui.push_back({"panorama_"+std::to_string(i)+".png","sky"+std::to_string(i)});
+ put(from/"vanilla/__brarchive/textures/ui.brarchive",archive(ui));
+ put(from/"vanilla/__brarchive/font.brarchive",archive({{"default8.png","letters"},{"glyph_E0.png","other"}}));
+ put(from/"vanilla/textures/ui/panorama_2.png","loose");                       // a loose file wins over the archive
+ put(from/"vanilla/textures/items/arrow.png","item");
+ put(from/"vanilla_1.26.0/textures/ui/panorama_0.png","newer");
+ put(from/"vanilla_bad/__brarchive/font.brarchive","not an archive");
+ put(from/"editor/textures/ui/panorama_0.png","editor");
+ assert(CopyFirst(from,to)==8);
+ assert(read(to/"vanilla/textures/ui/panorama_0.png")=="sky0" && read(to/"vanilla/textures/ui/panorama_5.png")=="sky5");
+ assert(read(to/"vanilla/textures/ui/panorama_2.png")=="loose" && read(to/"vanilla/font/default8.png")=="letters");
+ assert(read(to/"vanilla_1.26.0/textures/ui/panorama_0.png")=="newer");
+ assert(!fs::exists(to/"vanilla/textures/items") && !fs::exists(to/"vanilla/textures/ui/heart.png") && !fs::exists(to/"editor"));   // the rest: the copy after it
+ assert(CopyFirst(base/"none",to)==0);
+ fs::remove_all(base);
+}
 int main(){
  assert(Wanted("blocks.json")); assert(Wanted("textures/item_texture.json")); assert(Wanted("textures/terrain_texture.json"));
  assert(Wanted("textures/items/diamond_pickaxe.png")); assert(Wanted("textures/blocks/stone.png")); assert(Wanted("textures/blocks/deepslate/deepslate_top.png"));
@@ -92,4 +127,11 @@ int main(){
  assert(!Priority("textures/ui/hotbar.png"));
  assert(!Wanted("textures/items/notes.txt")); // priority still requires Wanted
  ParserTests();
+ FirstTests();
+ // The DLL says which copy belongs to the running game: the two sides can see its folder under different names.
+ assert(RunningKey(RunningText(1234,key),1234)==key);
+ assert(RunningKey(RunningText(1234,key),1235).empty());                 // another game's, or an earlier run's
+ for(const char* text:{"","1234|","1234|b2d499b37a688a9","1234|b2d499b37a688a96x","1234|../../elsewhere00","|b2d499b37a688a96","b2d499b37a688a96"})
+  assert(RunningKey(text,1234).empty());
+ assert(RunningKey(RunningText(0,key),0).empty());                       // no game
  std::puts("game data mirror ok");}

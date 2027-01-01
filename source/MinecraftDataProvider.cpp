@@ -674,7 +674,8 @@ std::wstring GameTextureDirectory() {
     checked = true;
     checkedAt = now;
     const auto game = GameDirectory();
-    const auto root = MyClientGameData::MirrorRoot(game);
+    auto root = MyClientGameData::RunningRoot(processId ? processId : expectedGame);   // as the DLL says, else a guess
+    if (root.empty()) root = MyClientGameData::MirrorRoot(game);
     auto stamp = root.empty() ? std::string() : MyClientGameData::ReadStamp(root);
     auto folder = MyClientGameData::TextureFolder(game, root, stamp);
     if (game != previousGame || stamp != previousStamp || folder != answer) ++gameTextureRevision;

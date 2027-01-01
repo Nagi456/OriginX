@@ -43,7 +43,7 @@ struct StartHold {
 // an update of the game) some seconds after the title screen. Written without them first, the packs were read twice, and
 // each time the game's own look came back in between. So the first write waits for them, for a while.
 struct SkyHold {
-    static constexpr uint64_t LimitMs = 20000;
+    static constexpr uint64_t LimitMs = 45000;
     uint32_t game = 0;
     uint64_t since = 0;
     bool over = false;
