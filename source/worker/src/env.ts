@@ -6,6 +6,7 @@ export interface R2Like {
     key: string,
     options?: { range?: { offset: number; length: number } },
   ): Promise<{ body: ReadableStream; size: number; etag?: string; text(): Promise<string> } | null>;
+  list(options: { prefix: string; cursor?: string; limit?: number }): Promise<{ objects: Array<{ key: string; uploaded: Date }>; truncated: boolean; cursor?: string }>;
   head?(key: string): Promise<{ size: number } | null>;
   put(key: string, value: ArrayBuffer, options?: { onlyIf?: Headers | { etagMatches?: string; etagDoesNotMatch?: string } }): Promise<unknown>;
 }

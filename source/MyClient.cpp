@@ -2,6 +2,7 @@
 #include "MotionBlur.h"
 #include "PlayerTools.h"
 #include "HudSession.h"
+#include "HudScale.h"
 #include "EarlyPack.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -42,6 +43,8 @@
 #include "SkinLibrary.h"
 #include "CapeLibrary.h"
 #include "CapeClient.h"
+#include "DiscordStatusWin.h"
+#include "RunningGameVersion.h"
 #include "CapeChannel.h"
 #include "SkinModel.h"
 #include "MinecraftDataProvider.h"
@@ -891,6 +894,7 @@ bool glassDark = true;   // the menu is navy only (2026-11-30: like the home scr
 // Settings > HUD > Show in recordings (2026-11-27 author request, default on). Off: the HUD and the G menu stay in the
 // window again, so OBS's game capture does not see them; what the game DLL itself draws (block outline, ...) stays.
 bool showInRecordings = true;
+bool discordStatus = true;   // "Playing OriginX" in Discord (DiscordStatus.h)
 
 // The menu's colours. border / panel / side / fill / chip are glass (translucent, found by colour: OverlayAlpha),
 // the others are solid ink: text, muted (notes), icon, track (an off switch / slider) and line (hairlines).
@@ -1934,6 +1938,7 @@ void WriteConfig(std::wostream& file)
 
     file << L"GLASS_DARK " << glassDark << L"\n";
     file << L"SHOW_IN_RECORDINGS " << showInRecordings << L"\n";
+    file << L"DISCORD_STATUS " << discordStatus << L"\n";
     file << L"HUD_STYLE " << hudStyle << L"\n";
     file << L"GLASS_LOOK " << glassAccentIndex << L' ' << glassLightIndex << L' ' << glassDarkIndex << L' '
          << glassShadow << L' ' << glassOpacity;
@@ -2936,6 +2941,10 @@ void ReadConfig(std::wistream& file)
         else if (key == L"SHOW_IN_RECORDINGS")
         {
             ss >> showInRecordings;
+        }
+        else if (key == L"DISCORD_STATUS")
+        {
+            ss >> discordStatus;
         }
         else if (key == L"HUD_STYLE")
         {
@@ -14717,6 +14726,7 @@ std::vector<GlassSetting> GlassSettings()
         rows.push_back(ChoiceSetting(L"Language", {L"日本語", L"English"},
                                      []() { return Lang::English() ? 1 : 0; },
                                      [](int i) { Lang::Current() = i ? Lang::Id::En : Lang::Id::Ja; Lang::Save(Lang::Current()); }));
+        if (HudRelease::kDiscordStatus) rows.push_back(SwitchSetting(L"Discord status", discordStatus));
         PaletteWithPicker(rows, L"Accent color", kGlassAccents, kGlassAccentCount, glassAccentIndex, 0);
         PaletteWithPicker(rows, L"Menu color", kGlassDarkTints, kGlassDarkCount, glassDarkIndex, 2);
         PaletteWithPicker(rows, L"Text color", std::vector<COLORREF>(kGlassTexts, kGlassTexts + kGlassTextCount),
@@ -19286,6 +19296,33 @@ void DeactivateOverlay(bool backToGame)
 MenuPlace::Last<MenuCategory, DetailFeature> menuPlace{MenuCategory::Feature, DetailFeature::None};
 void NoteMenuPlace() { menuPlace.Note(menuOpen, hudEditMode, replaysOpen, selectedCategory, detailFeature); }
 
+// What Discord shows about this game (Settings > Discord status). Looked at twice a second.
+void TickDiscordStatus(DWORD gamePid)
+{
+    static DiscordStatus::Shown shown;
+    static uint64_t next = 0;
+    const uint64_t now = GetTickCount64();
+    if (now < next) return;
+    next = now + 500;
+    if (!HudRelease::kDiscordStatus || !discordStatus || !gamePid)
+    {
+        DiscordStatusWin::Want({});
+        return;
+    }
+    if (shown.pid != gamePid)
+    {
+        shown.pid = gamePid;
+        shown.version = DiscordStatus::ShortVersion(RunningGameVersion(gamePid));
+        shown.start = static_cast<int64_t>(std::time(nullptr));
+    }
+    std::string host;
+    int port = 0;
+    const bool known = MinecraftDataProvider::GetPingTarget(host, port);
+    shown.place = DiscordStatus::PlaceOf(MinecraftDataProvider::IsInWorld(), known, host);
+    shown.english = Lang::English();
+    DiscordStatusWin::Want(shown);
+}
+
 void OpenMenu()
 {
     StopMenuScroll();
@@ -21153,17 +21190,10 @@ LRESULT CALLBACK WindowProc(
 
         if (e)
         {
-            e->scale +=
-                delta > 0
-                    ? 0.05f
-                    : -0.05f;
-
-            e->scale =
-                std::clamp(
-                    e->scale,
-                    0.5f,
-                    selectedHud == HudElementId::PaperDoll ? 3.0f : 2.5f
-                );
+            static HudScale::Hold hold;
+            static HudElementId heldFor = HudElementId::None;
+            if (heldFor != selectedHud) { heldFor = selectedHud; hold = {}; }
+            e->scale = HudScale::Wheel(e->scale, delta, selectedHud == HudElementId::PaperDoll ? 3.0f : 2.5f, hold);
 
             SaveConfig();
         }
@@ -21483,6 +21513,7 @@ int WINAPI WinMain(
             {
                 HideMouseCursor();
                 ReplayPlayer::Stop();
+                DiscordStatusWin::Stop();
                 MinecraftDataProvider::Shutdown();
                 if (const int why = PcPassHud::stopFor.load(); why >= 0) PcPassHud::Tell(static_cast<PcPass::Check>(why));
                 return 0;
@@ -21565,6 +21596,7 @@ int WINAPI WinMain(
             }
 
             ReplayPlayer::Stop();
+            DiscordStatusWin::Stop();
             MinecraftDataProvider::Shutdown();
             return 0;
         }
@@ -21573,6 +21605,7 @@ int WINAPI WinMain(
             minecraftWindow
         );
         TickShulkerSprite();
+        TickDiscordStatus(observedPid);
 
         PollReplayJoin();
         if (PollClosetAnswer() && menuOpen && overlayWindow)

@@ -55,7 +55,7 @@ async function route(request: Request, env: Env, ctx: Ctx): Promise<Response | n
   if (request.method === "POST" && pathname === "/discord/interactions") return handleInteraction(request, env, ctx, now);
   if (get && pathname === "/login") return handleLogin(request, env, now);
   if (get && pathname === "/launcher/login") return handleLauncherLogin(request, env, now);
-  if (get && pathname === "/callback") return handleCallback(request, env, now);
+  if (get && pathname === "/callback") return handleCallback(request, env, now, ctx);
   if (get && pathname === "/launcher/status") return handleStatus(request, env, now);
   if (request.method === "POST" && pathname === "/launcher/pass") return handlePass(request, env, now);
   if (get && pathname === "/launcher/pass-key") return handlePassKey(env);

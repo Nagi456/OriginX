@@ -3,12 +3,13 @@
 // /callback; a signed cookie remembers which login it was. The cookie is named
 // after the login's state, so two logins in two tabs do not overwrite each other.
 
-import type { Env } from "./env";
+import type { Ctx, Env } from "./env";
 import { b64url, fromB64url, hmac, hmacEqual } from "./crypto";
 import { DiscordError, exchangeCode, getMember, getUserId } from "./discord";
 import { makeToken } from "./token";
 import { signedFileUrl } from "./links";
 import { stableLauncherKey } from "./stable-launcher";
+import { countDownload } from "./stats";
 
 const COOKIE = "__Host-ox_oauth";
 const COOKIE_SECONDS = 600;
@@ -98,7 +99,7 @@ async function readPending(request: Request, env: Env, now: number, state: strin
   }
 }
 
-export async function handleCallback(request: Request, env: Env, now: number): Promise<Response> {
+export async function handleCallback(request: Request, env: Env, now: number, ctx?: Ctx): Promise<Response> {
   const query = new URL(request.url).searchParams;
   const state = query.get("state") ?? "";
   const clear = clearCookie(state);
@@ -123,6 +124,7 @@ export async function handleCallback(request: Request, env: Env, now: number): P
       console.error("login callback: stable/launcher.json is missing or not signed by the author; no launcher handed out");
       return page(503, "<p>ダウンロードの準備中です。少し待ってからやり直してください。<br>The download is being prepared. Please try again in a moment.</p>", clear);
     }
+    ctx?.waitUntil(countDownload(env, now));   // beside the answer, never before it
     // lang=en is not checked; Windows keeps the link on the downloaded file, and the launcher's first start reads it to pick English.
     return redirect(`${await signedFileUrl(env, launcher, 300, now)}${pending.lang === "en" ? "&lang=en" : ""}`, clear);
   } catch (e) {

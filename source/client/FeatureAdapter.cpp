@@ -408,6 +408,8 @@ constexpr OwnTagSkip kOwnTagSkip[] = {
     {0x6A8378BAu, 0x318F4E4u, {0x4C,0x39,0xE3}, 3, {0x74,0xDA}},                        // 26.45.1
     // 2026-12-09: 26.70.3's extractNameTags (0x5D2DD30) has the same compare and short jump, found by disassembly.
     {0x6AFF85C6u, 0x5D2E0A4u, {0x48,0x3B,0x9D,0xB8,0x00,0x00,0x00}, 7, {0x74,0xDA}},   // 26.70.3
+    // 2027-01-01 (26.71 user: no own name tag): the same code as 26.70.3's, once in this build's extractNameTags (0x5D531E0).
+    {0x6B1C57C1u, 0x5D53554u, {0x48,0x3B,0x9D,0xB8,0x00,0x00,0x00}, 7, {0x74,0xDA}},   // 26.71.1
 };
 bool SetOwnTagPatch(bool on)
 {

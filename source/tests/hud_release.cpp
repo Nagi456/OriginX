@@ -12,7 +12,7 @@ int main()
     static_assert(IsGeneral("r58") && IsGeneral("r9") && IsGeneral("r1234"));
     // a moderator's test build and one built by hand keep everything
     static_assert(!IsGeneral("r58-test350") && !IsGeneral("dev") && !IsGeneral("") && !IsGeneral("r") && !IsGeneral("58") && !IsGeneral("r58x"));
-    static_assert(HudRelease::kGeneral && !HudRelease::kReplay);
+    static_assert(HudRelease::kGeneral && !HudRelease::kReplay && !HudRelease::kDiscordStatus);
     assert(std::string(HudRelease::kMarker) == "OriginX HUD release r58");
 
     // A settings code made in a test build with Replay on: the general build neither shows nor applies that one.

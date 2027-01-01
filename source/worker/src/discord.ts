@@ -117,6 +117,7 @@ export async function registerCommands(env: Env): Promise<void> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify([
       { name: "setup-verify", description: "Post the OriginX verify button in this channel", default_member_permissions: "8", type: 1 },
+      { name: "stats", description: "OriginX: ダウンロードの回数と、使っている人数を見る", default_member_permissions: "8", type: 1 },
       {
         name: "pc", description: "OriginX: 使える PC の数を見る・変える", default_member_permissions: "8", type: 1,
         options: [

@@ -236,6 +236,6 @@ describe("the routes", () => {
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => { const r = new Request(input, init); if (r.url.endsWith("/commands")) sent.push(await r.text()); return json([]); });
     await worker.scheduled({}, w.env, { waitUntil: (p) => { waits.push(p); } });
     await Promise.all(waits);
-    expect(JSON.parse(sent[0]).map((c: { name: string }) => c.name)).toEqual(["setup-verify", "pc"]);
+    expect(JSON.parse(sent[0]).map((c: { name: string }) => c.name)).toEqual(["setup-verify", "stats", "pc"]);
   });
 });

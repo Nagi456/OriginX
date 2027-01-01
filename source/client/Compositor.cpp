@@ -2179,7 +2179,7 @@ thread_local bool directUncapped = false;     // test264: this Present went out 
 // A game frame drawn into the proxy `drawn`. Frame Generation filling up: capture it and let the presenter show it.
 // Else: copy it into the real back buffer and present it here, as the game asked.
 // The game window (or one of its own windows) is the one in front.
-bool GameInFront() {
+bool GameInFrontNow() {
     const HWND front = GetForegroundWindow();
     if (!front) return false;
     if (front == gamePresentationWindow.load()) return true;
@@ -2194,6 +2194,20 @@ bool GameInFront() {
         asked = front;
     }
     return own;   // the OriginX menu, open over the game
+}
+// Temporary (test402): when the game comes to the front or goes behind, to set beside the stops around a switch of windows
+// (author 2027-01-01). At most 60 lines a start.
+bool GameInFront() {
+    const bool now = GameInFrontNow();
+    static int was = -1, lines = 0;   // game present thread only
+    if (was != int(now)) {
+        if (was >= 0 && lines < 60) {
+            ++lines;
+            Info(now ? "Front (test402): the game is the window in front again." : "Front (test402): another window is in front of the game.");
+        }
+        was = now;
+    }
+    return now;
 }
 
 // OBS (also Streamlabs) or Discord is hooked into the game's Present. Extra pictures go on: in the author's logs they stopped

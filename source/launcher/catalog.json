@@ -1,148 +1,148 @@
 {
   "schemaVersion": 1,
-  "sequence": 136,
+  "sequence": 142,
   "versions": [
     {
       "id": "26.51.1",
       "available": true,
       "loader": "standalone",
-      "revision": 64,
+      "revision": 65,
       "launcherApi": 2,
       "bridgeAbi": 2,
       "platform": "gdk-release-x64",
       "files": {
         "mods/MyClientData/MyClientData.dll": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__MyClientData.dll",
-          "sha256": "c3a2449f4e411be6bda4235aed4cbb6e7145541af48beb5c1aee9e101b5bfdee",
-          "bytes": 2826752
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__MyClientData.dll",
+          "sha256": "f989045bfd1d20182c25f56a0fe35d2cdf41f4b33f9a0dd929dffb3abfba8cc7",
+          "bytes": 2827776
         },
         "mods/MyClientData/manifest.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__manifest.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__manifest.json",
           "sha256": "6ed3d8101b7c8fa4fc8d2042ff55f6d26d5a76de3d2eb3251fa72d539f8cf546",
           "bytes": 267
         },
         "mods/MyClientData/THIRD_PARTY_NOTICES.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__THIRD_PARTY_NOTICES.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__THIRD_PARTY_NOTICES.md",
           "sha256": "315b79976d298b4e534dfd22e91d144d0022c795dcb0fa17d5abe5dbba93e3f6",
           "bytes": 8414
         },
         "mods/MyClientData/licenses/levilamina/COPYING": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__levilamina__COPYING",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__levilamina__COPYING",
           "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
           "bytes": 35149
         },
         "mods/MyClientData/licenses/levilamina/COPYING.LESSER": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
           "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
           "bytes": 7652
         },
         "mods/MyClientData/licenses/entt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__entt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__entt__LICENSE",
           "sha256": "73547f6370ee16ea560665329bb62d4e2d8250f41eaa204b47a6c694ca3286ea",
           "bytes": 1097
         },
         "mods/MyClientData/licenses/glm/copying.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__glm__copying.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__glm__copying.txt",
           "sha256": "62d2d642c7d054d4fb4c9b42faad617d6c88fcd91e317f8035aa9f277cc159c3",
           "bytes": 2865
         },
         "mods/MyClientData/licenses/gsl/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__gsl__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__gsl__LICENSE",
           "sha256": "4c21dc82a1c7186ea754fd59d504c00947953a3401fe8e24eaa44109ef8e2555",
           "bytes": 1157
         },
         "mods/MyClientData/licenses/leveldb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__leveldb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__leveldb__LICENSE",
           "sha256": "ccc19f1da0798ed666609b65a5b44dd8b3abe6fc08b9c0592eb76e82e174db19",
           "bytes": 1484
         },
         "mods/MyClientData/licenses/rapidjson/license.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__rapidjson__license.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__rapidjson__license.txt",
           "sha256": "a140e5d46fe734a1c78f1a3c3ef207871dd75648be71fdda8e309b23ab8b1f32",
           "bytes": 5152
         },
         "mods/MyClientData/licenses/type_safe/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__type_safe__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__type_safe__LICENSE",
           "sha256": "c9b2c3b9c65bf163d4338d9f56edb0ce0846e91d7b89e1a1e35326abbc8997ae",
           "bytes": 1078
         },
         "mods/MyClientData/licenses/debug_assert/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__debug_assert__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__debug_assert__LICENSE",
           "sha256": "195c95c8dc2349255994fe270c623a79b058ede80e0484d3361ca394133e2306",
           "bytes": 900
         },
         "mods/MyClientData/licenses/expected-lite/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/fmt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__fmt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__fmt__LICENSE",
           "sha256": "07580f2a3b35709ce703d523f447b242f6dfec7582a8c0df102c7fa2849375f8",
           "bytes": 1431
         },
         "mods/MyClientData/licenses/concurrentqueue/LICENSE.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
           "sha256": "22331571e5e3dbe4c79ad715e23127bdf3beabd75052c953ddabf191ef799e14",
           "bytes": 3266
         },
         "mods/MyClientData/licenses/stb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__stb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__stb__LICENSE",
           "sha256": "bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63",
           "bytes": 2510
         },
         "mods/MyClientData/licenses/parallel-hashmap/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
           "sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
           "bytes": 11360
         },
         "mods/MyClientData/licenses/json/LICENSE.MIT": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__json__LICENSE.MIT",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__json__LICENSE.MIT",
           "sha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603",
           "bytes": 1076
         },
         "mods/MyClientData/licenses/pcg/LICENSE.spdx": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__pcg__LICENSE.spdx",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__pcg__LICENSE.spdx",
           "sha256": "dd1abad919cce6ed5e5da610787f31b1976d161a32f4005d2033652542522666",
           "bytes": 210
         },
         "mods/MyClientData/licenses/pcg/LICENSE-APACHE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
           "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
           "bytes": 11357
         },
         "mods/MyClientData/licenses/pcg/LICENSE-MIT.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
           "sha256": "67cce7e631a9068dad37306bd8fbf51753c918bcbd3acaf312b8ecc4707a3dae",
           "bytes": 1093
         },
         "mods/MyClientData/licenses/pfr/LICENSE_1_0.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/magic_enum/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__magic_enum__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__magic_enum__LICENSE",
           "sha256": "bd227b8a5586dc73012262abfc0fc4eb84c2a91ad3f93b3591f8148fe17324d3",
           "bytes": 1080
         },
         "mods/MyClientData/licenses/ctre/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__ctre__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__ctre__LICENSE",
           "sha256": "9e45e856bedccee9f67254082ca11851d954de2fed7448c4bed19ad9aab99a91",
           "bytes": 12262
         },
         "mods/MyClientData/licenses/minhook/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__licenses__minhook__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__licenses__minhook__LICENSE.txt",
           "sha256": "d5c2224982b0b95a16b098a561335fa93f3eaf4d0aa964b7843edb986df78dc8",
           "bytes": 4365
         },
         "hud/MyClient.exe": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/hud__MyClient.exe",
-          "sha256": "df1b0009115e3ca4fe7e0d6968441c1d9bed8dd55e588edaf23959c4e2e8de0e",
-          "bytes": 11223092
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/hud__MyClient.exe",
+          "sha256": "4c33bc73d5342f7020319a8a37055b6d44618f39b4fca822fcd7b5ba5a868465",
+          "bytes": 11307552
         },
         "mods/MyClientData/supported.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r64/mods__MyClientData__supported.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.51.1-r65/mods__MyClientData__supported.json",
           "sha256": "2b4c8f182bde48631298187a2b619bfea1160f00613f548972de5740ceab9b91",
           "bytes": 224
         }
@@ -157,143 +157,143 @@
       "id": "26.60.5",
       "available": true,
       "loader": "standalone",
-      "revision": 64,
+      "revision": 65,
       "launcherApi": 2,
       "bridgeAbi": 2,
       "platform": "gdk-release-x64",
       "files": {
         "mods/MyClientData/MyClientData.dll": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__MyClientData.dll",
-          "sha256": "a6dba55d46177fb873ca9ed34b7cad79a8a928b0663f54a636eed163f44f7659",
-          "bytes": 2827264
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__MyClientData.dll",
+          "sha256": "518e7db50a5f041dd9ad062c34b7e0b95a038147edb3554c6f02e8282c3b11b8",
+          "bytes": 2828800
         },
         "mods/MyClientData/manifest.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__manifest.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__manifest.json",
           "sha256": "6ed3d8101b7c8fa4fc8d2042ff55f6d26d5a76de3d2eb3251fa72d539f8cf546",
           "bytes": 267
         },
         "mods/MyClientData/THIRD_PARTY_NOTICES.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__THIRD_PARTY_NOTICES.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__THIRD_PARTY_NOTICES.md",
           "sha256": "315b79976d298b4e534dfd22e91d144d0022c795dcb0fa17d5abe5dbba93e3f6",
           "bytes": 8414
         },
         "mods/MyClientData/licenses/levilamina/COPYING": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__levilamina__COPYING",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__levilamina__COPYING",
           "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
           "bytes": 35149
         },
         "mods/MyClientData/licenses/levilamina/COPYING.LESSER": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
           "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
           "bytes": 7652
         },
         "mods/MyClientData/licenses/entt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__entt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__entt__LICENSE",
           "sha256": "73547f6370ee16ea560665329bb62d4e2d8250f41eaa204b47a6c694ca3286ea",
           "bytes": 1097
         },
         "mods/MyClientData/licenses/glm/copying.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__glm__copying.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__glm__copying.txt",
           "sha256": "62d2d642c7d054d4fb4c9b42faad617d6c88fcd91e317f8035aa9f277cc159c3",
           "bytes": 2865
         },
         "mods/MyClientData/licenses/gsl/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__gsl__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__gsl__LICENSE",
           "sha256": "4c21dc82a1c7186ea754fd59d504c00947953a3401fe8e24eaa44109ef8e2555",
           "bytes": 1157
         },
         "mods/MyClientData/licenses/leveldb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__leveldb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__leveldb__LICENSE",
           "sha256": "ccc19f1da0798ed666609b65a5b44dd8b3abe6fc08b9c0592eb76e82e174db19",
           "bytes": 1484
         },
         "mods/MyClientData/licenses/rapidjson/license.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__rapidjson__license.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__rapidjson__license.txt",
           "sha256": "a140e5d46fe734a1c78f1a3c3ef207871dd75648be71fdda8e309b23ab8b1f32",
           "bytes": 5152
         },
         "mods/MyClientData/licenses/type_safe/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__type_safe__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__type_safe__LICENSE",
           "sha256": "c9b2c3b9c65bf163d4338d9f56edb0ce0846e91d7b89e1a1e35326abbc8997ae",
           "bytes": 1078
         },
         "mods/MyClientData/licenses/debug_assert/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__debug_assert__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__debug_assert__LICENSE",
           "sha256": "195c95c8dc2349255994fe270c623a79b058ede80e0484d3361ca394133e2306",
           "bytes": 900
         },
         "mods/MyClientData/licenses/expected-lite/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/fmt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__fmt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__fmt__LICENSE",
           "sha256": "07580f2a3b35709ce703d523f447b242f6dfec7582a8c0df102c7fa2849375f8",
           "bytes": 1431
         },
         "mods/MyClientData/licenses/concurrentqueue/LICENSE.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
           "sha256": "22331571e5e3dbe4c79ad715e23127bdf3beabd75052c953ddabf191ef799e14",
           "bytes": 3266
         },
         "mods/MyClientData/licenses/stb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__stb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__stb__LICENSE",
           "sha256": "bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63",
           "bytes": 2510
         },
         "mods/MyClientData/licenses/parallel-hashmap/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
           "sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
           "bytes": 11360
         },
         "mods/MyClientData/licenses/json/LICENSE.MIT": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__json__LICENSE.MIT",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__json__LICENSE.MIT",
           "sha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603",
           "bytes": 1076
         },
         "mods/MyClientData/licenses/pcg/LICENSE.spdx": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__pcg__LICENSE.spdx",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__pcg__LICENSE.spdx",
           "sha256": "dd1abad919cce6ed5e5da610787f31b1976d161a32f4005d2033652542522666",
           "bytes": 210
         },
         "mods/MyClientData/licenses/pcg/LICENSE-APACHE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
           "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
           "bytes": 11357
         },
         "mods/MyClientData/licenses/pcg/LICENSE-MIT.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
           "sha256": "67cce7e631a9068dad37306bd8fbf51753c918bcbd3acaf312b8ecc4707a3dae",
           "bytes": 1093
         },
         "mods/MyClientData/licenses/pfr/LICENSE_1_0.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/magic_enum/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__magic_enum__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__magic_enum__LICENSE",
           "sha256": "bd227b8a5586dc73012262abfc0fc4eb84c2a91ad3f93b3591f8148fe17324d3",
           "bytes": 1080
         },
         "mods/MyClientData/licenses/ctre/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__ctre__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__ctre__LICENSE",
           "sha256": "9e45e856bedccee9f67254082ca11851d954de2fed7448c4bed19ad9aab99a91",
           "bytes": 12262
         },
         "mods/MyClientData/licenses/minhook/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__licenses__minhook__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__licenses__minhook__LICENSE.txt",
           "sha256": "d5c2224982b0b95a16b098a561335fa93f3eaf4d0aa964b7843edb986df78dc8",
           "bytes": 4365
         },
         "hud/MyClient.exe": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/hud__MyClient.exe",
-          "sha256": "df1b0009115e3ca4fe7e0d6968441c1d9bed8dd55e588edaf23959c4e2e8de0e",
-          "bytes": 11223092
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/hud__MyClient.exe",
+          "sha256": "4c33bc73d5342f7020319a8a37055b6d44618f39b4fca822fcd7b5ba5a868465",
+          "bytes": 11307552
         },
         "mods/MyClientData/supported.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r64/mods__MyClientData__supported.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.60.5-r65/mods__MyClientData__supported.json",
           "sha256": "602bfd0b374f242090ecad0d6174d0c42cc3994f1c93f5f3f63b327f8cee653a",
           "bytes": 224
         }
@@ -303,143 +303,143 @@
       "id": "26.45.1",
       "available": true,
       "loader": "standalone",
-      "revision": 64,
+      "revision": 65,
       "launcherApi": 2,
       "bridgeAbi": 2,
       "platform": "gdk-release-x64",
       "files": {
         "mods/MyClientData/MyClientData.dll": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__MyClientData.dll",
-          "sha256": "0f0a76549c2dbec06805a424fe6a85a14b47b26e2fdff2e9c6ed1acf5026c670",
-          "bytes": 2783744
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__MyClientData.dll",
+          "sha256": "e29e88980b139568c684532af3d3e9066286340cd24b950b90428f5e7228f7ea",
+          "bytes": 2785280
         },
         "mods/MyClientData/manifest.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__manifest.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__manifest.json",
           "sha256": "6ed3d8101b7c8fa4fc8d2042ff55f6d26d5a76de3d2eb3251fa72d539f8cf546",
           "bytes": 267
         },
         "mods/MyClientData/THIRD_PARTY_NOTICES.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__THIRD_PARTY_NOTICES.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__THIRD_PARTY_NOTICES.md",
           "sha256": "315b79976d298b4e534dfd22e91d144d0022c795dcb0fa17d5abe5dbba93e3f6",
           "bytes": 8414
         },
         "mods/MyClientData/licenses/levilamina/COPYING": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__levilamina__COPYING",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__levilamina__COPYING",
           "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
           "bytes": 35149
         },
         "mods/MyClientData/licenses/levilamina/COPYING.LESSER": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
           "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
           "bytes": 7652
         },
         "mods/MyClientData/licenses/entt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__entt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__entt__LICENSE",
           "sha256": "73547f6370ee16ea560665329bb62d4e2d8250f41eaa204b47a6c694ca3286ea",
           "bytes": 1097
         },
         "mods/MyClientData/licenses/glm/copying.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__glm__copying.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__glm__copying.txt",
           "sha256": "62d2d642c7d054d4fb4c9b42faad617d6c88fcd91e317f8035aa9f277cc159c3",
           "bytes": 2865
         },
         "mods/MyClientData/licenses/gsl/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__gsl__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__gsl__LICENSE",
           "sha256": "4c21dc82a1c7186ea754fd59d504c00947953a3401fe8e24eaa44109ef8e2555",
           "bytes": 1157
         },
         "mods/MyClientData/licenses/leveldb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__leveldb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__leveldb__LICENSE",
           "sha256": "ccc19f1da0798ed666609b65a5b44dd8b3abe6fc08b9c0592eb76e82e174db19",
           "bytes": 1484
         },
         "mods/MyClientData/licenses/rapidjson/license.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__rapidjson__license.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__rapidjson__license.txt",
           "sha256": "a140e5d46fe734a1c78f1a3c3ef207871dd75648be71fdda8e309b23ab8b1f32",
           "bytes": 5152
         },
         "mods/MyClientData/licenses/type_safe/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__type_safe__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__type_safe__LICENSE",
           "sha256": "c9b2c3b9c65bf163d4338d9f56edb0ce0846e91d7b89e1a1e35326abbc8997ae",
           "bytes": 1078
         },
         "mods/MyClientData/licenses/debug_assert/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__debug_assert__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__debug_assert__LICENSE",
           "sha256": "195c95c8dc2349255994fe270c623a79b058ede80e0484d3361ca394133e2306",
           "bytes": 900
         },
         "mods/MyClientData/licenses/expected-lite/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/fmt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__fmt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__fmt__LICENSE",
           "sha256": "07580f2a3b35709ce703d523f447b242f6dfec7582a8c0df102c7fa2849375f8",
           "bytes": 1431
         },
         "mods/MyClientData/licenses/concurrentqueue/LICENSE.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
           "sha256": "22331571e5e3dbe4c79ad715e23127bdf3beabd75052c953ddabf191ef799e14",
           "bytes": 3266
         },
         "mods/MyClientData/licenses/stb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__stb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__stb__LICENSE",
           "sha256": "bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63",
           "bytes": 2510
         },
         "mods/MyClientData/licenses/parallel-hashmap/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
           "sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
           "bytes": 11360
         },
         "mods/MyClientData/licenses/json/LICENSE.MIT": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__json__LICENSE.MIT",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__json__LICENSE.MIT",
           "sha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603",
           "bytes": 1076
         },
         "mods/MyClientData/licenses/pcg/LICENSE.spdx": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__pcg__LICENSE.spdx",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__pcg__LICENSE.spdx",
           "sha256": "dd1abad919cce6ed5e5da610787f31b1976d161a32f4005d2033652542522666",
           "bytes": 210
         },
         "mods/MyClientData/licenses/pcg/LICENSE-APACHE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
           "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
           "bytes": 11357
         },
         "mods/MyClientData/licenses/pcg/LICENSE-MIT.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
           "sha256": "67cce7e631a9068dad37306bd8fbf51753c918bcbd3acaf312b8ecc4707a3dae",
           "bytes": 1093
         },
         "mods/MyClientData/licenses/pfr/LICENSE_1_0.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/magic_enum/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__magic_enum__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__magic_enum__LICENSE",
           "sha256": "bd227b8a5586dc73012262abfc0fc4eb84c2a91ad3f93b3591f8148fe17324d3",
           "bytes": 1080
         },
         "mods/MyClientData/licenses/ctre/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__ctre__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__ctre__LICENSE",
           "sha256": "9e45e856bedccee9f67254082ca11851d954de2fed7448c4bed19ad9aab99a91",
           "bytes": 12262
         },
         "mods/MyClientData/licenses/minhook/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__licenses__minhook__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__licenses__minhook__LICENSE.txt",
           "sha256": "d5c2224982b0b95a16b098a561335fa93f3eaf4d0aa964b7843edb986df78dc8",
           "bytes": 4365
         },
         "hud/MyClient.exe": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/hud__MyClient.exe",
-          "sha256": "df1b0009115e3ca4fe7e0d6968441c1d9bed8dd55e588edaf23959c4e2e8de0e",
-          "bytes": 11223092
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/hud__MyClient.exe",
+          "sha256": "4c33bc73d5342f7020319a8a37055b6d44618f39b4fca822fcd7b5ba5a868465",
+          "bytes": 11307552
         },
         "mods/MyClientData/supported.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r64/mods__MyClientData__supported.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.45.1-r65/mods__MyClientData__supported.json",
           "sha256": "1ccbcc7ce97132d3c70e835d746aa15a0449fcdbcc945dd3310d99f68ad9b525",
           "bytes": 202
         }
@@ -449,143 +449,143 @@
       "id": "26.62.1",
       "available": true,
       "loader": "standalone",
-      "revision": 64,
+      "revision": 65,
       "launcherApi": 2,
       "bridgeAbi": 2,
       "platform": "gdk-release-x64",
       "files": {
         "mods/MyClientData/MyClientData.dll": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__MyClientData.dll",
-          "sha256": "69e3bf662c23ffff72b1a2dde482019c85ca52007327b9b159d9acd9acc6f41b",
-          "bytes": 2827264
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__MyClientData.dll",
+          "sha256": "fbf5dfb5ebe5200431854b44557c1fcd970df7c656bab493a5aa27a6e233f76d",
+          "bytes": 2828800
         },
         "mods/MyClientData/manifest.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__manifest.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__manifest.json",
           "sha256": "6ed3d8101b7c8fa4fc8d2042ff55f6d26d5a76de3d2eb3251fa72d539f8cf546",
           "bytes": 267
         },
         "mods/MyClientData/THIRD_PARTY_NOTICES.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__THIRD_PARTY_NOTICES.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__THIRD_PARTY_NOTICES.md",
           "sha256": "315b79976d298b4e534dfd22e91d144d0022c795dcb0fa17d5abe5dbba93e3f6",
           "bytes": 8414
         },
         "mods/MyClientData/licenses/levilamina/COPYING": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__levilamina__COPYING",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__levilamina__COPYING",
           "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
           "bytes": 35149
         },
         "mods/MyClientData/licenses/levilamina/COPYING.LESSER": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
           "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
           "bytes": 7652
         },
         "mods/MyClientData/licenses/entt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__entt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__entt__LICENSE",
           "sha256": "73547f6370ee16ea560665329bb62d4e2d8250f41eaa204b47a6c694ca3286ea",
           "bytes": 1097
         },
         "mods/MyClientData/licenses/glm/copying.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__glm__copying.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__glm__copying.txt",
           "sha256": "62d2d642c7d054d4fb4c9b42faad617d6c88fcd91e317f8035aa9f277cc159c3",
           "bytes": 2865
         },
         "mods/MyClientData/licenses/gsl/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__gsl__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__gsl__LICENSE",
           "sha256": "4c21dc82a1c7186ea754fd59d504c00947953a3401fe8e24eaa44109ef8e2555",
           "bytes": 1157
         },
         "mods/MyClientData/licenses/leveldb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__leveldb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__leveldb__LICENSE",
           "sha256": "ccc19f1da0798ed666609b65a5b44dd8b3abe6fc08b9c0592eb76e82e174db19",
           "bytes": 1484
         },
         "mods/MyClientData/licenses/rapidjson/license.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__rapidjson__license.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__rapidjson__license.txt",
           "sha256": "a140e5d46fe734a1c78f1a3c3ef207871dd75648be71fdda8e309b23ab8b1f32",
           "bytes": 5152
         },
         "mods/MyClientData/licenses/type_safe/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__type_safe__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__type_safe__LICENSE",
           "sha256": "c9b2c3b9c65bf163d4338d9f56edb0ce0846e91d7b89e1a1e35326abbc8997ae",
           "bytes": 1078
         },
         "mods/MyClientData/licenses/debug_assert/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__debug_assert__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__debug_assert__LICENSE",
           "sha256": "195c95c8dc2349255994fe270c623a79b058ede80e0484d3361ca394133e2306",
           "bytes": 900
         },
         "mods/MyClientData/licenses/expected-lite/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/fmt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__fmt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__fmt__LICENSE",
           "sha256": "07580f2a3b35709ce703d523f447b242f6dfec7582a8c0df102c7fa2849375f8",
           "bytes": 1431
         },
         "mods/MyClientData/licenses/concurrentqueue/LICENSE.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
           "sha256": "22331571e5e3dbe4c79ad715e23127bdf3beabd75052c953ddabf191ef799e14",
           "bytes": 3266
         },
         "mods/MyClientData/licenses/stb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__stb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__stb__LICENSE",
           "sha256": "bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63",
           "bytes": 2510
         },
         "mods/MyClientData/licenses/parallel-hashmap/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
           "sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
           "bytes": 11360
         },
         "mods/MyClientData/licenses/json/LICENSE.MIT": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__json__LICENSE.MIT",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__json__LICENSE.MIT",
           "sha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603",
           "bytes": 1076
         },
         "mods/MyClientData/licenses/pcg/LICENSE.spdx": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__pcg__LICENSE.spdx",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__pcg__LICENSE.spdx",
           "sha256": "dd1abad919cce6ed5e5da610787f31b1976d161a32f4005d2033652542522666",
           "bytes": 210
         },
         "mods/MyClientData/licenses/pcg/LICENSE-APACHE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
           "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
           "bytes": 11357
         },
         "mods/MyClientData/licenses/pcg/LICENSE-MIT.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
           "sha256": "67cce7e631a9068dad37306bd8fbf51753c918bcbd3acaf312b8ecc4707a3dae",
           "bytes": 1093
         },
         "mods/MyClientData/licenses/pfr/LICENSE_1_0.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/magic_enum/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__magic_enum__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__magic_enum__LICENSE",
           "sha256": "bd227b8a5586dc73012262abfc0fc4eb84c2a91ad3f93b3591f8148fe17324d3",
           "bytes": 1080
         },
         "mods/MyClientData/licenses/ctre/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__ctre__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__ctre__LICENSE",
           "sha256": "9e45e856bedccee9f67254082ca11851d954de2fed7448c4bed19ad9aab99a91",
           "bytes": 12262
         },
         "mods/MyClientData/licenses/minhook/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__licenses__minhook__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__licenses__minhook__LICENSE.txt",
           "sha256": "d5c2224982b0b95a16b098a561335fa93f3eaf4d0aa964b7843edb986df78dc8",
           "bytes": 4365
         },
         "hud/MyClient.exe": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/hud__MyClient.exe",
-          "sha256": "df1b0009115e3ca4fe7e0d6968441c1d9bed8dd55e588edaf23959c4e2e8de0e",
-          "bytes": 11223092
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/hud__MyClient.exe",
+          "sha256": "4c33bc73d5342f7020319a8a37055b6d44618f39b4fca822fcd7b5ba5a868465",
+          "bytes": 11307552
         },
         "mods/MyClientData/supported.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r64/mods__MyClientData__supported.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.62.1-r65/mods__MyClientData__supported.json",
           "sha256": "8c3557d2c9f54bd037a6492467aaebbeedc84fa8450714ab41714e57020687c5",
           "bytes": 202
         }
@@ -595,143 +595,143 @@
       "id": "26.70.3",
       "available": true,
       "loader": "standalone",
-      "revision": 64,
+      "revision": 65,
       "launcherApi": 2,
       "bridgeAbi": 2,
       "platform": "gdk-release-x64",
       "files": {
         "mods/MyClientData/MyClientData.dll": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__MyClientData.dll",
-          "sha256": "d4f8c373c059bc0b7eaf4200f11313d687bc9d15e8bd3f86f7aabc3047b2369d",
-          "bytes": 2831360
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__MyClientData.dll",
+          "sha256": "939e3798bb9a6b1e4dfd7865451477df1991681700f2f9d96d19571af313cf4d",
+          "bytes": 2831872
         },
         "mods/MyClientData/manifest.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__manifest.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__manifest.json",
           "sha256": "6ed3d8101b7c8fa4fc8d2042ff55f6d26d5a76de3d2eb3251fa72d539f8cf546",
           "bytes": 267
         },
         "mods/MyClientData/THIRD_PARTY_NOTICES.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__THIRD_PARTY_NOTICES.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__THIRD_PARTY_NOTICES.md",
           "sha256": "315b79976d298b4e534dfd22e91d144d0022c795dcb0fa17d5abe5dbba93e3f6",
           "bytes": 8414
         },
         "mods/MyClientData/licenses/levilamina/COPYING": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__levilamina__COPYING",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__levilamina__COPYING",
           "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
           "bytes": 35149
         },
         "mods/MyClientData/licenses/levilamina/COPYING.LESSER": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
           "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
           "bytes": 7652
         },
         "mods/MyClientData/licenses/entt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__entt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__entt__LICENSE",
           "sha256": "73547f6370ee16ea560665329bb62d4e2d8250f41eaa204b47a6c694ca3286ea",
           "bytes": 1097
         },
         "mods/MyClientData/licenses/glm/copying.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__glm__copying.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__glm__copying.txt",
           "sha256": "62d2d642c7d054d4fb4c9b42faad617d6c88fcd91e317f8035aa9f277cc159c3",
           "bytes": 2865
         },
         "mods/MyClientData/licenses/gsl/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__gsl__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__gsl__LICENSE",
           "sha256": "4c21dc82a1c7186ea754fd59d504c00947953a3401fe8e24eaa44109ef8e2555",
           "bytes": 1157
         },
         "mods/MyClientData/licenses/leveldb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__leveldb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__leveldb__LICENSE",
           "sha256": "ccc19f1da0798ed666609b65a5b44dd8b3abe6fc08b9c0592eb76e82e174db19",
           "bytes": 1484
         },
         "mods/MyClientData/licenses/rapidjson/license.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__rapidjson__license.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__rapidjson__license.txt",
           "sha256": "a140e5d46fe734a1c78f1a3c3ef207871dd75648be71fdda8e309b23ab8b1f32",
           "bytes": 5152
         },
         "mods/MyClientData/licenses/type_safe/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__type_safe__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__type_safe__LICENSE",
           "sha256": "c9b2c3b9c65bf163d4338d9f56edb0ce0846e91d7b89e1a1e35326abbc8997ae",
           "bytes": 1078
         },
         "mods/MyClientData/licenses/debug_assert/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__debug_assert__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__debug_assert__LICENSE",
           "sha256": "195c95c8dc2349255994fe270c623a79b058ede80e0484d3361ca394133e2306",
           "bytes": 900
         },
         "mods/MyClientData/licenses/expected-lite/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/fmt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__fmt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__fmt__LICENSE",
           "sha256": "07580f2a3b35709ce703d523f447b242f6dfec7582a8c0df102c7fa2849375f8",
           "bytes": 1431
         },
         "mods/MyClientData/licenses/concurrentqueue/LICENSE.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
           "sha256": "22331571e5e3dbe4c79ad715e23127bdf3beabd75052c953ddabf191ef799e14",
           "bytes": 3266
         },
         "mods/MyClientData/licenses/stb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__stb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__stb__LICENSE",
           "sha256": "bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63",
           "bytes": 2510
         },
         "mods/MyClientData/licenses/parallel-hashmap/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
           "sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
           "bytes": 11360
         },
         "mods/MyClientData/licenses/json/LICENSE.MIT": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__json__LICENSE.MIT",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__json__LICENSE.MIT",
           "sha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603",
           "bytes": 1076
         },
         "mods/MyClientData/licenses/pcg/LICENSE.spdx": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__pcg__LICENSE.spdx",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__pcg__LICENSE.spdx",
           "sha256": "dd1abad919cce6ed5e5da610787f31b1976d161a32f4005d2033652542522666",
           "bytes": 210
         },
         "mods/MyClientData/licenses/pcg/LICENSE-APACHE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
           "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
           "bytes": 11357
         },
         "mods/MyClientData/licenses/pcg/LICENSE-MIT.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
           "sha256": "67cce7e631a9068dad37306bd8fbf51753c918bcbd3acaf312b8ecc4707a3dae",
           "bytes": 1093
         },
         "mods/MyClientData/licenses/pfr/LICENSE_1_0.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/magic_enum/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__magic_enum__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__magic_enum__LICENSE",
           "sha256": "bd227b8a5586dc73012262abfc0fc4eb84c2a91ad3f93b3591f8148fe17324d3",
           "bytes": 1080
         },
         "mods/MyClientData/licenses/ctre/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__ctre__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__ctre__LICENSE",
           "sha256": "9e45e856bedccee9f67254082ca11851d954de2fed7448c4bed19ad9aab99a91",
           "bytes": 12262
         },
         "mods/MyClientData/licenses/minhook/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__licenses__minhook__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__licenses__minhook__LICENSE.txt",
           "sha256": "d5c2224982b0b95a16b098a561335fa93f3eaf4d0aa964b7843edb986df78dc8",
           "bytes": 4365
         },
         "hud/MyClient.exe": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/hud__MyClient.exe",
-          "sha256": "df1b0009115e3ca4fe7e0d6968441c1d9bed8dd55e588edaf23959c4e2e8de0e",
-          "bytes": 11223092
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/hud__MyClient.exe",
+          "sha256": "4c33bc73d5342f7020319a8a37055b6d44618f39b4fca822fcd7b5ba5a868465",
+          "bytes": 11307552
         },
         "mods/MyClientData/supported.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r64/mods__MyClientData__supported.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.70.3-r65/mods__MyClientData__supported.json",
           "sha256": "bf05a9c0efb4535c46eb4cef6ffc644ffd87e0dfca67a385b16955f6507586a0",
           "bytes": 202
         }
@@ -741,143 +741,143 @@
       "id": "26.71.1",
       "available": true,
       "loader": "standalone",
-      "revision": 64,
+      "revision": 65,
       "launcherApi": 2,
       "bridgeAbi": 2,
       "platform": "gdk-release-x64",
       "files": {
         "mods/MyClientData/MyClientData.dll": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__MyClientData.dll",
-          "sha256": "9622659cc2b4144507fe0939a6300aa4f9343b4af039c3d48057a568fecd7f4b",
-          "bytes": 2831360
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__MyClientData.dll",
+          "sha256": "726753db84d05f2c3594dad0b121ca9f66580fa01218062ac0135329e45ffc96",
+          "bytes": 2831872
         },
         "mods/MyClientData/manifest.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__manifest.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__manifest.json",
           "sha256": "6ed3d8101b7c8fa4fc8d2042ff55f6d26d5a76de3d2eb3251fa72d539f8cf546",
           "bytes": 267
         },
         "mods/MyClientData/THIRD_PARTY_NOTICES.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__THIRD_PARTY_NOTICES.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__THIRD_PARTY_NOTICES.md",
           "sha256": "315b79976d298b4e534dfd22e91d144d0022c795dcb0fa17d5abe5dbba93e3f6",
           "bytes": 8414
         },
         "mods/MyClientData/licenses/levilamina/COPYING": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__levilamina__COPYING",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__levilamina__COPYING",
           "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
           "bytes": 35149
         },
         "mods/MyClientData/licenses/levilamina/COPYING.LESSER": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__levilamina__COPYING.LESSER",
           "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
           "bytes": 7652
         },
         "mods/MyClientData/licenses/entt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__entt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__entt__LICENSE",
           "sha256": "73547f6370ee16ea560665329bb62d4e2d8250f41eaa204b47a6c694ca3286ea",
           "bytes": 1097
         },
         "mods/MyClientData/licenses/glm/copying.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__glm__copying.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__glm__copying.txt",
           "sha256": "62d2d642c7d054d4fb4c9b42faad617d6c88fcd91e317f8035aa9f277cc159c3",
           "bytes": 2865
         },
         "mods/MyClientData/licenses/gsl/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__gsl__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__gsl__LICENSE",
           "sha256": "4c21dc82a1c7186ea754fd59d504c00947953a3401fe8e24eaa44109ef8e2555",
           "bytes": 1157
         },
         "mods/MyClientData/licenses/leveldb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__leveldb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__leveldb__LICENSE",
           "sha256": "ccc19f1da0798ed666609b65a5b44dd8b3abe6fc08b9c0592eb76e82e174db19",
           "bytes": 1484
         },
         "mods/MyClientData/licenses/rapidjson/license.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__rapidjson__license.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__rapidjson__license.txt",
           "sha256": "a140e5d46fe734a1c78f1a3c3ef207871dd75648be71fdda8e309b23ab8b1f32",
           "bytes": 5152
         },
         "mods/MyClientData/licenses/type_safe/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__type_safe__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__type_safe__LICENSE",
           "sha256": "c9b2c3b9c65bf163d4338d9f56edb0ce0846e91d7b89e1a1e35326abbc8997ae",
           "bytes": 1078
         },
         "mods/MyClientData/licenses/debug_assert/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__debug_assert__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__debug_assert__LICENSE",
           "sha256": "195c95c8dc2349255994fe270c623a79b058ede80e0484d3361ca394133e2306",
           "bytes": 900
         },
         "mods/MyClientData/licenses/expected-lite/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__expected-lite__LICENSE.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/fmt/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__fmt__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__fmt__LICENSE",
           "sha256": "07580f2a3b35709ce703d523f447b242f6dfec7582a8c0df102c7fa2849375f8",
           "bytes": 1431
         },
         "mods/MyClientData/licenses/concurrentqueue/LICENSE.md": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__concurrentqueue__LICENSE.md",
           "sha256": "22331571e5e3dbe4c79ad715e23127bdf3beabd75052c953ddabf191ef799e14",
           "bytes": 3266
         },
         "mods/MyClientData/licenses/stb/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__stb__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__stb__LICENSE",
           "sha256": "bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63",
           "bytes": 2510
         },
         "mods/MyClientData/licenses/parallel-hashmap/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__parallel-hashmap__LICENSE",
           "sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
           "bytes": 11360
         },
         "mods/MyClientData/licenses/json/LICENSE.MIT": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__json__LICENSE.MIT",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__json__LICENSE.MIT",
           "sha256": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603",
           "bytes": 1076
         },
         "mods/MyClientData/licenses/pcg/LICENSE.spdx": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__pcg__LICENSE.spdx",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__pcg__LICENSE.spdx",
           "sha256": "dd1abad919cce6ed5e5da610787f31b1976d161a32f4005d2033652542522666",
           "bytes": 210
         },
         "mods/MyClientData/licenses/pcg/LICENSE-APACHE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__pcg__LICENSE-APACHE.txt",
           "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
           "bytes": 11357
         },
         "mods/MyClientData/licenses/pcg/LICENSE-MIT.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__pcg__LICENSE-MIT.txt",
           "sha256": "67cce7e631a9068dad37306bd8fbf51753c918bcbd3acaf312b8ecc4707a3dae",
           "bytes": 1093
         },
         "mods/MyClientData/licenses/pfr/LICENSE_1_0.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__pfr__LICENSE_1_0.txt",
           "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
           "bytes": 1338
         },
         "mods/MyClientData/licenses/magic_enum/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__magic_enum__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__magic_enum__LICENSE",
           "sha256": "bd227b8a5586dc73012262abfc0fc4eb84c2a91ad3f93b3591f8148fe17324d3",
           "bytes": 1080
         },
         "mods/MyClientData/licenses/ctre/LICENSE": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__ctre__LICENSE",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__ctre__LICENSE",
           "sha256": "9e45e856bedccee9f67254082ca11851d954de2fed7448c4bed19ad9aab99a91",
           "bytes": 12262
         },
         "mods/MyClientData/licenses/minhook/LICENSE.txt": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__licenses__minhook__LICENSE.txt",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__licenses__minhook__LICENSE.txt",
           "sha256": "d5c2224982b0b95a16b098a561335fa93f3eaf4d0aa964b7843edb986df78dc8",
           "bytes": 4365
         },
         "hud/MyClient.exe": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/hud__MyClient.exe",
-          "sha256": "df1b0009115e3ca4fe7e0d6968441c1d9bed8dd55e588edaf23959c4e2e8de0e",
-          "bytes": 11223092
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/hud__MyClient.exe",
+          "sha256": "4c33bc73d5342f7020319a8a37055b6d44618f39b4fca822fcd7b5ba5a868465",
+          "bytes": 11307552
         },
         "mods/MyClientData/supported.json": {
-          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r64/mods__MyClientData__supported.json",
+          "url": "https://originx.originx-client.workers.dev/dl/stable/myclient-26.71.1-r65/mods__MyClientData__supported.json",
           "sha256": "b523232a81720d9a2e710a849f28b8a27d03f6d2c956ee38f523ab7c19faca11",
           "bytes": 202
         }

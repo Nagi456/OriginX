@@ -27,5 +27,6 @@ constexpr bool IsGeneral(std::string_view tag)
 
 inline constexpr bool kGeneral = IsGeneral(MYCLIENT_RELEASE);
 inline constexpr bool kReplay = !kGeneral;
+inline constexpr bool kDiscordStatus = !kGeneral;   // until it was seen in the real Discord (test403)
 
 }  // namespace HudRelease

@@ -5,6 +5,7 @@ import type { Ctx, Env } from "./env";
 import { verifyDiscord } from "./crypto";
 import { DiscordError, addRole, registerCommands } from "./discord";
 import { answerRequest, pcCommand } from "./pass";
+import { statsText } from "./stats";
 
 const PING = 1;
 const COMMAND = 2;
@@ -91,6 +92,16 @@ export async function handleInteraction(request: Request, env: Env, ctx: Ctx, no
       content: "OriginX を使うには、下のボタンで認証してください。\nPress the button below to verify and use OriginX.",
       components: [{ type: 1, components: [{ type: 2, style: 3, custom_id: "originx-verify", label: "認証する / Verify" }] }],
     });
+  }
+
+  if (interaction.type === COMMAND && interaction.data?.name === "stats") {
+    if (!isAdmin(interaction.member?.permissions)) return privateReply("管理者だけが使えます。/ Only administrators can use this.");
+    try {
+      return privateReply(await statsText(env, now));
+    } catch (e) {
+      console.error("/stats failed", e instanceof Error ? e.message : "");
+      return privateReply("記録を読めませんでした。少し待ってからもう一度お試しください。");
+    }
   }
 
   // New PCs (pass.ts): the author's buttons in the approval channel, and /pc.

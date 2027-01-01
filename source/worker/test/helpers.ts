@@ -39,6 +39,12 @@ export function memoryBucket(files: Record<string, string> = {}) {
       files[key] = new TextDecoder().decode(value);
       return { etag: String(versions[key]) };
     },
+    async list(options: { prefix: string; cursor?: string; limit?: number }) {
+      const all = Object.keys(files).filter((k) => k.startsWith(options.prefix)).sort();
+      const start = Number(options.cursor ?? 0), end = start + (options.limit ?? 1000);
+      const more = end < all.length;
+      return { objects: all.slice(start, end).map((key) => ({ key, uploaded: new Date(NOW) })), truncated: more, ...(more ? { cursor: String(end) } : {}) };
+    },
     async head(key: string) {
       if (!(key in files)) return null;
       return { size: new TextEncoder().encode(files[key]).length };

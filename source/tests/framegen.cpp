@@ -292,6 +292,17 @@ int main() {
         assert(is(ToScreen(0, 0x4 | 0x1, true, true), 1, 0x1));   // other flags stay
         assert(is(ToScreen(0, 0x4, false, true), 0, 0x4));   // no capture tool: nothing changes
         assert(is(ToScreen(1, 0, false, false), 1, 0));
+        // 2027-01-01, a black screen on the first other PC: that game asks with ALLOW_TEARING (0x200) as well. Windows takes it
+        // only with interval 0 and refuses every other present (0x887A0001), so no picture came. Nothing ever tears (author).
+        for (const uint32_t asked : {0u, 1u})
+            for (const bool uncapped : {false, true})
+                for (const bool captured : {false, true})
+                    for (const bool gated : {false, true}) {
+                        for (const uint32_t sync : {MyClientPresentation::ProxiedSyncInterval(asked, 0, uncapped),
+                                                    MyClientPresentation::NativeSyncInterval(asked, 0, uncapped)})
+                            assert(!(ToScreen(sync, 0x204, captured, gated).flags & 0x200));
+                    }
+        assert(is(ToScreen(MyClientPresentation::ProxiedSyncInterval(0, 0), 0x204, false, false), 1, 0x4));
     }
     // Behind another app Windows does not hold a hidden window's presents to V-Sync (400-600 FPS there, author
     // 2026-12-15), so OriginX holds them to the display's rate; in front nothing is held.

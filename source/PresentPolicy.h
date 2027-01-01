@@ -48,7 +48,12 @@ constexpr uint32_t NativeSyncInterval(uint32_t syncInterval, uint32_t tearingFla
 // or the game would be held to the screen's rate.
 struct Handover { uint32_t sync, flags; };
 inline constexpr uint32_t PresentRestart = 0x4;
+// Some PCs' games ask for interval 0 with this as well (first seen 2027-01-01, RTX 5060 Ti, 26.71, V-Sync off). Windows refuses it
+// with any other interval, and OriginX often makes it 1: every picture was refused and the screen stayed black. Always taken
+// off, also because nothing may tear (author).
+inline constexpr uint32_t PresentAllowTearing = 0x200;
 constexpr Handover ToScreen(uint32_t syncInterval, uint32_t flags, bool captured, bool gated) {
+    flags &= ~PresentAllowTearing;
     if (!captured) return {syncInterval, flags};
     return {gated && syncInterval == 0 ? 1u : syncInterval, flags & ~PresentRestart};
 }
