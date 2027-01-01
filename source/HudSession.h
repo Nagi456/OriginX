@@ -39,6 +39,22 @@ struct StartHold {
     }
 };
 
+// Home Screen's background is made from the game's own pictures, which the DLL copies out on the very first start (and after
+// an update of the game) some seconds after the title screen. Written without them first, the packs were read twice, and
+// each time the game's own look came back in between. So the first write waits for them, for a while.
+struct SkyHold {
+    static constexpr uint64_t LimitMs = 20000;
+    uint32_t game = 0;
+    uint64_t since = 0;
+    bool over = false;
+    bool Holding(uint32_t pid, bool picturesThere, uint64_t now) {
+        if (!pid) return false;
+        if (pid != game) { game = pid; since = now; over = false; }
+        if (picturesThere || now - since >= LimitMs) over = true;
+        return !over;
+    }
+};
+
 // What is taken out when the game's window is gone: the folders only once nobody can read them any more. A game started
 // with OriginX meanwhile has its own packs in the same folders already (EarlyPack.h); another client's game does not count.
 enum class CleanUp { Nothing, ListOnly, All };

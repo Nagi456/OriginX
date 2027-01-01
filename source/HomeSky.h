@@ -7,6 +7,8 @@
 #include "TexturePacks.h"
 #include <algorithm>
 #include <functional>
+#include <map>
+#include <mutex>
 
 namespace HomeSky {
 namespace fs = std::filesystem;
@@ -66,16 +68,36 @@ inline Files Find(const std::vector<fs::path>& packs)
     return files;
 }
 
-// "" while a picture is missing. Changes with the files and with the way they are blurred.
+// What a picture holds, as a number; 0 = it cannot be read. Read once, and again when the file changed.
+inline uint32_t Content(const fs::path& file)
+{
+    struct Known { uintmax_t size = 0; fs::file_time_type at{}; uint32_t content = 0; };
+    static std::mutex lock;
+    static std::map<fs::path, Known> known;
+    std::error_code ec;
+    const auto size = fs::file_size(file, ec);
+    if (ec) return 0;
+    const auto at = fs::last_write_time(file, ec);
+    if (ec) return 0;
+    std::lock_guard<std::mutex> hold(lock);
+    auto& k = known[file];
+    if (!k.content || k.size != size || k.at != at) {
+        const std::string bytes = TexturePacks::ReadFile(file);
+        if (bytes.empty() || bytes.size() != size) { known.erase(file); return 0; }
+        k = {size, at, std::max<uint32_t>(1, LitePack::Crc32(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()))};
+    }
+    return k.content;
+}
+
+// "" while a picture is missing. Follows what the pictures hold and the way they are blurred, not where they lie: the HUD
+// first has the game's folder and, some seconds later, the DLL's copy of the same pictures.
 inline std::string Id(const Files& files)
 {
     std::string key = "blur3";
-    std::error_code ec;
     for (const auto& file : files) {
-        if (file.empty()) return {};
-        const auto size = fs::file_size(file, ec);
-        if (ec) return {};
-        key += "|" + file.u8string() + "|" + std::to_string(size) + "|" + std::to_string(TexturePacks::WriteTime(file).time_since_epoch().count());
+        const uint32_t content = file.empty() ? 0 : Content(file);
+        if (!content) return {};
+        key += "|" + std::to_string(content);
     }
     char text[32];
     std::snprintf(text, sizeof(text), "v3-%08x-%zu", static_cast<unsigned>(LitePack::Crc32(reinterpret_cast<const uint8_t*>(key.data()), key.size())), key.size());

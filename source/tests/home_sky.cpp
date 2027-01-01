@@ -33,6 +33,21 @@ int main()
     // The game's folder is not known yet: no answer unless the packs have all six.
     assert(HomeSky::Id(HomeSky::Find({mine, other})).empty());
     const std::string id = HomeSky::Id(files);
+    {   // the same pictures in another folder (the DLL's copy of the game's own, ready some seconds after the title screen)
+        // are the same background: the home screen was read again for them (author, 2027-01-01)
+        HomeSky::Files moved;
+        const fs::path there = fs::temp_directory_path() / "originx_home_sky_moved";
+        fs::remove_all(there); fs::create_directories(there);
+        for (size_t i = 0; i < files.size(); ++i) { moved[i] = there / files[i].filename(); fs::copy_file(files[i], moved[i]); }
+        assert(HomeSky::Id(moved) == id);
+        // another picture of the same size is another background
+        const std::string one = TexturePacks::ReadFile(moved[2]);
+        std::string changed = one; changed.back() = static_cast<char>(changed.back() ^ 1);
+        LitePack::WriteFile(moved[2], changed);
+        fs::last_write_time(moved[2], fs::last_write_time(moved[2]) + std::chrono::seconds(5));
+        assert(HomeSky::Id(moved) != id);
+        fs::remove_all(there);
+    }
     assert(!id.empty() && HomeSky::Id(files) == id && HomeSky::Id(HomeSky::Find({other, game})) != id);
     put(mine, 0, ".png", "a changed picture");
     assert(HomeSky::Id(files) != id);

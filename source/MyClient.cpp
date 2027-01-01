@@ -11873,12 +11873,15 @@ std::string ClientPacksKey(const LitePack::Options& o)
 bool windowsEnding = false;
 
 // The game is still starting and has not read its packs: they stay as the DLL put them in place (HudSession::StartHold).
+// Then, for Home Screen, until its background can be made (SkyHold): one change on the title screen, not two.
 bool clientPacksHeld = false;
 bool GameStillReadsPacks()
 {
     static HudSession::StartHold hold;
     const DWORD pid = MinecraftDataProvider::GamePid() ? MinecraftDataProvider::GamePid() : requestedMinecraftPid;
-    return hold.Holding(pid, MinecraftDataProvider::IsOnTitleScreen() == 1 || MinecraftDataProvider::IsInWorld(), GetTickCount64());
+    if (hold.Holding(pid, MinecraftDataProvider::IsOnTitleScreen() == 1 || MinecraftDataProvider::IsInWorld(), GetTickCount64())) return true;
+    static HudSession::SkyHold sky;
+    return homeScreenEnabled && sky.Holding(pid, sky.over || !HomeSky::Id(HomeSky::Find(HomeScreenFolders())).empty(), GetTickCount64());
 }
 
 // Writes / removes the generated Lite pack and puts it above the user's chosen pack.

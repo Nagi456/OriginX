@@ -40,4 +40,15 @@ int main() {
     assert(!hold.Holding(51, false, 40000 + HudSession::StartHold::LimitMs));   // a DLL that never says so: not for ever
     HudSession::StartHold late;
     assert(!late.Holding(60, true, 5));                  // OriginX started while the game was open
+
+    // The very first start: the game's own pictures come some seconds after its title screen (author, 2027-01-01: the home
+    // screen changed twice, with the game's own look in between).
+    HudSession::SkyHold sky;
+    assert(sky.Holding(7, false, 1000) && sky.Holding(7, false, 9000));
+    assert(!sky.Holding(7, true, 9100));                                  // there: one change, with the background
+    assert(!sky.Holding(7, false, 9200));                                 // and never again for this game
+    assert(sky.Holding(8, false, 50000));                                 // another game
+    assert(!sky.Holding(8, false, 50000 + HudSession::SkyHold::LimitMs)); // pictures that never come: without them
+    assert(!sky.Holding(8, false, 90000));
+    assert(!sky.Holding(0, false, 1000));                                 // no game: nothing to wait for
 }
