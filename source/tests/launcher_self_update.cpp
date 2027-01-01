@@ -58,8 +58,12 @@ int main()
     Write(OldLauncherPath(exe), "older");   // left from an earlier update
     SwapLauncher(exe, fresh);
     assert(Read(exe) == "new" && Read(OldLauncherPath(exe)) == "old" && !fs::exists(fresh));
-    RemoveOldLauncher(exe);
+    assert(RemoveOldLauncher(exe));
     assert(!fs::exists(OldLauncherPath(exe)) && fs::exists(exe));
+    fs::create_directories(OldLauncherPath(exe) / "in use");   // stands for a file Windows does not let go of yet
+    assert(!RemoveOldLauncher(exe));                            // the caller tries again
+    fs::remove_all(OldLauncherPath(exe));
+    assert(RemoveOldLauncher(exe));
 
     // The new file missing: the original is put back.
     Reject([&] { SwapLauncher(exe, dir / "missing.exe"); });

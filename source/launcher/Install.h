@@ -1,5 +1,11 @@
 #pragma once
 #include "../Lang.h"
+#include <algorithm>
+#include <atomic>
+#include <exception>
+#include <mutex>
+#include <system_error>
+#include <thread>
 #include <cstdio>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -253,28 +259,40 @@ inline unsigned long long TreeBytes(const fs::path& path)
     return total;
 }
 
-// Copies one file in 4 MiB chunks so large game archives still report progress.
-inline void CopyFileChunked(const fs::path& from, const fs::path& to, unsigned long long& done,
-                            unsigned long long total, const CopyProgress& progress)
+// What several copying threads share: the bytes so far, told on each time the total passes another 8 MiB, counted over
+// all files: the game's data folder is thousands of small files, and counting per file never reported until the whole
+// folder was done (2026-11-05: 0 % for minutes, then 32 % at once).
+struct CopyCount
+{
+    static constexpr unsigned long long Step = 8ull << 20;
+    unsigned long long total = 0;
+    const CopyProgress& progress;
+    std::mutex lock;
+    unsigned long long done = 0;
+    void Add(unsigned long long bytes)
+    {
+        std::lock_guard<std::mutex> hold(lock);
+        const unsigned long long before = done;
+        done += bytes;
+        if (progress && done / Step != before / Step) progress(done, total);
+    }
+};
+
+// Copies one file in pieces so large game archives still report progress.
+inline void CopyFileCounted(const fs::path& from, const fs::path& to, CopyCount& count)
 {
     std::ifstream in(from, std::ios::binary);
     std::ofstream out(to, std::ios::binary | std::ios::trunc);
     if (!in || !out) throw std::runtime_error(Lang::T("ゲームのファイルをコピーできません: ", "Cannot copy a game file: ") + from.u8string());
-    std::vector<char> buffer(4u << 20);
-    // Reported each time the running total passes another 8 MiB, counted over all files: the game's data folder
-    // is thousands of small files, and counting per file never reported until the whole folder was done
-    // (2026-11-05: 0 % for minutes, then 32 % at once).
-    constexpr unsigned long long step = 8ull << 20;
+    static thread_local std::vector<char> buffer(1u << 20);   // one a thread: a new one for every small file cost more than the file
     while (in)
     {
         in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const auto count = in.gcount();
-        if (count <= 0) break;
-        out.write(buffer.data(), count);
+        const auto got = in.gcount();
+        if (got <= 0) break;
+        out.write(buffer.data(), got);
         if (!out) throw std::runtime_error(Lang::T("ゲームのファイルを書き込めません。空き容量を確認してください: ", "Cannot write a game file. Check free space: ") + to.u8string());
-        const unsigned long long before = done;
-        done += static_cast<unsigned long long>(count);
-        if (progress && done / step != before / step) progress(done, total);
+        count.Add(static_cast<unsigned long long>(got));
     }
     out.close();
     if (!out) throw std::runtime_error(Lang::T("ゲームのファイルを書き込めません。空き容量を確認してください: ", "Cannot write a game file. Check free space: ") + to.u8string());
@@ -282,18 +300,51 @@ inline void CopyFileChunked(const fs::path& from, const fs::path& to, unsigned l
     fs::last_write_time(to, fs::last_write_time(from), ignored);
 }
 
+inline void CopyFileChunked(const fs::path& from, const fs::path& to, unsigned long long& done,
+                            unsigned long long total, const CopyProgress& progress)
+{
+    CopyCount count{total, progress, {}, done};
+    CopyFileCounted(from, to, count);
+    done = count.done;
+}
+
+// A folder's files are copied several at once: with thousands of small ones most of the time is spent opening files
+// (and on the virus check of each), not on the disk. The first failure stops all and is the one thrown.
 inline void CopyEntryProgress(const fs::path& from, const fs::path& to, unsigned long long& done,
                               unsigned long long total, const CopyProgress& progress)
 {
     if (fs::is_directory(from))
     {
         fs::create_directories(to);
+        std::vector<std::pair<fs::path, fs::path>> files;
         for (const auto& entry : fs::recursive_directory_iterator(from))
         {
             const auto destination = to / fs::relative(entry.path(), from);
             if (entry.is_directory()) fs::create_directories(destination);
-            else CopyFileChunked(entry.path(), destination, done, total, progress);
+            else files.emplace_back(entry.path(), destination);
         }
+        CopyCount count{total, progress, {}, done};
+        std::atomic<size_t> next{0};
+        std::atomic<bool> stop{false};
+        std::exception_ptr failure;
+        const auto work = [&] {
+            for (size_t i; !stop && (i = next++) < files.size();)
+                try { CopyFileCounted(files[i].first, files[i].second, count); }
+                catch (...)
+                {
+                    std::lock_guard<std::mutex> hold(count.lock);
+                    if (!failure) failure = std::current_exception();
+                    stop = true;
+                }
+        };
+        std::vector<std::thread> others;
+        const size_t threads = std::min<size_t>(files.size(), std::clamp(std::thread::hardware_concurrency(), 2u, 8u));
+        try { while (others.size() + 1 < threads) others.emplace_back(work); }
+        catch (const std::system_error&) { /* fewer threads, then */ }
+        work();
+        for (auto& thread : others) thread.join();
+        done = count.done;
+        if (failure) std::rethrow_exception(failure);
     }
     else CopyFileChunked(from, to, done, total, progress);
     if (progress) progress(done, total);

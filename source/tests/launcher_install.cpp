@@ -275,6 +275,17 @@ int main()
         assert(done == total && total == 40ull << 20);
         assert(seen.size() >= 5 && seen.front() < total && seen.back() == total);
         for (size_t n = 1; n < seen.size(); ++n) assert(seen[n] >= seen[n - 1]);
+        // several at once (author, 2027-01-01: the first copy was slow): every file whole and in its own place
+        for (int n = 0; n < 40; ++n) assert(Read(root / "many-small-copy" / ("f" + std::to_string(n) + ".bin")) == Read(many / ("f" + std::to_string(n) + ".bin")));
+        for (int n = 0; n < 300; ++n) Write(many / ("d" + std::to_string(n % 7)) / "deep" / (std::to_string(n) + ".json"), std::string(n * 37, char('a' + n % 26)) + std::to_string(n));
+        fs::create_directories(many / "empty");
+        done = 0;
+        CopyEntryProgress(many, root / "deep-copy", done, TreeBytes(many), {});
+        assert(done == TreeBytes(many) && TreeBytes(root / "deep-copy") == done && fs::is_directory(root / "deep-copy/empty"));
+        for (int n = 0; n < 300; ++n) { const auto f = fs::path("d" + std::to_string(n % 7)) / "deep" / (std::to_string(n) + ".json"); assert(Read(root / "deep-copy" / f) == Read(many / f)); }
+        // one that cannot be written stops the copy with its reason, whichever thread met it
+        fs::create_directories(root / "blocked-copy/d3/deep/3.json");
+        Reject([&] { unsigned long long d = 0; CopyEntryProgress(many, root / "blocked-copy", d, 1, {}); });
     }
     std::cout << "PASS: GDK XML/version/x64/PE guards, managed game copy/source preservation, transactional install, backup/settings preservation, disabled mod enable, invalid input isolation, Windows argv quoting and HUD PID parsing.\n";
 }

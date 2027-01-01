@@ -83,13 +83,14 @@ inline void SwapLauncher(const fs::path& exe, const fs::path& fresh)
 
 // The previous launcher left by SwapLauncher, and a new one that did not start (RollbackLauncher). Only called
 // once this launcher holds the single-instance lock, so a launcher still handing over keeps its way back.
-// The old one may still be closing, so failing is fine (tried again next start).
+// False while one is still there: the old launcher may be closing, or its file being checked; the caller tries again.
 inline fs::path FailedLauncherPath(const fs::path& exe) { return fs::path(exe.native() + fs::path(".failed").native()); }
-inline void RemoveOldLauncher(const fs::path& exe)
+inline bool RemoveOldLauncher(const fs::path& exe)
 {
     std::error_code ignored;
     fs::remove(OldLauncherPath(exe), ignored);
     fs::remove(FailedLauncherPath(exe), ignored);
+    return !fs::exists(OldLauncherPath(exe), ignored) && !fs::exists(FailedLauncherPath(exe), ignored);
 }
 
 // Hand-over after a self-update (design 2026-11-20, author's answers). The old launcher keeps the lock and

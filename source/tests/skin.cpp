@@ -258,6 +258,14 @@ int main()
     assert(std::string(ResourcePatch(true)).find("customSlim") != std::string::npos);
 
     // Whose head can be read from the picture.
+    // a cape on the account's own skin made thin arms wide (author, 2027-01-01): the model decides, not the character
+    // creator's arm size, which says "wide" for a classic skin of either kind
+    assert(ThinArms("geometry.humanoid.customSlim", "", false));
+    assert(ThinArms("geometry.humanoid.customslim", "", false));          // the native spelling
+    assert(ThinArms("", "{\"geometry\":{\"default\":\"geometry.humanoid.customSlim\"}}", false));
+    assert(!ThinArms("geometry.humanoid.custom", "{\"geometry\":{\"default\":\"geometry.humanoid.custom\"}}", true));
+    assert(!ThinArms("", "{\"geometry\":{\"default\":\"geometry.humanoid.custom\"}}", true));
+    assert(ThinArms("", "", true) && !ThinArms("", "", false));           // no model named: the arm size is all there is
     assert(ClassicLayout(false, "geometry.humanoid.custom", ""));
     assert(ClassicLayout(false, "geometry.humanoid.customSlim", ""));
     assert(ClassicLayout(false, "", "{\"geometry\":{\"default\":\"geometry.humanoid.custom\"}}"));

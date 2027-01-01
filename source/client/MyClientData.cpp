@@ -1066,7 +1066,8 @@ bool PrepareClosetRequest(MyClientSkin::Request& request, Skin::Impl* source)
             if (!MyClientSkin::ToRgba(static_cast<uint32_t>(image.imageFormat), bytes.data(), bytes.size(), image.mWidth, image.mHeight, pixels)) return false;
             request.width = image.mWidth;
             request.height = image.mHeight;
-            request.slim = Skin::ArmSizeType(*source) == Skin::ArmSize::Slim ? 1 : 0;
+            request.slim = MyClientSkin::ThinArms(Skin::GeometryName(*source), Skin::ResourcePatch(*source),
+                                                  Skin::ArmSizeType(*source) == Skin::ArmSize::Slim) ? 1 : 0;
             request.skinOverride = 0;
             std::memcpy(request.rgba, pixels.data(), pixels.size());
             std::snprintf(request.name, sizeof(request.name), "%s", "Account skin");
@@ -1162,6 +1163,8 @@ void LoadClosetSkin(MyClientLog::Logger& log)
     saved.version = MyClientSkin::RequestVersion;
     saved.size = sizeof(saved);
     saved.name[sizeof(saved.name) - 1] = 0;
+    // A cape on the account's own skin was saved with wide arms for thin ones up to r61 (ThinArms): put right once here.
+    if (!saved.skinOverride && !saved.slim && MyClientSkin::LooksSlim(saved.rgba, saved.width, saved.height)) saved.slim = 1;
     std::memcpy(&closetKept, &saved, sizeof(closetKept));
     closetHaveKept = true;
     closetKeptId = ClosetSkinId(closetKept);
@@ -1968,8 +1971,7 @@ bool PutCapeOn(Level& level, PlayerListEntry& entry, uint32_t cape)
     static MyClientSkin::Request request;   // ~1 MB: not on the stack
     std::memset(&request, 0, sizeof(request));
     request.width = w; request.height = h;
-    const std::string& geometry = Skin::GeometryName(old);
-    request.slim = geometry.find("Slim") != std::string::npos || geometry.find("slim") != std::string::npos;
+    request.slim = MyClientSkin::ThinArms(Skin::GeometryName(old), Skin::ResourcePatch(old), Skin::ArmSizeType(old) == Skin::ArmSize::Slim);
     std::memcpy(request.rgba, rgba.data(), static_cast<size_t>(w) * h * 4);
     std::snprintf(request.name, sizeof(request.name), "OriginX cape");
     request.capeId = cape;

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -40,6 +41,14 @@ inline bool ClassicLayout(bool persona, const std::string& geometry, const std::
     if (persona) return false;
     if (!geometry.empty()) return geometry.find("geometry.humanoid") == 0;
     return resourcePatch.empty() || resourcePatch.find("\"geometry.humanoid") != std::string::npos;
+}
+
+// Thin arms? The model a classic skin is worn with says so. Its arm size field belongs to the character creator and
+// counts only when no model is named.
+inline bool ThinArms(const std::string& geometry, const std::string& resourcePatch, bool armSizeSlim) {
+    for (const auto* name : {&geometry, &resourcePatch})
+        if (name->find("customSlim") != std::string::npos || name->find("customslim") != std::string::npos) return true;
+    return geometry.empty() && resourcePatch.find("geometry.humanoid.custom") == std::string::npos && armSizeSlim;
 }
 
 inline bool Valid(const Shared& data, uint32_t pid) {

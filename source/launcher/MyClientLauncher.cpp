@@ -2735,7 +2735,9 @@ void TakeOverFromUpdater()
 {
     { std::ofstream(StartedMarkPath(privateDirectory, afterUpdateFrom)) << "started\n"; }
     const DWORD wait = singleInstance ? WaitForSingleObject(singleInstance, 15000) : WAIT_FAILED;
-    if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) RemoveOldLauncher(launcherExe);
+    // The old one lets go of the lock a moment before it is gone: its file stayed beside the new one (author, 2027-01-01).
+    if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED)
+        std::thread([exe = launcherExe] { for (int i = 0; i < 40 && !RemoveOldLauncher(exe); ++i) Sleep(500); }).detach();
 }
 
 void BuildUi()
