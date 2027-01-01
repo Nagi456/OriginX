@@ -3,6 +3,7 @@
 // the saved Discord login, the browser login, the /launcher/status call and the account's icon. The decisions
 // (which links are allowed, what a status means, what Launch does) are in Channels.h and tested there.
 // Include this before <windows.h> (it brings winsock2.h).
+#include "LoginPage.h"
 #include "../Lang.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -258,9 +259,7 @@ inline std::string LoginInBrowser(std::atomic<bool>& cancel)
         }
         const std::string line = request.substr(0, request.find("\r\n"));
         const auto token = LoginToken(line, state);
-        const std::string page = token
-            ? Lang::T("<!doctype html><meta charset=utf-8><title>OriginX</title><p>ログインできました。このタブは閉じて、ランチャーに戻ってください。<br>Logged in. You can close this tab.", "<!doctype html><meta charset=utf-8><title>OriginX</title><p>ログインできました。このタブは閉じて、ランチャーに戻ってください。<br>Logged in. You can close this tab and return to the launcher.")
-            : Lang::T("<!doctype html><meta charset=utf-8><title>OriginX</title><p>ログインの確認ができませんでした。ランチャーからやり直してください。", "<!doctype html><meta charset=utf-8><title>OriginX</title><p>Could not confirm the login. Try again from the launcher.");
+        const std::string page = LoginPage(token.has_value());
         const std::string reply = std::string(token ? "HTTP/1.1 200 OK" : "HTTP/1.1 400 Bad Request") +
             "\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: " +
             std::to_string(page.size()) + "\r\n\r\n" + page;

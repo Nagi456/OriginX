@@ -263,9 +263,9 @@ inline StoredAccount ParseAccount(const std::string& text) { return ParseAccount
 inline constexpr long long MemberGraceSeconds = 7LL * 24 * 60 * 60;
 inline std::string MemberGate(bool loggedIn, const AccountStatus* status, const std::string& error, long long verifiedAt, long long now)
 {
-    if (!loggedIn) return Lang::T("起動するには Discord でログインしてください（OriginX の Discord サーバーで認証した member の人だけが使えます）。", "Log in with Discord to launch (only members verified on the OriginX Discord server can use it).");
+    if (!loggedIn) return Lang::T("左下のボタンから Discord でログインしてください。\r\n使えるのは、OriginX の member ロールがある人だけです。", "Log in with Discord, bottom left.\r\nOriginX is for people with the member role on our Discord.");
     if (status) return status->verified ? std::string() :
-        Lang::T("このアカウントには member ロールがありません。OriginX の Discord サーバーで認証してから、もう一度起動してください。", "This account does not have the member role. Get verified on the OriginX Discord server, then launch again.");
+        Lang::T("このアカウントには member ロールがありません。\r\nロールをもらってから、もう一度 Launch を押してください。", "This account does not have the member role.\r\nGet the role on our Discord, then press Launch again.");
     if (error.find(Lang::T("期限が切れました", "expired")) != std::string::npos)
         return Lang::T("ログインの期限が切れました。Discord でログインし直してください。", "Your login has expired. Log in with Discord again.");
     if (verifiedAt > 0 && now >= verifiedAt && now - verifiedAt <= MemberGraceSeconds) return {};

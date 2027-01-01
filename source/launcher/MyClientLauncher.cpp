@@ -300,7 +300,8 @@ std::wstring Text(int id)
     return result;
 }
 
-void Status(const std::wstring& text);
+void Status(const std::wstring& text, bool error = false);
+void ShowError(const std::wstring& text) { Status(text, true); }   // whatever its words are
 void LaunchTime(const char* step)
 {
     if (!launchClickAt) return;
@@ -310,12 +311,13 @@ void LaunchTime(const char* step)
     log << "Launch timing: " << step << " at +" << (GetTickCount64() - launchClickAt) << " ms (" << clock << ")\n";
 }
 
-void Status(const std::wstring& text)
+void Status(const std::wstring& text, bool error)
 {
     statusError = false;
     for (const wchar_t* word : {L"できません", L"失敗", L"不正", L"拒否", L"Cannot", L"Could not", L"could not", L"failed", L"Failed",
                                 L"nvalid", L"refused", L"denied"})
         statusError = statusError || text.find(word) != std::wstring::npos;
+    statusError = statusError || error;
     SetWindowTextW(GetDlgItem(window, StatusText), text.c_str());
     PushLog(text, statusError, false);
     Refresh();
@@ -859,7 +861,7 @@ void Pick(int id)
     {
         SetWindowTextW(GetDlgItem(window, id), path.data());
         Save();
-        Status(Lang::T(L"保存しました。「適用して起動」を押すと始まります。", L"Saved. Press \"Apply & Launch\" to start."));
+        Status(Lang::T(L"保存しました。Launch を押すと始まります。", L"Saved. Press Launch to start."));
     }
 }
 
@@ -1561,7 +1563,7 @@ void Tick()
         if (GetTickCount64() - startedAt > 120000)
         {
             Busy(State::Idle);
-            Status(Lang::T(L"OriginX が動いていないようです。\r\nゲームを開いたまま「適用して起動」を押すと、もう一度調べます。", L"OriginX does not seem to be running.\r\nWith the game open, press \"Apply & Launch\" to check again."));
+            Status(Lang::T(L"OriginX が動いていないようです。\r\nゲームを開いたまま Launch を押すと、もう一度調べます。", L"OriginX does not seem to be running.\r\nWith the game open, press Launch to check again."));
         }
     }
 }
@@ -1828,8 +1830,7 @@ bool FindInstalledGame(bool quiet)
         {
             ResolveGame(candidate, selected.target);
             SetWindowTextW(GetDlgItem(window, Game), candidate.c_str());
-            Status(Lang::T(L"本体を自動検出しました:\r\n", L"Found the game automatically:\r\n") + candidate.wstring() +
-                   Lang::T(L"\r\n「適用して起動」を押すと始まります。", L"\r\nPress \"Apply & Launch\" to start."));
+            Status(L"Minecraft " + Wide(selected.target.id) + Lang::T(L" が見つかりました。\r\nLaunch を押すと始まります。", L" found.\r\nPress Launch to start."));   // the folder is in Settings
             return true;
         }
         catch (const std::exception& error)
@@ -1843,8 +1844,7 @@ bool FindInstalledGame(bool quiet)
                 {
                     ResolveGame(candidate, selected.target, false);
                     SetWindowTextW(GetDlgItem(window, Game), candidate.c_str());
-                    Status(Lang::T(L"保護されたXbox版の本体を検出しました:\r\n", L"Found the protected Xbox game:\r\n") + candidate.wstring() +
-                           Lang::T(L"\r\nゲーム本体は変えません。「適用して起動」を押してください。", L"\r\nThe game itself is not changed. Press \"Apply & Launch\"."));
+                    Status(L"Minecraft " + Wide(selected.target.id) + Lang::T(L" が見つかりました。\r\nLaunch を押すと始まります。", L" found.\r\nPress Launch to start."));   // the folder is in Settings
                     return true;
                 }
                 catch (const std::exception& inner) { lastError = inner.what(); }
@@ -4069,9 +4069,9 @@ void DrawHome(HDC dc, int width, int height)
     const std::wstring status = Text(StatusText);
     if (!status.empty() && state != State::Switching)
     {
-        size_t cut = status.find(L"\r\n");   // at most two lines
-        if (cut != std::wstring::npos) cut = status.find(L"\r\n", cut + 2);
-        Txt(dc, status.substr(0, cut), MR(232, 560, 700, 44), smallFont, statusError ? ColError : RGB(186, 198, 220),
+        size_t cut = status.find(L"\r\n");   // at most two lines; an error whole, down to the update bar
+        if (cut != std::wstring::npos) cut = statusError ? std::wstring::npos : status.find(L"\r\n", cut + 2);
+        Txt(dc, status.substr(0, cut), MR(232, 560, 700, statusError ? 114 : 44), smallFont, statusError ? ColError : RGB(186, 198, 220),
             DT_CENTER | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
     DrawUpdateBanner(dc);
@@ -5173,7 +5173,7 @@ LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wParam, LPARAM lPa
     catch (const std::exception& error)
     {
         if (state != State::Installing && state != State::Switching) Busy(State::Idle);
-        Status(Lang::T(L"うまくいきませんでした:\r\n", L"That did not work:\r\n") + Wide(error.what()) + Lang::T(L"\r\n選んだファイルが合っているか見てください。", L"\r\nSee if you chose the right files."));
+        ShowError(Lang::T(L"うまくいきませんでした:\r\n", L"That did not work:\r\n") + Wide(error.what()));
     }
     return DefWindowProcW(handle, message, wParam, lParam);
 }

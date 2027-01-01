@@ -53,6 +53,17 @@ int main()
         const long long now = 1800000000;
         assert(!MemberGate(false, nullptr, "", 0, now).empty());
         assert(!MemberGate(true, &guest, "", now, now).empty());
+        // on Home as whole sentences, one thing a line (author, 2027-01-01: the end of the long one was cut off)
+        for (const auto& text : {MemberGate(false, nullptr, "", 0, now), MemberGate(true, &guest, "", now, now)})
+        {
+            assert(text.find("\r\n") != std::string::npos);
+            size_t begin = 0;
+            for (size_t end; begin < text.size(); begin = end + 2)
+            {
+                end = std::min(text.find("\r\n", begin), text.size());
+                assert(end - begin <= 3 * 42);   // 42 Japanese letters
+            }
+        }
         assert(MemberGate(true, &member, "", 0, now).empty());
         assert(!MemberGate(true, nullptr, "ログインの期限が切れました。", now - 60, now).empty());
         assert(MemberGate(true, nullptr, "timeout", now - 3 * 24 * 3600, now).empty());

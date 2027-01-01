@@ -31,3 +31,20 @@ class LauncherTexts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_a_failure_is_shown_as_one():
+    """Launcher 72 reworded the failure line, and the word list no longer took it for an error: grey, not red."""
+    code = (Path(__file__).resolve().parent.parent / 'launcher/MyClientLauncher.cpp').read_text(encoding='utf-8')
+    lines = [line for line in code.splitlines() if 'うまくいきませんでした:' in line]
+    assert lines and all(line.strip().startswith('ShowError(') for line in lines)
+    assert '選んだファイルが合っているか' not in ''.join(lines)   # said after every failure, whatever it was
+
+
+def test_home_names_the_button_and_hides_the_folder():
+    """Author, 2027-01-01: the found game was told as a long folder with the Windows user name, and a button of an old version."""
+    code = (Path(__file__).resolve().parent.parent / 'launcher/MyClientLauncher.cpp').read_text(encoding='utf-8')
+    texts = '\n'.join(line for line in code.splitlines() if not line.strip().startswith('//') and 'L"' in line)
+    assert '適用して起動' not in texts and 'Apply & Launch\\"' not in texts
+    found = code[code.index('bool FindInstalledGame(bool quiet)\n{'):]
+    assert 'candidate.wstring()' not in found[:found.index('\n}\n')]
