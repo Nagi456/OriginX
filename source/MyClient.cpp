@@ -2,6 +2,7 @@
 #include "MotionBlur.h"
 #include "PlayerTools.h"
 #include "HudSession.h"
+#include "FpsLimitSetting.h"
 #include "HudScale.h"
 #include "EarlyPack.h"
 #ifndef NOMINMAX
@@ -352,9 +353,9 @@ int liteBlockEntityDistance = 32;  // 8..128 blocks, steps of 8
 int liteVerticalRows = 4;          // sub-chunk rows (16 blocks) kept above and below the camera, 1..8
 // Optimization > System: done by the HUD on the game's process (Windows calls), undone when switched off.
 bool liteHighPriority = false, liteNoThrottle = false, liteGpuPriority = false;
-// FPS limit (r57-test42, stutter): on by default at the display's rate. Code 1..6 = 60/120/144/165/240/display.
-bool liteFpsLimit = true;
-int liteFpsLimitCode = 6;
+// FPS limit: off at first (FpsLimitSetting.h). Code 1..6 = 60/120/144/165/240/display.
+bool liteFpsLimit = FpsLimitSetting{}.on;
+int liteFpsLimitCode = FpsLimitSetting{}.code;
 // Render Distance (Optimization): sets Minecraft's own view distance from here (in chunks).
 bool liteRenderEnabled = false;
 int liteRenderDistance = 12;
@@ -1774,7 +1775,7 @@ void WriteConfig(std::wostream& file)
          << L' ' << liteHighPriority << L' ' << liteNoThrottle << L' ' << liteGpuPriority << L"\n";
     file << L"LITE3 " << liteNoSkyFull << L' ' << liteCullBehind << L' ' << liteBlockEntityLimit << L' ' << liteBlockEntityDistance
          << L' ' << liteVerticalLimit << L' ' << liteVerticalRows << L' ' << liteCullWalls << L' ' << liteCullWallPlayers << L"\n";
-    file << L"LITE4 " << liteFpsLimit << L' ' << liteFpsLimitCode << L"\n";
+    file << L"LITE4 "; FpsLimitSetting{liteFpsLimit, liteFpsLimitCode}.Write(file); file << L"\n";
 
     const uint32_t visibility = capeVisibility.load();
     file << L"CAPEVIS "; CapeVisibility::Write(file, visibility); file << L"\n";
@@ -2798,8 +2799,9 @@ void ReadConfig(std::wistream& file)
         }
         else if (key == L"LITE4")
         {
-            bool limit = true; int code = 6;
-            if (ss >> limit >> code) { liteFpsLimit = limit; liteFpsLimitCode = std::clamp(code, 1, 6); }
+            FpsLimitSetting limit{liteFpsLimit, liteFpsLimitCode};
+            limit.Read(ss);
+            liteFpsLimit = limit.on; liteFpsLimitCode = limit.code;
         }
         else if (key == L"REPLAY")
         {
