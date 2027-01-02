@@ -98,8 +98,10 @@ MYCLIENT_MAP_LAYOUT(AddTerrainParticleSlot, 255, 255, 255, 255, 256)    // ILeve
 // GUI layouts from the pinned 26.51.1 and 26.60.5 SDKs. The other builds
 // use these same SDK layouts as declared by their lock files.
 // Columns: 26.45.1, 26.51.1, 26.60.5, 26.62.1, 26.70.3.
-MYCLIENT_GUI_LAYOUT(Messages, 0x150, 0x150, 0x150, 0x150, 0x150)
-MYCLIENT_GUI_LAYOUT(MessageSize, 0x110, 0x110, 0x110, 0x110, 0x110)
+// 26.70.3's column: the list and its texts were read from the code that puts a message in it (0x1C0C0C0; 26.71.1
+// 0x1C310E0). The title, tip and popup rows are still 26.62's and are NOT checked there (only 26.51.1 reads them).
+MYCLIENT_GUI_LAYOUT(Messages, 0x150, 0x150, 0x150, 0x150, 0x178)
+MYCLIENT_GUI_LAYOUT(MessageSize, 0x110, 0x110, 0x110, 0x110, 0x118)
 MYCLIENT_GUI_LAYOUT(FullString, 0x90, 0x90, 0x90, 0x90, 0x90)
 MYCLIENT_GUI_LAYOUT(FilteredFullString, 0xB0, 0xB0, 0xB0, 0xB0, 0xB0)
 MYCLIENT_GUI_LAYOUT(TitleMessageField, 0x350, 0x350, 0x350, 0x350, 0x350)
@@ -292,9 +294,11 @@ MYCLIENT_OPTION_LAYOUT(InputModeValues, 16, 16, 16, 16, 16)
 #ifdef MYCLIENT_PACK_LAYOUT
 MYCLIENT_PACK_LAYOUT(StackEntries, 8, 8, 8, 8, 8)
 MYCLIENT_PACK_LAYOUT(StackSize, 0x28, 0x28, 0x28, 0x28, 0x28)
-MYCLIENT_PACK_LAYOUT(SubpackIndex, 0x120, 0x120, 0x120, 0x120, 0x120)
-MYCLIENT_PACK_LAYOUT(PackInstanceSize, 0x128, 0x128, 0x128, 0x128, 0x128)
-MYCLIENT_PACK_LAYOUT(PackPointer, 0x100, 0x100, 0x100, 0x100, 0x100)   // PackInstance::mPack
+// 26.70.3 / 26.71.1: an entry is 8 bytes smaller, all after the report moved down (read from _composeFullStack and the entry's
+// copy in both images, 2027-01-01; a 26.70 log's counts, divided by 0x128, only make sense as 0x120).
+MYCLIENT_PACK_LAYOUT(SubpackIndex, 0x120, 0x120, 0x120, 0x120, 0x118)
+MYCLIENT_PACK_LAYOUT(PackInstanceSize, 0x128, 0x128, 0x128, 0x128, 0x120)
+MYCLIENT_PACK_LAYOUT(PackPointer, 0x100, 0x100, 0x100, 0x100, 0xf8)   // PackInstance::mPack
 MYCLIENT_PACK_LAYOUT(LevelStackOffset, 0x98, 0x98, 0x130, 0x130, 0x130)
 MYCLIENT_PACK_LAYOUT(GlobalStackOffset, 0xa0, 0xa0, 0x138, 0x138, 0x138)
 MYCLIENT_PACK_LAYOUT(TreatmentStackOffset, 0xa8, 0xa8, 0x140, 0x140, 0x140)

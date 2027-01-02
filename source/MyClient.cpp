@@ -872,6 +872,10 @@ HudElementId selectedHud =
 
 HudElementId draggingHud =
     HudElementId::None;
+// HUD Edit's corners (HudScale.h): the part under the cursor shows them too; >= 0 = that corner is being pulled.
+HudElementId hoveredHud = HudElementId::None;
+int pullCorner = -1;
+struct HudPull { HudScale::Box box; int x = 0, y = 0, inX = 0, inY = 0; float scale = 1; } hudPull;
 
 POINT dragOffset{};
 
@@ -6432,6 +6436,11 @@ void DrawDebugScreen(HDC hdc, int width, int)
 
 
 constexpr int JavaChatWidth = 320, JavaChatHeight = 108;
+SIZE JavaChatSize(float scale)   // as drawn: whole pixels for each line
+{
+    if (MinecraftDataProvider::GameChatState() < 0) return {int(420 * scale), int(200 * scale)};
+    return {int(JavaChatWidth * scale), std::max(1, int(9 * scale)) * (int)MyClientJavaChat::MaxLines};
+}
 std::array<uint8_t, MyClientJavaChat::MaxLines> javaChatLineAlpha{};
 void DrawLegacyJavaChat(HDC hdc)
 {
@@ -6493,6 +6502,7 @@ void DrawLegacyJavaChat(HDC hdc)
             DrawHudText(hdc, HudElementId::JavaChat, javaChatHud.x + int(8 * scale), y + int(6 * scale) + int(i) * lineHeight,
                 lines[i], HudColor(HudElementId::JavaChat, HudText, RGB(255,255,255)), fontSize);
     }
+    if (hudEditMode) NoteHud(HudElementId::JavaChat, javaChatHud.x, javaChatHud.y, width, height);
     if (hudEditMode && javaChatEnabled) DrawOutline(hdc, javaChatHud.x, javaChatHud.y, width, height,
         selectedHud == HudElementId::JavaChat ? RGB(80,180,255) : RGB(130,140,160));
 }
@@ -6604,7 +6614,7 @@ int DrawJavaChatLine(HDC dc, std::wstring_view line, int x, int y, int right, in
         const bool bitmap = cell && ch < 127;
         std::wstring glyph;
         int advance = std::max(1, int((ch == L' ' ? 4 : 8) * scale));
-        const PixelLetter* const letter = bitmap && ch != L' ' ? &PixelLetterOf(atlas, ch) : nullptr;
+        const PixelLetter* const letter = bitmap && ch != L' ' ? &PixelLetterOf(atlas, ch) : cell ? PixelFont::Mark(ch) : nullptr;
         if (letter) {
             advance = std::max(1, int((letter->width + 1) * scale));
         } else if (!bitmap) {
@@ -6694,6 +6704,7 @@ void DrawJavaChat(HDC dc)
     if (hudEditMode && javaChatEnabled && y == javaChatHud.y + height)
         DrawJavaChatLine(dc, L"<Player> Hello, OriginX!", x + padding, y - lineHeight, x + width - padding, lineHeight, scale, 255, true, ink);
     RestoreDC(dc, saved);
+    if (hudEditMode) NoteHud(look, x, javaChatHud.y, width, height);
     if (hudEditMode && javaChatEnabled) DrawOutline(dc, x, javaChatHud.y, width, height,
         selectedHud == HudElementId::JavaChat ? RGB(80,180,255) : RGB(130,140,160));
 }
@@ -7334,9 +7345,12 @@ HudElement* GetHudElement(
 }
 
 
+// The part at mx, my. With `only` and `area`: whether that part is on the screen, and its box (mx, my do not count).
 HudElementId GetHudAt(
     int mx,
-    int my)
+    int my,
+    HudElementId only = HudElementId::None,
+    HudScale::Box* area = nullptr)
 {
     auto hit =
         [&](HudElementId id,
@@ -7344,6 +7358,14 @@ HudElementId GetHudAt(
             int w,
             int h)
         {
+            if (area)
+            {
+                if (id != only) return HudElementId::None;
+                const HudPlace* place = HudPlaceOf(id);
+                *area = place ? HudScale::Box{place->x, place->y, place->w, place->h}
+                              : HudScale::Box{e.x, e.y, std::max(1, (int)(w * e.scale)), std::max(1, (int)(h * e.scale))};
+                return id;
+            }
             if (const HudPlace* place = HudPlaceOf(id))   // where its box really is
                 return IsInside(mx, my, place->x, place->y, place->w, place->h) ? id : HudElementId::None;
 
@@ -7592,6 +7614,94 @@ HudElementId GetHudAt(
     // Last: the biggest box, usually with others over it.
     if (paperDollEnabled) return hit(HudElementId::PaperDoll, paperDollHud, kDollW, kDollH);
     return HudElementId::None;
+}
+
+
+// ------------------------- HUD Edit: sizes (HudScale.h) -----------------------
+bool HudAreaOf(HudElementId id, HudScale::Box& box)
+{
+    return id != HudElementId::None && GetHudAt(0, 0, id, &box) == id;
+}
+float MostHudScale(HudElementId id) { return id == HudElementId::PaperDoll ? 3.0f : 2.5f; }
+
+// The corner at mx, my of the chosen part, or of the one under the cursor.
+int HudCornerAt(int mx, int my, HudElementId& id)
+{
+    for (const HudElementId one : {selectedHud, hoveredHud})
+        if (HudScale::Box b; HudAreaOf(one, b))
+            if (const int c = HudScale::CornerAt(b, mx, my); c >= 0) { id = one; return c; }
+    return -1;
+}
+
+// A part starts being moved or sized: its saved place becomes where it is really seen.
+void PickUpHud(HudElementId id)
+{
+    HudElement* e = GetHudElement(id);
+    if (!e) return;
+    if (id == HudElementId::PotionEffects) { e->x = effectsHudShown.x; e->y = effectsHudShown.y; }
+    else if (const HudPlace* place = HudPlaceOf(id)) { e->x = place->x + place->inX; e->y = place->y + place->inY; }
+}
+
+void StartHudPull(HudElementId id, int corner, int mx, int my)
+{
+    HudElement* e = GetHudElement(id);
+    HudScale::Box box;
+    if (!e || !HudAreaOf(id, box)) return;
+    PickUpHud(id);
+    hudPull = {box, mx, my, e->x - box.x, e->y - box.y, e->scale};
+    selectedHud = draggingHud = id;
+    pullCorner = corner;
+}
+
+void PullHud(int mx, int my)
+{
+    HudElement* e = GetHudElement(draggingHud);
+    if (!e) return;
+    const auto& p = hudPull;
+    const float scale = HudScale::Pull(p.box, pullCorner, p.x, p.y, mx, my, p.scale, MostHudScale(draggingHud)), times = scale / p.scale;
+    const SIZE size = draggingHud == HudElementId::JavaChat ? JavaChatSize(scale)
+                                                            : SIZE{std::lround(p.box.w * times), std::lround(p.box.h * times)};
+    const HudScale::Box now = HudScale::Resized(p.box, pullCorner, size.cx, size.cy);
+    e->scale = scale;
+    e->x = std::max(0, now.x) + (int)std::lround(p.inX * times);
+    e->y = std::max(0, now.y) + (int)std::lround(p.inY * times);
+}
+
+// The wheel over a part sizes it; over none, the chosen one.
+void WheelHud(int mx, int my, int delta)
+{
+    if (draggingHud != HudElementId::None) return;
+    if (const HudElementId over = GetHudAt(mx, my); over != HudElementId::None) selectedHud = over;
+    HudElement* e = GetHudElement(selectedHud);
+    if (!e) return;
+    static HudScale::Hold hold;
+    static HudElementId heldFor = HudElementId::None;
+    static ULONGLONG turned = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (heldFor != selectedHud || now - turned > 700) hold = {};   // another part, or the wheel rested: it starts anew
+    heldFor = selectedHud;
+    turned = now;
+    const int bottom = e->y + JavaChatSize(e->scale).cy;
+    e->scale = HudScale::Wheel(e->scale, delta, MostHudScale(selectedHud), hold);
+    // The newest line is at the chat's bottom: it grows upwards, so it never leaves the screen there.
+    if (selectedHud == HudElementId::JavaChat && e->y >= 0) e->y = std::max(0, bottom - (int)JavaChatSize(e->scale).cy);
+    SaveConfig();
+}
+
+void DrawHudCorners(HDC hdc)
+{
+    const ThemeColors t = CurrentTheme();
+    for (const HudElementId id : {hoveredHud, selectedHud})
+    {
+        HudScale::Box b;
+        if ((id != selectedHud && draggingHud != HudElementId::None) || !HudAreaOf(id, b)) continue;   // while one is moved, only its own
+        for (int c = 0; c < 4; c++)
+        {
+            const int x = c & 1 ? b.x + b.w : b.x, y = c & 2 ? b.y + b.h : b.y;
+            DrawRoundBox(hdc, x - 6, y - 6, 12, 12, 2, RGB(255, 255, 255));
+            DrawRoundBox(hdc, x - 4, y - 4, 8, 8, 1, t.accent);
+        }
+    }
 }
 
 
@@ -11390,7 +11500,7 @@ void DrawHudEditor(HDC hdc)
         y + 36,
         notice
             ? Lang::T(L"全部を最初の場所に戻しました", L"HUD positions were reset to the defaults")
-            : Lang::T(L"ドラッグ：動かす   ホイール：大きさ   Esc：終わる", L"Drag: move   Wheel: size   Esc: done"),
+            : Lang::T(L"ドラッグ：動かす   角・ホイール：大きさ   Esc：終わる", L"Drag: move   Corner, wheel: size   Esc: done"),
         notice ? t.accentHi : t.muted,
         13
     );
@@ -18969,6 +19079,7 @@ void DrawMenu(HDC hdc)
     {
         menuDrawing = false;   // the real in-game HUD is shown and edited here
 
+        DrawHudCorners(hdc);
         DrawHudEditor(hdc);
 
         return;
@@ -19398,6 +19509,8 @@ void OpenHudEditor()
     menuOpen = true;
     menuParked = false;
     hudEditMode = true;
+    hoveredHud = HudElementId::None;
+    pullCorner = -1;
 
     selectedCategory =
         MenuCategory::HUD;
@@ -20819,6 +20932,15 @@ LRESULT CALLBACK WindowProc(
             if (HandleEditorClick(mx, my))
                 return 0;
 
+            pullCorner = -1;
+            if (HudElementId part; HudCornerAt(mx, my, part) >= 0)
+            {
+                StartHudPull(part, HudCornerAt(mx, my, part), mx, my);
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
             HudElementId hit =
                 GetHudAt(
                     mx,
@@ -20834,16 +20956,7 @@ LRESULT CALLBACK WindowProc(
                 HudElement* e =
                     GetHudElement(hit);
 
-                if (hit == HudElementId::PotionEffects)   // picked up where it is seen
-                {
-                    e->x = effectsHudShown.x;
-                    e->y = effectsHudShown.y;
-                }
-                else if (const HudPlace* place = HudPlaceOf(hit); place && e)
-                {
-                    e->x = place->x + place->inX;
-                    e->y = place->y + place->inY;
-                }
+                PickUpHud(hit);
 
                 if (e)
                 {
@@ -21023,6 +21136,7 @@ LRESULT CALLBACK WindowProc(
             {
                 draggingHud =
                     HudElementId::None;
+                pullCorner = -1;
 
                 ReleaseCapture();
 
@@ -21030,17 +21144,19 @@ LRESULT CALLBACK WindowProc(
             }
 
             int mx =
-                LOWORD(lParam);
+                (short)LOWORD(lParam);
 
             int my =
-                HIWORD(lParam);
+                (short)HIWORD(lParam);
 
             HudElement* e =
                 GetHudElement(
                     draggingHud
                 );
 
-            if (e)
+            if (pullCorner >= 0)
+                PullHud(mx, my);
+            else if (e)
             {
                 const HudPlace* place = HudPlaceOf(draggingHud);   // its frame stays in the window
                 e->x =
@@ -21067,8 +21183,24 @@ LRESULT CALLBACK WindowProc(
             return 0;
         }
 
+        if (hudEditMode)   // the part under the cursor shows its corners, and keeps them while the cursor is at one
+        {
+            const int mx = (short)LOWORD(lParam), my = (short)HIWORD(lParam);
+            HudElementId part = HudElementId::None;
+            const int corner = HudCornerAt(mx, my, part);
+            const HudElementId now = corner >= 0 ? part : GetHudAt(mx, my);
+            if (now != hoveredHud) { hoveredHud = now; InvalidateRect(hwnd, nullptr, FALSE); }
+            // arrow, or the two slanted size arrows
+            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(corner < 0 ? 32512 : corner == 0 || corner == 3 ? 32642 : 32643)));
+        }
+
         return 0;
     }
+
+
+    case WM_SETCURSOR:   // over a corner WM_MOUSEMOVE chooses it: the window's own arrow would flicker in between
+        if (hudEditMode && LOWORD(lParam) == HTCLIENT) return TRUE;
+        break;
 
 
     case WM_LBUTTONUP:
@@ -21090,6 +21222,7 @@ LRESULT CALLBACK WindowProc(
         {
             draggingHud =
                 HudElementId::None;
+            pullCorner = -1;
 
             ReleaseCapture();
 
@@ -21176,31 +21309,12 @@ LRESULT CALLBACK WindowProc(
             return 0;
         }
 
-        if (!hudEditMode ||
-            selectedHud ==
-                HudElementId::None)
-        {
+        if (!hudEditMode)
             return 0;
-        }
-
-        int delta =
-            GET_WHEEL_DELTA_WPARAM(
-                wParam
-            );
-
-        HudElement* e =
-            GetHudElement(
-                selectedHud
-            );
-
-        if (e)
         {
-            static HudScale::Hold hold;
-            static HudElementId heldFor = HudElementId::None;
-            if (heldFor != selectedHud) { heldFor = selectedHud; hold = {}; }
-            e->scale = HudScale::Wheel(e->scale, delta, selectedHud == HudElementId::PaperDoll ? 3.0f : 2.5f, hold);
-
-            SaveConfig();
+            POINT at{(short)LOWORD(lParam), (short)HIWORD(lParam)};   // the wheel's place is the screen's
+            ScreenToClient(hwnd, &at);
+            WheelHud(at.x, at.y, GET_WHEEL_DELTA_WPARAM(wParam));
         }
 
         InvalidateRect(
@@ -21277,6 +21391,22 @@ LRESULT CALLBACK CatcherProc(
         SendMessageW(overlayWindow, msg, wParam, MAKELPARAM(p.x, p.y));
         return 0;
     }
+    // The same see-through pixels: the wheel sizes the part there (its place is already the screen's), and a move shows the
+    // part's corners and chooses the cursor.
+    if (hudEditMode && overlayWindow && msg == WM_MOUSEWHEEL)
+    {
+        SendMessageW(overlayWindow, msg, wParam, lParam);
+        return 0;
+    }
+    if (hudEditMode && overlayWindow && msg == WM_MOUSEMOVE)
+    {
+        POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        MapWindowPoints(hwnd, overlayWindow, &p, 1);
+        SendMessageW(overlayWindow, msg, wParam, MAKELPARAM(p.x, p.y));
+        return 0;
+    }
+    if (hudEditMode && msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT)
+        return TRUE;
     if (((menuOpen && !menuParked) || MinimapHud::open) &&
         (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN))
     {

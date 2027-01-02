@@ -12,7 +12,9 @@ static_assert(offsetof(ResourcePackStack, mStack) == Layout::StackEntries[Header
 static_assert(sizeof(ResourcePackStack) == Layout::StackSize[HeaderIndex]);
 static_assert(offsetof(PackInstance, mSubpackIndex) == Layout::SubpackIndex[HeaderIndex]);
 static_assert(sizeof(PackInstance) == Layout::PackInstanceSize[HeaderIndex]);
-static_assert(sizeof(Layout::PackEntry) == sizeof(PackInstance) && alignof(Layout::PackEntry) == alignof(PackInstance));
+// 26.70 / 26.71 are built with 26.62's headers, whose entry is 8 bytes larger than theirs (Layouts.inc)
+static_assert((MyClientGame::ClientLayout::VersionIndex != HeaderIndex || sizeof(Layout::PackEntry) == sizeof(PackInstance)) &&
+              alignof(Layout::PackEntry) == alignof(PackInstance));
 static_assert(sizeof(ResourcePackStack::mStack) == sizeof(std::vector<Layout::PackEntry>));   // std::vector<PackInstance>
 static_assert(offsetof(PackInstance, mPack) == Layout::PackPointer[HeaderIndex] &&
               sizeof(PackInstance::mPack) == sizeof(std::shared_ptr<void>));   // not_null<shared_ptr<ResourcePack>>

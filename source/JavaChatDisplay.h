@@ -19,7 +19,7 @@ public:
     }
 };
 inline double Opacity(uint64_t elapsed, bool open) {
-    if (open) return 1;
+    if (open) return 0;   // the game shows its own list then
     const double fade = std::clamp((10000.0 - elapsed) / 1000.0, 0.0, 1.0);
     return fade * fade;
 }

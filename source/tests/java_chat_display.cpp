@@ -31,5 +31,6 @@ int main() {
     assert(JavaChatDisplay::Opacity(9000, false) == 1);
     assert(JavaChatDisplay::Opacity(9500, false) == 0.25);
     assert(JavaChatDisplay::Opacity(10000, false) == 0);
-    assert(JavaChatDisplay::Opacity(60000, true) == 1);
+    // With the chat open the game shows its own list, larger and with scrolling: ours would lie on it (2027-01-01).
+    assert(JavaChatDisplay::Opacity(0, true) == 0 && JavaChatDisplay::Opacity(60000, true) == 0);
 }

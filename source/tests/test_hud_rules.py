@@ -126,3 +126,13 @@ class HudRulesTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_the_editor_gets_the_wheel_and_the_hover_through_the_catcher():
+    """2027-01-01, author: 「え大きさはホイールで変更したかったな　なんか角うごかさないとできないやんこれ」. Over a part's see-through
+    pixels (all of JAVA Chat) Windows gives the mouse to the catcher window behind; what it does not hand on is lost."""
+    source = (SOURCE / "MyClient.cpp").read_text(encoding="utf-8")
+    start = source.index("LRESULT CALLBACK CatcherProc(")
+    catcher = source[start:source.index("\n}\n", start)]
+    for message in ("WM_LBUTTONDOWN", "WM_LBUTTONUP", "WM_MOUSEMOVE", "WM_MOUSEWHEEL", "WM_SETCURSOR"):
+        assert message in catcher, message

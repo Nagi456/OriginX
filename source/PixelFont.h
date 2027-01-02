@@ -13,6 +13,13 @@ namespace PixelFont
 struct Layout { int pitch = 0, top = 0; };                    // in dots; pitch 0 = not a font picture
 struct Letter { uint8_t rows[8]{}; uint8_t width = 0; };      // bit x of rows[y] is lit
 
+// The two arrow marks outside the first 128 letters, as the game draws them; nullptr = not one of them.
+inline const Letter* Mark(uint32_t ch)
+{
+    static constexpr Letter right{{0, 0x0f, 0x1e, 0x3c, 0x1e, 0x0f, 0, 0}, 6}, left{{0, 0x3c, 0x1e, 0x0f, 0x1e, 0x3c, 0, 0}, 6};
+    return ch == 0xbb ? &right : ch == 0xab ? &left : nullptr;
+}
+
 inline bool Lit(const uint32_t* bgra, int w, int h, int x, int y)   // in dots
 {
     const int px = x * (w / 16) / 8, py = y * (w / 16) / 8;

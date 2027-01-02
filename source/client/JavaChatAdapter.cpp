@@ -21,6 +21,12 @@ void Publish(ClientInstance& client, bool ready) {
         const auto gui = MyClientGame::JavaChatGui::Gui(client);
         if (gui.data) {
             const MyClientGame::JavaChatGui::History messages(*gui.data);
+            // test406 (temporary): once per start, whether the game's own list of messages could be read.
+            static bool noted = false;
+            if (!noted && messages.size()) {
+                noted = true;
+                MyClientLog::Get().info("JAVA Chat (test406): the game's message list is read ({} messages)", messages.size());
+            }
             const size_t end = messages.size(), begin = end > 128 ? end - 128 : 0;
             std::vector<std::string> lines;
             for (size_t i = end; i > begin && lines.size() < MyClientJavaChat::MaxLines;) {

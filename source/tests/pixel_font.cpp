@@ -41,5 +41,13 @@ int main()
     const std::vector<uint32_t> none(128 * 128);
     assert(Find(none.data(), 128, 128).pitch == 8 && Read(none.data(), 128, 128, {8, 0})['A'].width == 0);
     assert(!Find(none.data(), 128, 100).pitch && !Find(none.data(), 100, 100).pitch && !Find(none.data(), 0, 0).pitch && !Find(nullptr, 128, 128).pitch);
+    // The Hive starts its lines with U+00BB: the game draws a filled arrow there (read off the author's picture, 2027-01-01).
+    const Letter* arrow = Mark(0xbb); const Letter* back = Mark(0xab);
+    assert(arrow && back && arrow->width == 6 && back->width == 6 && !Mark('a') && !Mark(0x3042));
+    const char* rows[8] = {"......", "####..", ".####.", "..####", ".####.", "####..", "......", "......"};
+    for (int y = 0; y < 8; ++y) for (int x = 0; x < 6; ++x) {
+        assert((arrow->rows[y] >> x & 1) == (rows[y][x] == '#'));
+        assert((back->rows[y] >> (5 - x) & 1) == (rows[y][x] == '#'));
+    }
     std::puts("pixel font ok");
 }
